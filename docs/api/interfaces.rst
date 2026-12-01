@@ -10,6 +10,7 @@ arguments, and :func:`minimize` forwards ``options``. The :doc:`method-specific 
 setting.
 
 .. autofunction:: least_squares
+.. autofunction:: least_squares_batched
 .. autofunction:: least_squares_system
 .. autofunction:: minimize
 .. autofunction:: finite_difference
