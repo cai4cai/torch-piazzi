@@ -46,10 +46,13 @@ res = piazzi.minimize(
 )
 ```
 
+For independent fits with supplied Jacobians, see the [batched example](https://cai4cai.github.io/torch-piazzi/guide/least-squares.html#independent-batched-fits).
+
 ## Features
 
 - **[Solvers](https://cai4cai.github.io/torch-piazzi/guide/solvers.html):** L-BFGS (and dense BFGS for problems with few variables) with Armijo, GLL, Zhang-Hager average, strong Wolfe or Hager-Zhang line searches that count every evaluation, Hager-Zhang nonlinear conjugate gradients (HZCG), Gauss-Newton (with Armijo, GLL or Zhang-Hager average backtracking), Levenberg-Marquardt and Powell's dog-leg trust region (Ceres's traditional and subspace variants, and rectangular dogleg for bounds), Trust Region Reflective with bound constraints for `least_squares` and L-BFGS-B for `minimize`, and SciPy-style `least_squares` and `minimize`.
 - **[Robust losses](https://cai4cai.github.io/torch-piazzi/guide/least-squares.html):** SciPy's losses or any PyTorch `rho(z)`, with IRLS or SciPy curvature.
+- **[Batched fits](https://cai4cai.github.io/torch-piazzi/guide/least-squares.html#independent-batched-fits):** dense Levenberg-Marquardt with independent damping and stopping for each fit.
 - **[Separable problems](https://cai4cai.github.io/torch-piazzi/guide/separable.html):** variable projection eliminates linear parameters, and correlation maximisation an unknown gain and offset. Use `least_squares(..., jacobian_mode="products")` to avoid storing a dense Jacobian.
 - **[Black-box objectives](https://cai4cai.github.io/torch-piazzi/guide/least-squares.html):** `finite_difference` makes a function that autograd cannot see through usable by every solver.
 - **[Manifolds](https://cai4cai.github.io/torch-piazzi/guide/manifolds.html):** keep rotations and poses on SO(3) and SE(3), as Ceres's `Manifold` does, with batched exp/log maps and support in unbounded TRF.
