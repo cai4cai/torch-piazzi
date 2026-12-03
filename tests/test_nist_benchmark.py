@@ -30,8 +30,11 @@ DIGITS_SLACK = 1.0  # digits a solved run may lose, for platform differences in 
 EVALS_SLACK = 1.25, 5  # a solved run may use this factor of its baseline evaluations, plus this many
 
 # The HZCG entries use the least digits and greatest evaluation count observed on
-# CPU (default and compatible kernels) and CUDA. Thus a precision or count target
-# applies only when the case was solved in every measured configuration.
+# CPU (default and compatible kernels), CUDA and macOS on Apple silicon (arm64), with the
+# convergence flag of the first measurement. Thus a precision or count target applies only
+# when the case was solved in every measured configuration. HZCG's path depends on rounding:
+# from the second start of Misra1a and Misra1b, macOS reaches 11 digits but not the stopping
+# test, and runs to max_iter (1113 and 808 evaluations against 337 and 454 elsewhere).
 
 
 @pytest.fixture(scope="module")
