@@ -65,6 +65,23 @@ EXP_SOLUTION = torch.tensor([2.5, 1.3], dtype=torch.float64)
 
 
 @device_dtype
+@placement
+def test_batched_least_squares(device, dtype, placement):
+    targets = tensor([[2.0, 3.0], [1.0, -4.0]], device, dtype)
+    res = piazzi.least_squares_batched(
+        lambda x, y: x - y,
+        torch.zeros_like(targets),
+        jac=lambda x, y: torch.eye(2, device=x.device, dtype=x.dtype),
+        args=(targets,),
+        **solve_options(placement, device, dtype),
+    )
+    assert_result(res, device, dtype, targets.cpu())
+    assert res.converged.device == targets.device
+    assert res.n_system.device == targets.device
+    assert res.converged.all(), res.message
+
+
+@device_dtype
 @pytest.mark.parametrize("line_search", ["hager_zhang", "strong_wolfe"])
 def test_hzcg(device, dtype, line_search):
     result = piazzi.hzcg(

@@ -6,6 +6,37 @@ $$F(x) = \tfrac12 \sum_i C^2 \rho\!\left(r_i(x)^2 / C^2\right),$$
 
 where $C$ is `f_scale`, the soft margin between inlier and outlier residuals. It uses Levenberg-Marquardt (or Gauss-Newton with `method="gn"`, a dog-leg trust region with `method="dogleg"`, or Trust Region Reflective with `method="trf"`, which also takes `bounds`) on a system built by {func}`piazzi.residual_model` (solve one that you assemble yourself with {func}`piazzi.least_squares_system`). The Jacobian of the residuals comes from forward-mode autodiff (`torch.func.jacfwd`), so `fun` only has to return the residuals; pass `jac=` to give your own, as in SciPy.
 
+(independent-batched-fits)=
+## Independent batched fits
+
+Use {func}`piazzi.least_squares_batched` for many small dense fits with the same residual
+and parameter shapes, such as one estimate per frame or several starts of the same model.
+The leading dimension of `x0` is the batch. Write `fun` and `jac` for a single item using
+PyTorch operations compatible with `torch.func.vmap`, and pass each per-item input as a
+tensor in `args` with the same leading dimension. Shared inputs can be captured in a closure.
+
+```python
+targets = torch.tensor([[2.0], [3.0]])
+result = piazzi.least_squares_batched(
+    lambda x, y: x - y,
+    torch.zeros_like(targets),
+    jac=lambda x, y: x.new_ones(1, 1),
+    args=(targets,),
+)
+print(result.x, result.converged)
+```
+
+Each fit has its own damping, acceptance, stopping rule and counts. A finished fit is
+excluded from further calls to `fun` and `jac`. The Jacobian is computed for the starting
+point and for trials that decrease the loss, reusing the residuals already computed there.
+The result reports counts per fit: `n_system` includes the residual and Jacobian for a point,
+and `n_fun` counts residual evaluations that did not build a system.
+
+The batched interface supports unconstrained Euclidean parameters, ordinary squared loss,
+and supplied dense Jacobians. Use `least_squares` for autodiff, robust losses, bounds and
+manifolds. For device placement see {doc}`devices-precision`: batched solves default to CPU
+float64, and `solve_device` and `solve_dtype` control where and how they are solved.
+
 ## Robust losses
 
 As in SciPy, `loss` is `"linear"` (the default), `"huber"`, `"soft_l1"`, `"cauchy"`, `"arctan"`, or any elementwise PyTorch function `rho(z)`, whose derivatives come from autograd. {data}`piazzi.LOSSES` maps the names to their functions. {func}`piazzi.robust_cost` evaluates the cost differentiably, for use with {func}`piazzi.lbfgs`.
