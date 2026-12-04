@@ -539,7 +539,7 @@ def gauss_newton(
     floor_ratio = 0.0
 
     def lam_floor(mc):
-        return floor_ratio * curvature_unit(mc)
+        return floor_ratio * curvature_unit(mc) if floor_ratio > 0 else 0.0  # no floor: no read of the curvature
 
     def raised_damping(mc, lam, nu, *, solve_failed=False):
         # Bound lam * max(D) so repeated rejections cannot overflow the solve dtype; never lower
@@ -554,10 +554,12 @@ def gauss_newton(
     short_fallbacks = 0  # Gauss-Newton: gradient steps below step_tol in a row (see below)
     # Evidence from LM's first trial at the current point. A failed first solve leaves it unset,
     # so a later, more heavily damped trial cannot establish convergence from its small prediction.
-    pred_first, first_unmoved, gn_checked, gn_pred = math.inf, False, None, None
+    # The first trial's point is kept, and whether it left x unmoved is found out on the first rejection that asks.
+    pred_first, first_x, first_unmoved, gn_checked, gn_pred = math.inf, None, None, None, None
     aux_new, mc_new = aux, mc
+    f_val = f.item()  # the loss of the current point, read once: kept until the point changes
     for it in range(max_iter):
-        f_val, f_start = f.item(), f
+        f_start = f
         if not mc._is_finite():
             return result(it, False, "gradient or curvature is not finite")
         g_max = gc.abs().max().item()
@@ -594,38 +596,39 @@ def gauss_newton(
                     return result(it + 1, True, "step below the resolution of x")
                 return result(it + 1, False, "line search failed")
             f_new, aux_new, mc_new = eval_sys(x_new)
-            full_unmoved = distance and math.isfinite(f_new.item()) and unmoved(manifold, x, x_new)
+            fn = f_new.item()
+            full_unmoved = distance and math.isfinite(fn) and unmoved(manifold, x, x_new)
             n_bt = 0
 
-            while not armijo_ok(f_new.item(), f_val, t, gtd, d) and n_bt < max_backtracks:
+            while not armijo_ok(fn, f_val, t, gtd, d) and n_bt < max_backtracks:
                 t *= 0.5
                 x_new = retract(manifold, x, t * dx)
                 if torch.equal(x_new, x):  # backtracked to a step that does not change x: failure
                     break
                 mc_new = None  # the model of the trial that failed is let go before the next one is evaluated
                 f_new, aux_new, mc_new = eval_trial(x_new)
+                fn = f_new.item()
                 n_bt += 1
-            if torch.equal(x_new, x) or not armijo_ok(f_new.item(), f_val, t, gtd, d):
+            if torch.equal(x_new, x) or not armijo_ok(fn, f_val, t, gtd, d):
                 if full_unmoved:
                     notify(it, f_start, False)
                     return result(it + 1, True, "step below the resolution of x")
                 # Only a Gauss-Newton step says, by a predicted decrease below the noise, that the minimiser is
                 # reached: the gradient step of the fallback does not (a small gradient is not a small distance).
-                at_noise = newton and below_noise(-gtd, f_new.item(), f_val)
+                at_noise = newton and below_noise(-gtd, fn, f_val)
                 if at_noise and inexact_linear:
                     strict_step = gauss_newton_step(mc)
-                    at_noise = strict_step is not None and below_noise(
-                        -torch.dot(gc, strict_step).item(), f_new.item(), f_val
-                    )
+                    at_noise = strict_step is not None and below_noise(-torch.dot(gc, strict_step).item(), fn, f_val)
                 notify(it, f_start, False)
                 if at_noise:
                     return result(it + 1, True, "predicted decrease below rounding noise")
                 return result(it + 1, False, "line search failed")
             if mc_new is None:
                 f_new, aux_new, mc_new = eval_sys(x_new)
+                fn = f_new.item()
                 # The bound of a non-monotone search allows a rise: the loss of the full evaluation must keep to it
                 # too, or a value_fun that disagrees with the system could take the run uphill without limit.
-                if tracker is not None and not armijo_ok(f_new.item(), f_val, t, gtd, d):
+                if tracker is not None and not armijo_ok(fn, f_val, t, gtd, d):
                     notify(it, f_start, False)
                     return result(it + 1, False, "value_fun disagrees with objective at accepted trial")
             # The full step, not the backtracked t * d: backtracking shortens the step without the
@@ -639,9 +642,9 @@ def gauss_newton(
             # on (the next solve may succeed) and ends on a zero gradient, `gtol`, `ftol` or `max_iter`.
             small_step = newton and step_vec is not None and short(step_vec, x)
             # The change of the loss over a gradient step is as little an estimate of the distance as its length.
-            ftol_hit = newton and function_change_small(ftol, f_val, f_new.item())
+            ftol_hit = newton and function_change_small(ftol, f_val, fn)
             fallback_short = not newton and short(d, x)
-            x, f, aux = x_new, f_new, aux_new
+            x, f, aux, f_val = x_new, f_new, aux_new, fn
             if tracker is not None:
                 tracker.accept(x, f, aux)
             mc = mc_new
@@ -687,7 +690,7 @@ def gauss_newton(
         if rejections == 0:
             # The first trial is damped, so its size alone does not estimate the distance to the
             # minimiser: when it leaves x unmoved, the Gauss-Newton step is checked as well, once.
-            first_unmoved, gn_checked, gn_pred = unmoved(manifold, x, x_new), None, None
+            first_x, first_unmoved, gn_checked, gn_pred = x_new, None, None, None
         # A trial that does not change x at all (heavy damping) is rejected without evaluating
         # it: accepting it would count as a step below step_tol anywhere.
         moved = not torch.equal(x_new, x)
@@ -697,21 +700,23 @@ def gauss_newton(
             f_new, aux_new, mc_new = eval_sys(x_new)
         else:
             f_new, aux_new, mc_new = eval_trial(x_new)
-        rho = (f_val - f_new.item()) / max(pred, 1e-20)
+        fn = f_new.item()
+        rho = (f_val - fn) / max(pred, 1e-20)
         # At a minimiser the model predicts no decrease (pred = 0), so the gain ratio is 0 and
         # would reject the zero step forever; accept it when the value did not go up. Likewise
         # a tiny step whose decrease is lost to rounding (pred ~ 1e-32) is accepted.
         # A non-finite trial value is never accepted: -inf would give rho = +inf.
-        fn = f_new.item()
         accept = rho > 0 or (pred <= 0 and fn <= f_val) or at_noise_floor(fn, f_val, d.abs().max().item())
         if inexact_linear:
             accept = accept and fn <= f_val
         if moved and math.isfinite(fn) and accept:
+            f_next = fn
             if mc_new is None:
                 f_new, aux_new, mc_new = eval_sys(x_new)
+                f_next = f_new.item()
             lam = max(min(lam, lam_floor(mc_new)), lam * max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3))
             nu, rejections = 2.0, 0
-            pred_first, first_unmoved, gn_checked, gn_pred = math.inf, False, None, None
+            pred_first, first_x, first_unmoved, gn_checked, gn_pred = math.inf, None, None, None, None
             converged = False
             if short(d, x):
                 # The damped step is short, which may only mean that lam is large: the undamped
@@ -721,7 +726,7 @@ def gauss_newton(
                 d_gn = descent_or_none(gc, d) if lightly_damped else gauss_newton_step(mc)
                 converged = d_gn is not None and short(d_gn, x)
             ftol_hit = function_change_small(ftol, f_val, fn)
-            x, f, aux = x_new, f_new, aux_new
+            x, f, aux, f_val = x_new, f_new, aux_new, f_next
             mc = mc_new
             gc = mc.g
             stop = notify(it, f_start, True)
@@ -736,12 +741,15 @@ def gauss_newton(
             lam = raised_damping(mc, lam, nu)
             nu *= 2.0
             rejections += 1
-            if first_unmoved and math.isfinite(fn):
-                if gn_checked is None:
-                    gn_checked = gauss_newton_unmoved(mc, x)
-                if gn_checked:
-                    notify(it, f_start, False)
-                    return result(it + 1, True, "step below the resolution of x")
+            if first_x is not None and math.isfinite(fn):
+                if first_unmoved is None:
+                    first_unmoved = unmoved(manifold, x, first_x)
+                if first_unmoved:
+                    if gn_checked is None:
+                        gn_checked = gauss_newton_unmoved(mc, x)
+                    if gn_checked:
+                        notify(it, f_start, False)
+                        return result(it + 1, True, "step below the resolution of x")
             if below_noise(pred_first, fn, f_val):
                 # The damped first trial's prediction may be small only because lam is large:
                 # the undamped Gauss-Newton step's prediction must be below the noise too.

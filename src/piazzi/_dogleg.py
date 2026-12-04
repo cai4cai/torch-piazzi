@@ -599,8 +599,9 @@ def dogleg(
     full_first = first_trial != "value"
     aux_new, mc_new = aux, mc
     rejected: tuple[torch.Tensor, torch.Tensor] | None = None  # the last rejected trial point and its loss
+    f_val = f.item()  # the loss of the current point, read once: kept until the point changes
     for it in range(max_iter):
-        f_val, f_start = f.item(), f
+        f_start = f
         if new_model:
             # Checks the H read into Hc above (mc caches it), not J: J^T J can overflow where J is finite.
             if not mc._is_finite():
@@ -669,8 +670,10 @@ def dogleg(
         if first_trial == "auto" and rejections == 0:
             full_first = accept  # bet on the full system after a first trial that was accepted, else value-only
         if accept:
+            f_next = fn
             if mc_new is None:
                 f_new, aux_new, mc_new = eval_sys(x_new)
+                f_next = f_new.item()
             if rho < 0.25:
                 radius *= 0.5
             elif rho > 0.75 and (not box or step_norm >= BOX_RADIUS_HIT * radius):
@@ -687,7 +690,7 @@ def dogleg(
                 )
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
-            x, f, aux = x_new, f_new, aux_new
+            x, f, aux, f_val = x_new, f_new, aux_new, f_next
             mc = mc_new
             gc, Hc = mc.g, mc.H
             new_model, rejections, rejected = True, 0, None

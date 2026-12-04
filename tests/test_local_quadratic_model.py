@@ -72,6 +72,32 @@ def test_is_finite_and_diag_and_matvec_dense_and_sparse():
     )._is_finite()
 
 
+@pytest.mark.parametrize("layout", ["dense", "sparse"])
+def test_the_diagonal_of_h_is_computed_once_per_model(layout, monkeypatch):
+    """Levenberg-Marquardt reads diag(H) several times per iteration; for a sparse H each read is a pass over it."""
+    import piazzi._local_quadratic_model as lqm
+
+    calls, diagonal = [], lqm.diagonal
+
+    def counting_diagonal(H):
+        calls.append(H)
+        return diagonal(H)
+
+    monkeypatch.setattr(lqm, "diagonal", counting_diagonal)
+
+    def system(x):
+        loss, g, H = quadratic_system(x)
+        return piazzi.LocalQuadraticModel.from_normal(loss, g, H.to_sparse_coo() if layout == "sparse" else H)
+
+    m = system(torch.tensor([3.0, 3.0], dtype=torch.float64))
+    assert m.diag() is m.diag() and len(calls) == 1
+    calls.clear()
+    res = piazzi.gauss_newton(
+        system, torch.tensor([3.0, 3.0], dtype=torch.float64), damping="marquardt", linear_solver=piazzi.dense_solver
+    )
+    assert res.converged and 0 < len(calls) <= res.n_system
+
+
 def test_to_changes_dtype():
     m = piazzi.LocalQuadraticModel.from_normal(torch.tensor(0.0), torch.ones(2), torch.eye(2))
     m64 = m._to("cpu", torch.float64)

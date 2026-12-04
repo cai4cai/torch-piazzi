@@ -366,7 +366,9 @@ class LocalQuadraticModel:
             if "diag" not in self._cache:
                 self._cache["diag"] = column_sq_norms(self.J)
             return self._cache["diag"]
-        return diagonal(self._H)
+        if "diag" not in self._cache:  # likewise: a pass over the entries of a sparse H
+            self._cache["diag"] = diagonal(self._H)
+        return self._cache["diag"]
 
     def matvec(self, v: torch.Tensor) -> torch.Tensor:
         """``H @ v`` for a vector ``v`` of shape ``(n,)``.
