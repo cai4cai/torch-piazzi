@@ -8,7 +8,10 @@ import torch
 
 import piazzi
 
-pzn = pytest.importorskip("piazzi.nlopt")  # skips, rather than fails, when NLopt is not installed
+# Skip the module, rather than fail its collection, when NLopt is not installed. importorskip on "piazzi.nlopt" does
+# not do this: it only skips when the module it names is missing, not when that module's own import of nlopt fails.
+pytest.importorskip("nlopt")
+pzn = pytest.importorskip("piazzi.nlopt")
 
 CENTRE = torch.tensor([1.0, -2.0], dtype=torch.float64)
 
