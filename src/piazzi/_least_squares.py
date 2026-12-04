@@ -462,30 +462,20 @@ def least_squares(
         if needs_jacobian:
             raise ValueError("jacobian_mode='products' cannot use a linear solver that requires J or r")
     scaled = scaled_manifold(manifold, x_scale)
-    if jac is None:  # autodiff through the scaled manifold gives the Jacobian in the scaled variables directly
-        system = residual_model(
-            fun,
-            has_aux,
-            loss=loss,
-            f_scale=f_scale,
-            curvature=curvature,
-            manifold=scaled,
-            jacobian_mode=jacobian_mode,
-        )
-    else:
-        system = residual_model(
-            fun,
-            has_aux,
-            loss=loss,
-            f_scale=f_scale,
-            curvature=curvature,
-            manifold=manifold,
-            jac=jac,
-            jacobian_mode=jacobian_mode,
-        )
-        if x_scale is not None:
-            assert isinstance(scaled, Scaled)
-            system = _scale_system(system, scaled, has_aux)
+    # Without jac, autodiff through the scaled manifold gives the Jacobian in the scaled variables directly.
+    system = residual_model(
+        fun,
+        has_aux,
+        loss=loss,
+        f_scale=f_scale,
+        curvature=curvature,
+        manifold=scaled if jac is None else manifold,
+        jac=jac,
+        jacobian_mode=jacobian_mode,
+    )
+    if jac is not None and x_scale is not None:
+        assert isinstance(scaled, Scaled)
+        system = _scale_system(system, scaled, has_aux)
 
     def value_fun(x):
         return robust_cost(_residuals(fun(x), has_aux).reshape(-1), loss, f_scale)

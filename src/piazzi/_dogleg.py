@@ -606,9 +606,10 @@ def dogleg(
             if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
             free = None
-            if limits is None:
+            if not box:
                 g_max = gc.abs().max().item()
             else:
+                assert limits is not None  # set whenever box is
                 lb, ub = limits
                 point, lower, upper = host(x), host(lb), host(ub)
                 box_state = point, lower - point, upper - point
@@ -622,11 +623,11 @@ def dogleg(
                 return result(it, True, "gradient below gtol")
             model, gn_unmoved, new_model = Model(mc, free), None, False
         assert model is not None
-        if limits is None:
+        if not box:
             s, step_norm = model.step(radius)
             x_new = retract(manifold, x, transfer(s, x.device, x.dtype))
         else:
-            assert box_state is not None  # terms are built with the accepted model
+            assert limits is not None and box_state is not None  # box_state is set with each new model
             lb, ub = limits
             point, lower_step, upper_step = box_state
             s, step_norm = model.box_step(radius, lower_step, upper_step)
@@ -678,7 +679,7 @@ def dogleg(
             radius = min(radius, max_radius)
             mu_state[0] = max(MIN_MU, 2.0 * mu_state[0] / MU_FACTOR)
             # A radius-limited step cannot establish proximity to the minimiser.
-            distance = model.distance_step() if box_state is None else model.box_distance_step(box_state)
+            distance = model.box_distance_step(box_state) if box else model.distance_step()
             converged = distance is not None and (
                 distance.abs().max().item() < step_tol
                 or (
@@ -710,7 +711,8 @@ def dogleg(
             if stalled:
                 return result(it + 1, True, "predicted decrease below rounding noise")
             d_gn = None if box else model.distance_step()
-            if limits is not None and box_state is not None and math.isfinite(fn):
+            if box and math.isfinite(fn):
+                assert limits is not None
                 full_step = model.box_distance_step(box_state)
                 if full_step is not None:
                     full_point = (x + transfer(full_step, x.device, x.dtype)).clamp(*limits)

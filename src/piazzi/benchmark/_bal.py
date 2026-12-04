@@ -208,11 +208,4 @@ def _build(name: str, dtype: torch.dtype, device: torch.device | str | None) -> 
     )
 
 
-def _builder(name: str) -> Builder:
-    def build(dtype: torch.dtype, device: torch.device | str | None) -> BenchmarkProblem:
-        return _build(name, dtype, device)
-
-    return build
-
-
-BUILDERS: dict[str, Builder] = {f"bal.{name}": _builder(name) for name in PROBLEMS}
+BUILDERS: dict[str, Builder] = {f"bal.{name}": partial(_build, name) for name in PROBLEMS}

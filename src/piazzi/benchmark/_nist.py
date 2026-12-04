@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable
-from functools import cache
+from functools import cache, partial
 
 import torch
 from torch import Tensor
@@ -181,11 +181,6 @@ def _build(name: str, dtype: torch.dtype, device: torch.device | str | None) -> 
     )
 
 
-def _builder(name: str) -> Builder:
-    def build(dtype: torch.dtype, device: torch.device | str | None) -> BenchmarkProblem:
-        return _build(name, dtype, device)
-
-    return build
-
-
-BUILDERS: dict[str, Builder] = {f"nist.strd.{name}": _builder(name) for names in LEVELS.values() for name in names}
+BUILDERS: dict[str, Builder] = {
+    f"nist.strd.{name}": partial(_build, name) for names in LEVELS.values() for name in names
+}

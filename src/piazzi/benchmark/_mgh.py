@@ -51,7 +51,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from functools import partial
 
 import torch
 from torch import Tensor
@@ -823,11 +823,4 @@ def _build(
     )
 
 
-def _builder(spec: _Spec) -> Builder:
-    def build(dtype: torch.dtype, device: torch.device | str | None, **parameters: Any) -> BenchmarkProblem:
-        return _build(spec, dtype, device, **parameters)
-
-    return build
-
-
-BUILDERS: dict[str, Builder] = {f"mgh.pb{spec.number}": _builder(spec) for spec in SPECS}
+BUILDERS: dict[str, Builder] = {f"mgh.pb{spec.number}": partial(_build, spec) for spec in SPECS}

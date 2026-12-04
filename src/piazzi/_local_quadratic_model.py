@@ -465,11 +465,9 @@ class LocalQuadraticModel:
 
 @cache
 def _default_solver(kind: str) -> LinearSolver:
-    if kind == "operator":
-        return cg_solver()
     if kind == "operator-no-diag":
         return cg_solver(preconditioner=None)
-    return cg_solver() if kind == "sparse" else dense_solver
+    return cg_solver() if kind in ("operator", "sparse") else dense_solver
 
 
 def _diag_of(diag: torch.Tensor | Callable[[], torch.Tensor]) -> torch.Tensor:

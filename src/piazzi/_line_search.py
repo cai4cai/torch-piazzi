@@ -482,15 +482,11 @@ def wolfe_search(
 
 
 class _SearchEnded(Exception):
-    """Ends the Hager-Zhang search early; the search then falls back to its best point."""
+    """Ends the Hager-Zhang search early; the search then falls back to its best point.
 
-
-class _BudgetExhausted(_SearchEnded):
-    """Raised by the Hager-Zhang search's evaluator once its trial budget is spent."""
-
-
-class _BrokenBracket(_SearchEnded):
-    """Raised when a bracket end that must descend does not: the gradient is inconsistent with the values."""
+    Raised once the trial budget is spent, or when a bracket end that must descend does not (the gradient is
+    inconsistent with the values).
+    """
 
 
 def hager_zhang_search(
@@ -564,7 +560,7 @@ def hager_zhang_search(
 
     def evaluate(t: float) -> int:
         if len(alphas) - 1 > max_ls:
-            raise _BudgetExhausted
+            raise _SearchEnded
         x_t = retract(manifold, x, t * d)
         f_t, aux_t, g_t = eval_full(x_t)
         alphas.append(t)
@@ -635,7 +631,7 @@ def hager_zhang_search(
 
     def secant2(ia: int, ib: int):  # HZ, stages S1-S4: returns (wolfe found, iA, iB)
         if not slopes[ia] < 0.0:  # the bracket invariant: inaccurate gradients can break it
-            raise _BrokenBracket
+            raise _SearchEnded
         a, b = alphas[ia], alphas[ib]
         c = secant(ia, ib)
         if not a < c < b:  # not finite, or on an endpoint: bisect instead
@@ -673,7 +669,7 @@ def hager_zhang_search(
             c *= psi3
             ic = evaluate(c)
         if not finite(ic):
-            raise _BudgetExhausted
+            raise _SearchEnded
         if satisfies_wolfe(ic):
             return result(ic)
 
