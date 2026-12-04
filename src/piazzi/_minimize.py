@@ -32,7 +32,7 @@ MINIMIZE_METHODS: dict[str, Callable[..., OptimizeResult]] = {
 
 # Optional backends register their methods, under a prefix, when their module is imported;
 # a prefixed name that isn't registered yet imports the module that owns the prefix.
-_BACKEND_MODULES = {"torchmin-": "piazzi.torchmin"}
+_BACKEND_MODULES = {"torchmin-": "piazzi.torchmin", "nlopt-": "piazzi.nlopt"}
 
 
 def minimize(

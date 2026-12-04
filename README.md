@@ -15,7 +15,7 @@
 
 ```bash
 pip install piazzi
-pip install "piazzi[scipy,pypose,torchmin,sparse]"  # optional backends and sparse CG/LSMR
+pip install "piazzi[scipy,pypose,torchmin,nlopt,sparse]"  # optional backends and sparse CG/LSMR
 ```
 
 ## Example

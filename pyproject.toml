@@ -37,6 +37,8 @@ classifiers = [
 # Third-party backends, each importable as a piazzi subpackage (e.g. piazzi.scipy).
 scipy = ["scipy>=1.11"]
 torchmin = ["pytorch-minimize>=0.1.0"]
+# Derivative-free and gradient-based algorithms of NLopt (piazzi.nlopt).
+nlopt = ["nlopt>=2.7"]
 # Gauss-Newton and Levenberg-Marquardt of PyPose (piazzi.pypose).
 pypose = ["pypose>=0.9"]
 # Iterative sparse solvers (piazzi.cg_solver, the default for a sparse Hessian).
