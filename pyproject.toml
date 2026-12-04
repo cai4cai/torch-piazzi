@@ -37,6 +37,8 @@ classifiers = [
 # Third-party backends, each importable as a piazzi subpackage (e.g. piazzi.scipy).
 scipy = ["scipy>=1.11"]
 torchmin = ["pytorch-minimize>=0.1.0"]
+# NLopt's algorithms (piazzi.nlopt).
+nlopt = ["nlopt>=2.7"]
 # Gauss-Newton and Levenberg-Marquardt of PyPose (piazzi.pypose).
 pypose = ["pypose>=0.9"]
 # Iterative sparse solvers (piazzi.cg_solver, the default for a sparse Hessian).
@@ -49,7 +51,7 @@ Repository = "https://github.com/cai4cai/torch-piazzi"
 Issues = "https://github.com/cai4cai/torch-piazzi/issues"
 
 [dependency-groups]
-dev = ["pyright[nodejs]==1.1.414", "pypose>=0.9", "pytest>=8", "pytorch-minimize>=0.1.0", "ruff==0.17.6", "scipy>=1.11", "torchsparsegradutils>=0.2.7"]
+dev = ["nlopt>=2.7", "pyright[nodejs]==1.1.414", "pypose>=0.9", "pytest>=8", "pytorch-minimize>=0.1.0", "ruff==0.17.6", "scipy>=1.11", "torchsparsegradutils>=0.2.7"]
 notebooks = [
     "ipywidgets>=8",
     "jupyterlab>=4",

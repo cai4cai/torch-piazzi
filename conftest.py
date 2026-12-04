@@ -14,6 +14,9 @@ if not importlib.util.find_spec("torchmin"):
     collect_ignore_glob.append("src/piazzi/torchmin/*")
 # The notebook helpers need matplotlib and IPython, which the test jobs do not install, and have no docstring examples.
 collect_ignore_glob.append("src/piazzi/benchmark/notebook.py")
+# Likewise for NLopt (the module raises ImportError without it).
+if not importlib.util.find_spec("nlopt"):
+    collect_ignore_glob.append("src/piazzi/nlopt/*")
 # Likewise for PyPose (the modules raise ImportError without it).
 if not importlib.util.find_spec("pypose"):
     collect_ignore_glob.append("src/piazzi/pypose/*")
