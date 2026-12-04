@@ -107,6 +107,39 @@ def test_the_blocks_of_h_are_read_once_per_model():
         torch.testing.assert_close(d, expected, rtol=1e-9, atol=1e-11)
 
 
+def test_sparse_couplings_allow_partial_and_uncoupled_point_blocks():
+    J, r = arrow_jacobian()
+    # Do not assume all rows of W^T in a point share the same pattern: applying V^-1 can fill a missing entry.
+    J[:3, N_R] = 0
+    J[:, -PT_DOF:] = 0
+    H = J.T @ J
+    sparse_model = model_of(H.to_sparse_coo(), J, r)
+    damping = damping_of("per-variable")
+    step = solver()(sparse_model, damping)
+    torch.testing.assert_close(step, piazzi.dense_solver(model_of(H, J, r), damping), rtol=1e-9, atol=1e-11)
+    cached = sparse_model._cache[f"schur:{N_E}:{PT_DOF}"]
+    (transpose,) = [block for block in cached if isinstance(block, torch.Tensor) and block.shape == (N_E, N_R)]
+    assert transpose.layout == torch.sparse_coo
+
+
+def test_small_point_contributions_accumulate_before_subtraction():
+    # Each correction is below the resolution of U in float32, but their sum affects the step.
+    n_points = 2048
+    points = torch.arange(1, n_points + 1)
+    zero = torch.zeros_like(points)
+    diagonal = torch.arange(n_points + 1)
+    indices = torch.stack([torch.cat([diagonal, zero, points]), torch.cat([diagonal, points, zero])])
+    coupling = 1e-4
+    values = torch.ones(3 * n_points + 1, dtype=torch.float32)
+    values[n_points + 1 :] = coupling
+    H = torch.sparse_coo_tensor(indices, values, (n_points + 1, n_points + 1), check_invariants=False)
+    g = values.new_zeros(n_points + 1)
+    g[0] = 1.0
+    model = LocalQuadraticModel.from_normal(g.new_zeros(()), g, H)
+    step = piazzi.schur_solver(n_points, block_size=1)(model, torch.zeros_like(g))
+    torch.testing.assert_close(step[0], g.new_tensor(-1 / (1 - n_points * coupling**2)), rtol=0, atol=2e-7)
+
+
 def test_an_eliminated_part_that_is_not_block_diagonal_is_refused():
     J, r = arrow_jacobian()
     H = J.T @ J

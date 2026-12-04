@@ -348,11 +348,11 @@ def schur_solver(n_eliminate: int, block_size: int = 3) -> LinearSolver:
     The variables must be ordered with the ones that are kept first and the eliminated ones last, in blocks of
     ``block_size``. ``H`` is symmetric, dense or sparse (the upper-right part is read as ``W``); the eliminated part
     must be block diagonal, which is checked once for each model and raises a :class:`ValueError` otherwise. The
-    reduced matrix ``S`` is dense, ``(n - n_eliminate, n - n_eliminate)``, and so are ``V^{-1} W^T`` and ``W^T``
-    (``(n_eliminate, n - n_eliminate)``): memory is ``O(n_eliminate * (n - n_eliminate))``, which limits it to
-    problems with a moderate number of cameras. ``S`` is factorised by Cholesky, and by LU when rounding makes it
-    numerically indefinite (in float32). The blocks of ``H`` that do not depend on the damping are kept with the
-    model, so a rejected trial that raises the damping does not read ``H`` again.
+    reduced matrix ``S`` is dense, ``(n - n_eliminate, n - n_eliminate)``, but the coupling stays sparse.
+    Each point's contribution to ``S`` uses only its coupled variables, so no dense point-by-camera matrix is
+    formed. ``S`` is factorised by Cholesky, and by LU when rounding makes it numerically indefinite (in
+    float32). The blocks of ``H`` that do not depend on the damping are kept with the model, so a rejected
+    trial that raises the damping does not read ``H`` again.
 
     Args:
         n_eliminate (int): the number of trailing variables to eliminate (the points: ``3`` per point in a bundle
@@ -386,6 +386,41 @@ def schur_solver(n_eliminate: int, block_size: int = 3) -> LinearSolver:
     return _SchurSolver(n_eliminate, block_size)
 
 
+def _group_point_couplings(Wt, block_size):
+    """Pack one point-block vector per coupled retained coordinate, in point order."""
+    point_rows, retained_cols = Wt.indices()
+    n_retained = Wt.shape[1]
+    pair_key = (point_rows // block_size) * n_retained + retained_cols
+    pairs, inverse = torch.unique(pair_key, return_inverse=True)
+    cross = Wt.values().new_zeros((pairs.numel(), block_size))
+    cross[inverse, point_rows % block_size] = Wt.values()
+    points, degrees = torch.unique_consecutive(pairs // n_retained, return_counts=True)
+    offsets = degrees.cumsum(0) - degrees
+    groups = []
+    for degree in degrees.unique().tolist():
+        keep = degrees == degree
+        slots = offsets[keep, None] + torch.arange(degree, device=Wt.device)
+        groups.append((points[keep], slots))
+    return cross, pairs % n_retained, groups
+
+
+def _point_contributions(out, V_inv, cross_groups):
+    """Accumulate ``W V^-1 W^T`` in a zero buffer, with bounded scratch for the point products."""
+    cross, retained, groups = cross_groups
+    flat = out.view(-1)
+    n_retained = out.shape[0]
+    max_chunk_entries = 1 << 20
+    for points, slots in groups:
+        degree = slots.shape[1]
+        chunk_size = max(1, max_chunk_entries // degree**2)
+        for p, s in zip(points.split(chunk_size), slots.split(chunk_size), strict=True):
+            block = cross[s]
+            correction = (block @ V_inv[p]) @ block.mT
+            retained_indices = retained[s]
+            indices = retained_indices[:, :, None] * n_retained + retained_indices[:, None, :]
+            flat.index_add_(0, indices.reshape(-1), correction.reshape(-1))
+
+
 class _SchurSolver:
     """The solver of :func:`schur_solver`: a callable that says in ``requires`` what it needs from the model."""
 
@@ -395,7 +430,7 @@ class _SchurSolver:
         self.n_eliminate, self.block_size = n_eliminate, block_size
 
     def _blocks(self, model: LocalQuadraticModel):
-        """``(U, W, W^T, V)`` of ``H`` before damping, read once per model and kept with it."""
+        """Undamped blocks and the point couplings, read once per model and kept with it."""
         key = f"schur:{self.n_eliminate}:{self.block_size}"  # another split of the same model has other blocks
         cached = model._cache.get(key)
         if cached is not None:
@@ -412,11 +447,12 @@ class _SchurSolver:
         W = torch.sparse_coo_tensor(
             torch.stack([rows[m], cols[m] - n_r]), values[m], (n_r, self.n_eliminate), check_invariants=False
         ).coalesce()
-        blocks = model._cache[key] = (U, W, W.t().to_dense(), V)
+        Wt = W.t().coalesce()
+        blocks = model._cache[key] = (U, W, Wt, V, _group_point_couplings(Wt, self.block_size))
         return blocks
 
     def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
-        U0, W, Wt, V0 = self._blocks(model)
+        U0, W, Wt, V0, cross_groups = self._blocks(model)
         n_r, n_p, b = U0.shape[0], V0.shape[0], self.block_size
         g_c, g_p = model.g[:n_r], model.g[n_r:]
         U = U0 + torch.diag(damping[:n_r])
@@ -424,13 +460,16 @@ class _SchurSolver:
         diagonal_of_blocks = torch.arange(b, device=V.device)
         V[:, diagonal_of_blocks, diagonal_of_blocks] += damping[n_r:].reshape(n_p, b)
         V_inv = torch.linalg.inv(V)  # n_p small blocks at once
-        Z = torch.matmul(V_inv, Wt.reshape(n_p, b, n_r)).reshape(n_p * b, n_r)  # V^-1 W^T
-        S = U - torch.sparse.mm(W, Z)
-        rhs = -g_c + Z.T @ g_p
+        # Subtract once: individually subtracting many small terms from U loses them in float32.
+        S = torch.zeros_like(U)
+        _point_contributions(S, V_inv, cross_groups)
+        S.neg_().add_(U)
+        v_inv_g = (V_inv @ g_p.reshape(n_p, b, 1)).reshape(-1, 1)
+        rhs = -g_c + torch.sparse.mm(W, v_inv_g)[:, 0]
         L, info = torch.linalg.cholesky_ex(S)
         # In float32, rounding can make S numerically indefinite: fall back to LU then.
         d_c = torch.cholesky_solve(rhs[:, None], L)[:, 0] if info.item() == 0 else torch.linalg.solve(S, rhs)
-        d_p = -(V_inv @ (g_p + torch.sparse.mm(W.t(), d_c[:, None])[:, 0]).reshape(n_p, b, 1)).reshape(-1)
+        d_p = -(V_inv @ (g_p + torch.sparse.mm(Wt, d_c[:, None])[:, 0]).reshape(n_p, b, 1)).reshape(-1)
         return torch.cat([d_c, d_p])
 
 
