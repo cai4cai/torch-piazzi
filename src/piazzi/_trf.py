@@ -358,7 +358,7 @@ def trf(
         lb, ub = parts
         if not bool((lb < ub).all()):
             raise ValueError("each lower bound must be strictly less than the upper bound")
-        if not bool(((x >= lb) & (x <= ub)).all()):
+        if not _in_bounds(x, lb, ub):
             raise ValueError("x0 is infeasible: it lies outside the bounds")
         x = _make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
     counts = {"sys": 0, "f": 0, "linear": 0}

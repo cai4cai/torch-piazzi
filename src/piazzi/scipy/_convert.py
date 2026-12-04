@@ -7,6 +7,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from .._common import transfer
+
 __all__ = ["bounds_to_scipy", "iteration_callback", "n2t", "t2n", "to_scipy_array"]
 
 
@@ -39,8 +41,7 @@ def n2t(a, like: torch.Tensor) -> torch.Tensor:
     """
     if np.iscomplexobj(a):
         raise TypeError("complex values are not supported (complex-step derivatives cannot pass through PyTorch)")
-    # Cast on the CPU, then move, for the same reason as in t2n.
-    return torch.from_numpy(np.array(a, dtype=np.float64)).to(like.dtype).to(like.device)
+    return transfer(torch.from_numpy(np.array(a, dtype=np.float64)), like.device, like.dtype)
 
 
 def to_scipy_array(v):

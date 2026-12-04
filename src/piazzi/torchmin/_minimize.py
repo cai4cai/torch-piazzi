@@ -44,17 +44,6 @@ def quiet_torchmin_warnings():
         yield
 
 
-def _clone_tree(aux):
-    """Clone every tensor in a (nested) dict / list / tuple."""
-    if isinstance(aux, torch.Tensor):
-        return aux.clone()
-    if isinstance(aux, dict):
-        return {k: _clone_tree(v) for k, v in aux.items()}
-    if isinstance(aux, (list, tuple)):
-        return type(aux)(_clone_tree(v) for v in aux)
-    return aux
-
-
 def minimize(
     fun: Callable,
     x0: torch.Tensor,
@@ -193,7 +182,7 @@ def minimize(
             xflat.clone().reshape(shape),
             loss.clone(),
             state["start"],
-            _clone_tree(aux),
+            detach_tree(aux, clone=True),
             not torch.equal(xflat, state["x"]),
             counts["fg"],
             0,
@@ -241,7 +230,7 @@ def minimize(
     result = OptimizeResult(
         x=xflat.reshape(shape),
         fun=loss,
-        aux=_clone_tree(aux),
+        aux=detach_tree(aux, clone=True),
         n_iter=int(res.nit),
         n_fun_grad=counts["fg"],
         n_fun=0,

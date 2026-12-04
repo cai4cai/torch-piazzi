@@ -3,6 +3,7 @@
 import itertools
 import subprocess
 import sys
+from collections import namedtuple
 
 import pytest
 import torch
@@ -244,3 +245,19 @@ def test_aux_is_not_shared_between_callback_and_result():
         callback=callback,
     )
     assert torch.equal(res.aux["r"], res.x) and res.aux["r"].abs().sum() > 0
+
+
+@needs_torchmin
+def test_namedtuple_aux_keeps_its_type():
+    aux_type = namedtuple("Aux", "point loss")
+    seen = []
+    res = pzt.minimize(
+        lambda x: (rosen(x), aux_type(x, rosen(x))),
+        torch.tensor([-1.2, 1.0], dtype=torch.float64),
+        "bfgs",
+        has_aux=True,
+        callback=lambda info: seen.append(info.aux),
+    )
+    assert seen and all(isinstance(aux, aux_type) for aux in seen)
+    assert isinstance(res.aux, aux_type) and torch.equal(res.aux.point, res.x)
+    assert not res.aux.point.requires_grad and not res.aux.loss.requires_grad
