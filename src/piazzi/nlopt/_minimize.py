@@ -4,16 +4,17 @@
 
 from __future__ import annotations
 
-import contextlib
 import re
 from collections.abc import Callable
 from typing import Any
 
 import nlopt
+import numpy as np
 import torch
 
-from .._charts import chart_for
+from .._charts import FixedAnchor, ScaledVariables, chart_for
 from .._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, split_aux
+from .._lbfgsb import parse_bounds
 from .._manifolds import Manifold, XScale
 from .._numpy import n2t, t2n
 
@@ -46,6 +47,7 @@ def minimize(
     x0: torch.Tensor,
     method: str = "LN_BOBYQA",
     *,
+    bounds: Any = None,
     manifold: Manifold | None = None,
     x_scale: XScale | None = None,
     has_aux: bool = False,
@@ -55,8 +57,8 @@ def minimize(
 ) -> OptimizeResult:
     """Minimise a scalar function with an NLopt algorithm, from ``x0``.
 
-    The calling convention of :func:`piazzi.scipy.minimize` (without bounds and the
-    SciPy-specific arguments). ``method`` is the name of an NLopt algorithm (``nlopt.LN_BOBYQA``,
+    The calling convention of :func:`piazzi.scipy.minimize` (without the SciPy-specific
+    arguments). ``method`` is the name of an NLopt algorithm (``nlopt.LN_BOBYQA``,
     ``nlopt.LD_LBFGS``, ...). Algorithms named ``LD_*`` and ``GD_*`` get the value and the gradient
     from autograd, counted in ``n_fun_grad``. Algorithms named ``LN_*`` and ``GN_*`` get value-only
     evaluations under ``torch.no_grad()``, counted in ``n_fun``.
@@ -74,18 +76,25 @@ def minimize(
     converged when NLopt reports ``FTOL_REACHED`` or ``XTOL_REACHED``; ``message`` gives NLopt's
     result name otherwise.
 
+    ``bounds`` are NLopt's own: every algorithm but ``LN_NEWUOA`` (which would ignore them; use
+    ``LN_NEWUOA_BOUND``) keeps its evaluations inside the box, and the global ones (``GN_*``, ``GD_*``)
+    need finite bounds on every variable. An ``x0`` outside the box is projected onto it, as in
+    :func:`piazzi.lbfgs`, so ``fun`` receives the projected point first.
+
     NLopt has no ``x_scale`` and no manifolds of its own, so the wrapper changes the variables NLopt
     sees, as :func:`piazzi.scipy.minimize` does; ``fun``, ``callback`` and ``result.x`` still see ``x``:
 
     - with ``x_scale`` alone, NLopt works in ``y = x / x_scale``, an exact change of variables:
       ``fun`` receives ``x0 + x_scale * (y - y0)``, so ``x0`` itself first. ``xtol_rel`` keeps its
       meaning, since each ``y_i`` is ``x_i / x_scale_i``; ``xtol_abs`` and ``initial_step`` are in
-      units of ``x_scale``;
+      units of ``x_scale``. ``bounds`` are converted by the same map, and the points ``fun`` receives
+      are clamped to the box, which rounding in the map could leave by an ulp;
     - with ``manifold``, NLopt optimises the tangent coordinates ``delta`` of a chart fixed at ``x0``,
       ``x = manifold.plus(x0, delta)`` (scaled by ``x_scale``, as for the native solvers), for the
       whole run: piazzi's own solvers re-centre the chart at every step, NLopt runs its own loop. Away
       from ``x0`` the chart distorts directions (see the manifolds guide), and ``xtol_rel`` is relative
-      to ``delta``, the distance from ``x0``. The manifold needs at least one degree of freedom.
+      to ``delta``, the distance from ``x0``. ``bounds`` are not supported, and the manifold needs at
+      least one degree of freedom.
 
     In both cases ``initial_step`` defaults to 1 in NLopt's variables, one ``x_scale`` along each
     coordinate, rather than NLopt's own default of ``abs(y0)``, which would undo ``x_scale``. NLopt's
@@ -100,6 +109,10 @@ def minimize(
         method (str, optional): the name of an NLopt algorithm. Default: ``"LN_BOBYQA"``
 
     Keyword Args:
+        bounds (tuple or Tensor, optional): the box ``lb <= x <= ub``, as in :func:`piazzi.lbfgs`: a
+            ``(lb, ub)`` pair, each a float or a tensor of the shape of ``x0`` (``-inf`` / ``inf`` for
+            none), an ``(n, 2)`` tensor of ``(min, max)`` rows, or an object with ``lb`` and ``ub``
+            attributes such as :class:`scipy.optimize.Bounds`. Default: ``None``
         manifold (Manifold, optional): keeps ``x`` on a manifold, through a chart fixed at ``x0``
             (see above). Default: ``None``
         x_scale (float or Tensor, optional): the characteristic size of each variable, as in
@@ -121,8 +134,9 @@ def minimize(
         - :func:`piazzi.scipy.minimize`: the same calling convention for SciPy's minimisers.
 
     Raises:
-        ValueError: if ``method`` is not an NLopt algorithm, an option is unknown, ``fun`` does not
-            return a scalar, or it is not finite at ``x0``.
+        ValueError: if ``method`` is not an NLopt algorithm, an option is unknown, the bounds do not
+            suit the algorithm or the manifold, NLopt rejects the problem before evaluating ``fun``,
+            ``fun`` does not return a scalar, or it is not finite at ``x0``.
 
     Example::
 
@@ -141,16 +155,34 @@ def minimize(
     ):
         raise ValueError(f"unknown NLopt algorithm {method!r}: use a name such as 'LN_BOBYQA' or 'LD_LBFGS'")
     need_grad = method.startswith(("LD_", "GD_"))
+    box: tuple[torch.Tensor, torch.Tensor] | None = None
+    if bounds is not None:
+        flat, user_shape = check_x0(x0)
+        lower, upper = parse_bounds(bounds, flat, user_shape)  # flat, like x0, as for piazzi.lbfgs
+        if not bool(torch.isinf(lower).all() and torch.isinf(upper).all()):
+            box = lower, upper
+            x0 = torch.clamp(flat, lower, upper).reshape(user_shape)  # an x0 outside the box is projected onto it
     chart = chart_for(x0, manifold, x_scale)  # NLopt has neither x_scale nor manifolds of its own
+    if box is not None and isinstance(chart, FixedAnchor):
+        raise ValueError("bounds are not supported with manifold=")
+    if box is not None and isinstance(chart, ScaledVariables):
+        box = chart.box(*box)  # by the chart's map, y = y0 + (x - x0) / x_scale
     if chart is not None:
         fun, x0, callback = chart.wrap_fun(fun), chart.x0, chart.wrap_callback(callback)
     x, shape = check_x0(x0)
+    if method.startswith("G") and (box is None or not bool(torch.isfinite(torch.cat(box)).all())):
+        raise ValueError(f"the global algorithm {method} needs finite bounds on every variable")
+    if method == "LN_NEWUOA" and box is not None:  # NLopt would ignore them and evaluate outside the box
+        raise ValueError("LN_NEWUOA does not support bounds: use LN_NEWUOA_BOUND (or LN_BOBYQA)")
 
     settings = DEFAULT_OPTIONS | dict(options or {})
     if chart is not None and not {"initial_step", "default_initial_step"} & settings.keys():
-        # NLopt's default step is abs(y0) (1 where it is 0): in a chart, a unit step is one x_scale.
-        settings["initial_step"] = 1.0
+        # NLopt's default step falls back on abs(y0): in a chart, a unit step is one x_scale.
+        settings["initial_step"] = _unit_initial_step(t2n(x), *(t2n(b) for b in box) if box else (None, None))
     opt = nlopt.opt(getattr(nlopt, method), x.numel())
+    if box is not None:
+        opt.set_lower_bounds(t2n(box[0]))
+        opt.set_upper_bounds(t2n(box[1]))
     for key, value in settings.items():
         setter = getattr(opt, f"set_{key}", None)
         if setter is None:
@@ -226,10 +258,15 @@ def minimize(
     opt.set_min_objective(objective)
     x_start = t2n(x)
     # ForcedStop after force_stop(), or one of NLopt's own failure codes, which last_optimize_result() reports.
-    with contextlib.suppress(Exception):
+    failure: Exception | None = None
+    try:
         opt.optimize(x_start)
+    except Exception as e:
+        failure = e
     if error is not None:
         raise error
+    if failure is not None and n_fun + n_fun_grad == 0:  # NLopt rejected the problem before evaluating anything
+        raise ValueError(f"NLopt did not start: {type(failure).__name__} {failure}".rstrip()) from failure
     if best_x is None or best_fun is None:
         raise ValueError("fun is not finite at x0, so NLopt has no point to start from")
 
@@ -251,3 +288,25 @@ def minimize(
         raw=opt,
     )
     return result if chart is None else chart.result(result)
+
+
+def _unit_initial_step(x: np.ndarray, lower: np.ndarray | None, upper: np.ndarray | None) -> np.ndarray:
+    """NLopt's default initial step at ``x`` in the box, but 1 where NLopt would fall back on ``abs(x)``.
+
+    The rule of ``nlopt_set_default_initial_step`` (NLopt 2.7 to 2.11): a quarter of the box, or three quarters of
+    the distance to a nearer bound, or 1.1 times the distance to the only finite bound. BOBYQA, for one, rejects a
+    step wider than the box allows.
+    """
+    step = np.full(x.shape, np.inf)
+    if lower is not None and upper is not None:
+        width = upper - lower
+        finite = np.isfinite(width) & (width > 0)
+        step[finite] = 0.25 * width[finite]
+        for room in (upper - x, x - lower):  # the distances to the upper and the lower bound
+            near = np.isfinite(room) & (room > 0) & (room < step)
+            step[near] = 0.75 * room[near]
+        for room in (upper - x, x - lower):
+            one_sided = np.isinf(step) & np.isfinite(room) & (np.abs(room) < np.abs(step))
+            step[one_sided] = 1.1 * room[one_sided]
+    step[~np.isfinite(step) | (np.abs(step) <= 1e-300)] = 1.0  # NLopt uses abs(x) here, which would undo x_scale
+    return step

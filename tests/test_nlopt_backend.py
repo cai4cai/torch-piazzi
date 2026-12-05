@@ -160,3 +160,111 @@ def test_euclidean_manifold_is_plain_vectors():
 def test_manifold_needs_a_free_parameter():
     with pytest.raises(ValueError, match="at least one free parameter"):
         pzn.minimize(torch.sum, torch.ones(2), manifold=piazzi.Subset(2, [0, 1]))
+
+
+# Bounds: NLopt's own, through set_lower_bounds and set_upper_bounds
+
+LOWER = torch.tensor([0.0, -1.0], dtype=torch.float64)
+UPPER = torch.tensor([0.5, 1.0], dtype=torch.float64)
+BOX_MINIMISER = torch.tensor([0.5, -1.0], dtype=torch.float64)  # quadratic's centre (1, -2) projected onto the box
+
+
+@pytest.mark.parametrize("x_scale", [None, SCALE])
+@pytest.mark.parametrize("method", ["LN_BOBYQA", "LN_COBYLA", "LN_NELDERMEAD", "LN_NEWUOA_BOUND", "LD_LBFGS", "LD_MMA"])
+def test_bounds_keep_every_evaluation_in_the_box(method, x_scale):
+    seen = []
+
+    def recording(x):
+        seen.append(x.detach().clone())
+        return quadratic(x)
+
+    x0 = torch.tensor([0.25, 0.5], dtype=torch.float64)
+    options = {"maxeval": 2000, "xtol_rel": 1e-10}
+    res = pzn.minimize(recording, x0, method, bounds=(LOWER, UPPER), x_scale=x_scale, options=options)
+    points = torch.stack(seen)
+    assert bool(((points >= LOWER) & (points <= UPPER)).all())
+    torch.testing.assert_close(res.x, BOX_MINIMISER, atol=1e-6, rtol=0)
+
+
+def test_bounds_take_the_forms_of_piazzi_lbfgs():
+    x0 = torch.tensor([0.25, 0.5], dtype=torch.float64)
+    ref = pzn.minimize(quadratic, x0, "LD_LBFGS", bounds=(LOWER, UPPER))
+
+    class Box:  # an object with lb and ub, as scipy.optimize.Bounds
+        lb, ub = LOWER, UPPER
+
+    for bounds in (torch.stack([LOWER, UPPER], 1), Box()):
+        res = pzn.minimize(quadratic, x0, "LD_LBFGS", bounds=bounds)
+        assert torch.equal(res.x, ref.x) and res.n_fun_grad == ref.n_fun_grad
+    one_sided = pzn.minimize(quadratic, x0, "LD_LBFGS", bounds=(0.0, torch.inf))  # floats: the same for every entry
+    torch.testing.assert_close(one_sided.x, torch.tensor([1.0, 0.0], dtype=torch.float64), atol=1e-6, rtol=0)
+
+
+def test_x0_outside_the_box_is_projected_onto_it():
+    # As in piazzi.lbfgs. NLopt itself rejects such an x0 (invalid_argument).
+    seen = []
+
+    def recording(x):
+        seen.append(x.detach().clone())
+        return quadratic(x)
+
+    x0 = torch.tensor([2.0, -3.0], dtype=torch.float64)
+    res = pzn.minimize(recording, x0, "LN_BOBYQA", bounds=(LOWER, UPPER))
+    assert torch.equal(seen[0], torch.tensor([0.5, -1.0], dtype=torch.float64))
+    torch.testing.assert_close(res.x, BOX_MINIMISER, atol=1e-6, rtol=0)
+    assert torch.equal(x0, torch.tensor([2.0, -3.0], dtype=torch.float64))  # not modified
+
+
+def test_x_scale_with_bounds_never_rounds_outside_the_box():
+    # Regression: x = x0 + x_scale * (y - y0) at y on the converted bound fell an ulp below the bound for these
+    # values, so a solver that stopped on the bound evaluated fun outside the box. The chart now clamps the point.
+    x0 = torch.tensor([-0.59, -2.9], dtype=torch.float64)
+    lower = torch.tensor([-1.24, -torch.inf], dtype=torch.float64)
+    upper = torch.full((2,), torch.inf, dtype=torch.float64)
+    scale = torch.tensor([0.91, 1.0], dtype=torch.float64)
+    seen = []
+
+    def recording(x):
+        seen.append(x.detach().clone())
+        return (x[0] + 5) ** 2 + (x[1] - 1) ** 2  # the minimiser in the box is on the lower bound of x[0]
+
+    res = pzn.minimize(recording, x0, "LD_LBFGS", bounds=(lower, upper), x_scale=scale)
+    assert min(x[0].item() for x in seen) >= -1.24
+    assert res.x[0].item() == -1.24
+
+
+@pytest.mark.parametrize("method", ["LN_BOBYQA", "LN_NELDERMEAD", "LD_MMA"])
+def test_x_scale_initial_step_fits_a_narrow_box(method):
+    # Regression: in a chart the initial step was 1 (one x_scale) whatever the box, and BOBYQA rejects a step wider
+    # than the box allows (invalid_argument). The step now follows NLopt's rule for a box, with 1 for abs(y0).
+    lower = torch.tensor([0.0, 0.0], dtype=torch.float64)
+    upper = torch.tensor([1.0, 0.05], dtype=torch.float64)
+    centre = torch.tensor([3.0, 0.02], dtype=torch.float64)
+    x0 = torch.tensor([0.5, 0.01], dtype=torch.float64)
+    res = pzn.minimize(
+        lambda x: ((x - centre) ** 2).sum(), x0, method, bounds=(lower, upper), x_scale=SCALE, options={"maxeval": 800}
+    )
+    torch.testing.assert_close(res.x, torch.tensor([1.0, 0.02], dtype=torch.float64), atol=1e-5, rtol=0)
+
+
+def test_bounds_that_do_not_suit_the_algorithm_raise():
+    x0 = torch.tensor([0.25, 0.5], dtype=torch.float64)
+    with pytest.raises(ValueError, match="LN_NEWUOA_BOUND"):  # NLopt would ignore them and leave the box
+        pzn.minimize(quadratic, x0, "LN_NEWUOA", bounds=(LOWER, UPPER))
+    for bounds in (None, (LOWER, torch.full((2,), torch.inf, dtype=torch.float64))):
+        with pytest.raises(ValueError, match="needs finite bounds"):
+            pzn.minimize(quadratic, x0, "GN_DIRECT_L", bounds=bounds)
+    res = pzn.minimize(quadratic, x0, "GN_DIRECT_L", bounds=(LOWER, UPPER), options={"maxeval": 2000})
+    torch.testing.assert_close(res.x, BOX_MINIMISER, atol=1e-3, rtol=0)
+    with pytest.raises(ValueError, match="manifold"):
+        pzn.minimize(torch.sum, torch.eye(3), bounds=(-1.0, 1.0), manifold=piazzi.SO3())
+    with pytest.raises(ValueError, match="infeasible"):
+        pzn.minimize(quadratic, x0, bounds=(UPPER, LOWER))
+
+
+def test_a_problem_nlopt_rejects_is_an_error_not_a_non_finite_start():
+    # NLopt raises invalid_argument before any evaluation (here: BOBYQA's first step is wider than the box allows); the
+    # wrapper used to report that fun was not finite at x0.
+    x0 = torch.tensor([0.25, 0.5], dtype=torch.float64)
+    with pytest.raises(ValueError, match="NLopt did not start"):
+        pzn.minimize(quadratic, x0, "LN_BOBYQA", bounds=(LOWER, UPPER), options={"initial_step": 5.0})
