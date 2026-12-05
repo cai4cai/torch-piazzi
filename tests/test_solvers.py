@@ -602,6 +602,14 @@ def test_lbfgs_full_step_far_beyond_float_noise_is_not_convergence():
     assert not res.converged and res.message != "step below step_tol", res.message
 
 
+def test_bfgs_short_step_in_a_curved_valley_is_not_convergence():
+    """#151: Rosenbrock from (-12, 10) crawls along the valley with steps below step_tol at a point whose
+    gradient norm is 0.65 (loss 9.18). A short step alone must not report convergence there."""
+    x0 = torch.tensor([-12.0, 10.0], dtype=torch.float64)
+    res = piazzi.bfgs(rosen, x0, max_iter=5000)
+    assert res.converged and res.fun.item() < 1e-10, (res.message, res.fun.item(), res.x)
+
+
 def test_gauss_newton_flat_backtracked_trial_ends_the_line_search():
     """A loss that is flat (to rounding) for tiny steps and much higher for larger ones: the line
     search used to accept a flat backtracked trial, then repeat the same search until max_iter."""
