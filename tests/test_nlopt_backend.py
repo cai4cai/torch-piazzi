@@ -100,3 +100,63 @@ def test_unknown_method_and_option_raise():
 def test_public_name_is_the_native_result_type():
     res = pzn.minimize(quadratic, torch.zeros(2, dtype=torch.float64))
     assert isinstance(res, piazzi.OptimizeResult)
+
+
+# x_scale and manifolds: NLopt has neither, so the wrapper changes the variables it sees (piazzi._charts)
+
+SCALE = torch.tensor([10.0, 0.1], dtype=torch.float64)
+
+
+def rosen(x):
+    return 100 * (x[1] - x[0] ** 2) ** 2 + (1 - x[0]) ** 2
+
+
+@pytest.mark.parametrize("method", ["LN_BOBYQA", "LN_NELDERMEAD", "LD_LBFGS"])
+def test_x_scale_is_an_exact_change_of_variables(method):
+    # The run is the one on the objective in y = x / x_scale, with a unit initial step in y, and fun sees x0 first.
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
+    seen = []
+
+    def recording(x):
+        seen.append(x.detach().clone())
+        return rosen(x)
+
+    options = {"maxeval": 3000, "ftol_rel": 1e-14}
+    res = pzn.minimize(recording, x0, method, x_scale=SCALE, options=options)
+    y0 = x0 / SCALE
+    ref = pzn.minimize(lambda y: rosen(x0 + SCALE * (y - y0)), y0, method, options={**options, "initial_step": 1.0})
+    assert torch.equal(seen[0], x0)
+    torch.testing.assert_close(res.x, x0 + SCALE * (ref.x - y0))
+    assert (res.n_iter, res.n_fun_grad, res.n_fun) == (ref.n_iter, ref.n_fun_grad, ref.n_fun)
+    torch.testing.assert_close(res.x, torch.ones(2, dtype=torch.float64), atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("given", [None, 0.5])
+def test_x_scale_sets_the_initial_step(given):
+    # NLopt's default initial step is abs(y0), which with y0 = x0 / x_scale is abs(x0) in x: BOBYQA, which rescales
+    # its variables by that step, would ignore x_scale. The default is one x_scale instead; a given step is kept.
+    x0 = torch.tensor([3.0, 2.0], dtype=torch.float64)
+    seen = []
+
+    def recording(x):
+        seen.append(x.detach().clone())
+        return quadratic(x)
+
+    options = {"maxeval": 5} if given is None else {"maxeval": 5, "initial_step": given}
+    pzn.minimize(recording, x0, "LN_BOBYQA", x_scale=SCALE, options=options)
+    steps = torch.stack(seen[1:3]) - x0  # BOBYQA's first points step along each coordinate in turn
+    expected = (1.0 if given is None else given) * SCALE
+    torch.testing.assert_close(steps.abs().sum(0), expected)
+
+
+def test_euclidean_manifold_is_plain_vectors():
+    # piazzi.Euclidean is no manifold: NLopt gets the plain variables and its own default initial step.
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
+    res = pzn.minimize(rosen, x0, "LN_BOBYQA", manifold=piazzi.Euclidean())
+    ref = pzn.minimize(rosen, x0, "LN_BOBYQA")
+    assert torch.equal(res.x, ref.x) and res.n_fun == ref.n_fun
+
+
+def test_manifold_needs_a_free_parameter():
+    with pytest.raises(ValueError, match="at least one free parameter"):
+        pzn.minimize(torch.sum, torch.ones(2), manifold=piazzi.Subset(2, [0, 1]))

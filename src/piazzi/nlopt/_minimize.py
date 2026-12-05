@@ -12,7 +12,10 @@ from typing import Any
 import nlopt
 import torch
 
+from .._charts import chart_for
 from .._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, split_aux
+from .._manifolds import Manifold, XScale
+from .._numpy import n2t, t2n
 
 __all__ = ["minimize"]
 
@@ -43,6 +46,8 @@ def minimize(
     x0: torch.Tensor,
     method: str = "LN_BOBYQA",
     *,
+    manifold: Manifold | None = None,
+    x_scale: XScale | None = None,
     has_aux: bool = False,
     callback: Callback | None = None,
     verbose: bool = False,
@@ -50,7 +55,7 @@ def minimize(
 ) -> OptimizeResult:
     """Minimise a scalar function with an NLopt algorithm, from ``x0``.
 
-    The calling convention of :func:`piazzi.scipy.minimize` (without the manifold, bounds and
+    The calling convention of :func:`piazzi.scipy.minimize` (without bounds and the
     SciPy-specific arguments). ``method`` is the name of an NLopt algorithm (``nlopt.LN_BOBYQA``,
     ``nlopt.LD_LBFGS``, ...). Algorithms named ``LD_*`` and ``GD_*`` get the value and the gradient
     from autograd, counted in ``n_fun_grad``. Algorithms named ``LN_*`` and ``GN_*`` get value-only
@@ -69,12 +74,37 @@ def minimize(
     converged when NLopt reports ``FTOL_REACHED`` or ``XTOL_REACHED``; ``message`` gives NLopt's
     result name otherwise.
 
+    NLopt has no ``x_scale`` and no manifolds of its own, so the wrapper changes the variables NLopt
+    sees, as :func:`piazzi.scipy.minimize` does; ``fun``, ``callback`` and ``result.x`` still see ``x``:
+
+    - with ``x_scale`` alone, NLopt works in ``y = x / x_scale``, an exact change of variables:
+      ``fun`` receives ``x0 + x_scale * (y - y0)``, so ``x0`` itself first. ``xtol_rel`` keeps its
+      meaning, since each ``y_i`` is ``x_i / x_scale_i``; ``xtol_abs`` and ``initial_step`` are in
+      units of ``x_scale``;
+    - with ``manifold``, NLopt optimises the tangent coordinates ``delta`` of a chart fixed at ``x0``,
+      ``x = manifold.plus(x0, delta)`` (scaled by ``x_scale``, as for the native solvers), for the
+      whole run: piazzi's own solvers re-centre the chart at every step, NLopt runs its own loop. Away
+      from ``x0`` the chart distorts directions (see the manifolds guide), and ``xtol_rel`` is relative
+      to ``delta``, the distance from ``x0``. The manifold needs at least one degree of freedom.
+
+    In both cases ``initial_step`` defaults to 1 in NLopt's variables, one ``x_scale`` along each
+    coordinate, rather than NLopt's own default of ``abs(y0)``, which would undo ``x_scale``. NLopt's
+    COBYLA and BOBYQA rescale their variables by the initial step, and the other local derivative-free
+    algorithms start their search with it.
+
     Args:
         fun (Callable): the objective, ``fun(x)`` returning a scalar tensor, or ``(value, aux)``
             with ``has_aux=True``. It is called with a tensor shaped like ``x0``, in the dtype and on
             the device of ``x0``.
         x0 (Tensor): the starting point, a floating-point tensor of any shape.
         method (str, optional): the name of an NLopt algorithm. Default: ``"LN_BOBYQA"``
+
+    Keyword Args:
+        manifold (Manifold, optional): keeps ``x`` on a manifold, through a chart fixed at ``x0``
+            (see above). Default: ``None``
+        x_scale (float or Tensor, optional): the characteristic size of each variable, as in
+            :func:`piazzi.minimize`: a positive float, or a tensor of shape ``(n,)`` with ``n`` the
+            size of ``x0`` (the number of tangent coordinates with a manifold). Default: ``None``
         has_aux (bool, optional): whether ``fun`` returns ``(value, aux)``. Default: ``False``
         callback (Callable, optional): called with a :class:`piazzi.IterationInfo` at each iteration,
             which is an evaluation that lowers the best value. Returning True stops the run.
@@ -86,6 +116,9 @@ def minimize(
     Returns:
         OptimizeResult: the best point evaluated (``x``, ``fun``, ``aux``), the counts, ``converged``
         and ``message``. ``raw`` is the ``nlopt.opt`` object.
+
+    See Also:
+        - :func:`piazzi.scipy.minimize`: the same calling convention for SciPy's minimisers.
 
     Raises:
         ValueError: if ``method`` is not an NLopt algorithm, an option is unknown, ``fun`` does not
@@ -108,10 +141,15 @@ def minimize(
     ):
         raise ValueError(f"unknown NLopt algorithm {method!r}: use a name such as 'LN_BOBYQA' or 'LD_LBFGS'")
     need_grad = method.startswith(("LD_", "GD_"))
+    chart = chart_for(x0, manifold, x_scale)  # NLopt has neither x_scale nor manifolds of its own
+    if chart is not None:
+        fun, x0, callback = chart.wrap_fun(fun), chart.x0, chart.wrap_callback(callback)
     x, shape = check_x0(x0)
-    dtype, device = x0.dtype, x0.device
 
     settings = DEFAULT_OPTIONS | dict(options or {})
+    if chart is not None and not {"initial_step", "default_initial_step"} & settings.keys():
+        # NLopt's default step is abs(y0) (1 where it is 0): in a chart, a unit step is one x_scale.
+        settings["initial_step"] = 1.0
     opt = nlopt.opt(getattr(nlopt, method), x.numel())
     for key, value in settings.items():
         setter = getattr(opt, f"set_{key}", None)
@@ -131,7 +169,7 @@ def minimize(
     def objective(xn, grad):
         nonlocal n_fun, n_fun_grad, n_iter, best_x, best_fun, best_aux, fun_start, error, stop_message
         try:
-            point = torch.tensor(xn, dtype=dtype, device=device).reshape(shape)
+            point = n2t(xn, x).reshape(shape)
             if need_grad:
                 point.requires_grad_(True)
                 value, aux = split_aux(fun(point), has_aux)
@@ -154,7 +192,7 @@ def minimize(
                     stop_message = "non-finite gradient at a trial point: NLopt stopped"
                     opt.force_stop()
                     return float("nan")
-                grad[:] = g.detach().reshape(-1).cpu().numpy()
+                grad[:] = t2n(g).reshape(-1)
             start = f.clone() if fun_start is None else fun_start
             fun_start = start
             if best_fun is None or bool(f < best_fun):
@@ -186,7 +224,7 @@ def minimize(
             return float("nan")
 
     opt.set_min_objective(objective)
-    x_start = x.detach().to("cpu", torch.float64).numpy().copy()
+    x_start = t2n(x)
     # ForcedStop after force_stop(), or one of NLopt's own failure codes, which last_optimize_result() reports.
     with contextlib.suppress(Exception):
         opt.optimize(x_start)
@@ -201,7 +239,7 @@ def minimize(
         message, converged = stop_message, False
     else:
         message, converged = name, name in _CONVERGED
-    return OptimizeResult(
+    result = OptimizeResult(
         x=best_x,
         fun=best_fun,
         aux=best_aux,
@@ -212,3 +250,4 @@ def minimize(
         message=message,
         raw=opt,
     )
+    return result if chart is None else chart.result(result)
