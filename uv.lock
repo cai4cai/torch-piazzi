@@ -480,6 +480,19 @@ wheels = [
 ]
 
 [[package]]
+name = "cma"
+version = "4.6.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/03/21/37ceb4618fb381b38e584ec91ee14a62cf544f917e59e771e44684b19cb3/cma-4.6.0.tar.gz", hash = "sha256:0445d917d17d0a67f32564ac3f5abfe31bf52bd94cda5a54826a6f13efa83a18", size = 345459, upload-time = "2026-11-15T20:22:31.233Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/68/d4/a591dd5ab88bd701cc6eb99cff506a9bf4a59844aec2a715dfc41b320e47/cma-4.6.0-py3-none-any.whl", hash = "sha256:96c76678756d36b600ce6150caa30a62933fc652b4e22cc987746a2b1561db6a", size = 357022, upload-time = "2026-11-15T20:22:29.669Z" },
+]
+
+[[package]]
 name = "colorama"
 version = "0.4.6"
 source = { registry = "https://pypi.org/simple" }
@@ -2544,6 +2557,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+cma = [
+    { name = "cma" },
+]
 nlopt = [
     { name = "nlopt" },
 ]
@@ -2563,6 +2579,7 @@ torchmin = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "cma" },
     { name = "nlopt", marker = "python_full_version < '3.15'" },
     { name = "pypose" },
     { name = "pyright", extra = ["nodejs"] },
@@ -2574,6 +2591,7 @@ dev = [
     { name = "torchsparsegradutils" },
 ]
 docs = [
+    { name = "cma" },
     { name = "furo" },
     { name = "matplotlib" },
     { name = "myst-nb" },
@@ -2607,6 +2625,7 @@ notebooks = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cma", marker = "extra == 'cma'", specifier = ">=4" },
     { name = "nlopt", marker = "extra == 'nlopt'", specifier = ">=2.7" },
     { name = "pypose", marker = "extra == 'pypose'", specifier = ">=0.9" },
     { name = "pytorch-minimize", marker = "extra == 'torchmin'", specifier = ">=0.1.0" },
@@ -2614,10 +2633,11 @@ requires-dist = [
     { name = "torch", specifier = ">=2.15" },
     { name = "torchsparsegradutils", marker = "extra == 'sparse'", specifier = ">=0.2.7" },
 ]
-provides-extras = ["nlopt", "pypose", "scipy", "sparse", "torchmin"]
+provides-extras = ["cma", "nlopt", "pypose", "scipy", "sparse", "torchmin"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "cma", specifier = ">=4" },
     { name = "nlopt", marker = "python_full_version < '3.15'", specifier = ">=2.7" },
     { name = "pypose", specifier = ">=0.9" },
     { name = "pyright", extras = ["nodejs"], specifier = "==1.1.414" },
@@ -2628,6 +2648,7 @@ dev = [
     { name = "torchsparsegradutils", specifier = ">=0.2.7" },
 ]
 docs = [
+    { name = "cma", specifier = ">=4" },
     { name = "furo", specifier = ">=2024.8.6" },
     { name = "matplotlib", specifier = ">=3.8.4" },
     { name = "myst-nb", specifier = ">=1.1" },

@@ -22,6 +22,7 @@ import piazzi
         "torchmin-trust-exact",
         "nlopt-LD_LBFGS",
         "nlopt-LN_BOBYQA",
+        "cma",
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -69,6 +70,12 @@ def test_fixed_anchor_backends_match_an_explicit_retraction(backend, dtype, devi
         # The reference starts at delta = 0 too, where NLopt's default initial step is 1, as the wrapper's is.
         solve, callback = pzn.minimize, seen.append
         options = {"method": backend.removeprefix("nlopt-"), "options": {"maxeval": 2000, "ftol_rel": 1e-12}}
+    elif backend == "cma":
+        if find_spec("cma") is None:
+            pytest.skip("cma is not installed")
+        import piazzi.cma as pzc  # only here: cma is optional (and import it first: see tests/test_cma_backend.py)
+
+        solve, callback, options = pzc.minimize, seen.append, {"sigma0": 0.2}
     else:
         scipy_optimize = pytest.importorskip("scipy.optimize")
         import piazzi.scipy as pzs
@@ -83,12 +90,14 @@ def test_fixed_anchor_backends_match_an_explicit_retraction(backend, dtype, devi
         scipy_solver = scipy_optimize.least_squares if backend == "scipy-least-squares" else scipy_optimize.minimize
         callback = seen.append if "callback" in inspect.signature(scipy_solver).parameters else None
     result = solve(objective, x0, manifold=manifold, x_scale=scale, callback=callback, has_aux=True, **options)
-    if backend == "scipy-least-squares":
-        # SciPy's least_squares has an x_scale of its own, which the wrapper passes on: the chart is unscaled.
+    if backend in ("scipy-least-squares", "cma"):
+        # SciPy's least_squares and cma have an x_scale of their own, which the wrappers pass on: the chart is unscaled.
         def unscaled(delta):
             return manifold.plus(x0.reshape(-1), delta).reshape_as(x0)
 
-        reference = solve(lambda delta: objective(unscaled(delta)), x0.new_zeros(6), has_aux=True, x_scale=scale)
+        reference = solve(
+            lambda delta: objective(unscaled(delta)), x0.new_zeros(6), has_aux=True, x_scale=scale, **options
+        )
         torch.testing.assert_close(result.x, unscaled(reference.x))
     else:
         reference = solve(lambda delta: objective(point(delta)), x0.new_zeros(6), has_aux=True, **options)
@@ -103,7 +112,7 @@ def test_fixed_anchor_backends_match_an_explicit_retraction(backend, dtype, devi
     assert torch.allclose(result.x, target, atol=1e-4, rtol=0)
     torch.testing.assert_close(result.aux["point"], result.x)
     assert all(info.x.shape == x0.shape for info in seen)
-    if backend != "torch" and not backend.startswith("nlopt-"):  # raw is NLopt's optimiser, which keeps no x
+    if backend not in ("torch", "cma") and not backend.startswith("nlopt-"):  # raw keeps no x for NLopt and cma
         assert result.raw.x.shape == (6,)
 
 
@@ -247,7 +256,7 @@ def test_torch_optim_manifold_recentering_needs_a_manifold():
         piazzi.minimize(torch.sum, torch.ones(2), torch.optim.Adam, options={"manifold_recentering": True})
 
 
-@pytest.mark.parametrize("backend", ["torch", "torchmin", "scipy-minimize", "scipy-least-squares", "nlopt"])
+@pytest.mark.parametrize("backend", ["torch", "torchmin", "scipy-minimize", "scipy-least-squares", "nlopt", "cma"])
 def test_fixed_chart_projects_x0_onto_the_manifold(backend):
     # Regression: the fixed chart used x0 as it was, so a rotation that was only roughly orthogonal (a float32
     # rotation refined in float64, say) reached fun unchanged, and the first step jumped onto SO(3). Like the
@@ -260,6 +269,10 @@ def test_fixed_chart_projects_x0_onto_the_manifold(backend):
     if backend == "nlopt":
         pytest.importorskip("nlopt")
         pzn = pytest.importorskip("piazzi.nlopt")
+    if backend == "cma":
+        if find_spec("cma") is None:
+            pytest.skip("cma is not installed")
+        import piazzi.cma as pzc
 
     manifold = piazzi.SO3()
     noise = 1e-4 * torch.randn(3, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
@@ -279,6 +292,8 @@ def test_fixed_chart_projects_x0_onto_the_manifold(backend):
         pzs.minimize(cost, x0, "BFGS", manifold=manifold)
     elif backend == "nlopt":
         pzn.minimize(cost, x0, "LN_BOBYQA", manifold=manifold, options={"maxeval": 20})
+    elif backend == "cma":
+        pzc.minimize(cost, x0, manifold=manifold, options={"maxfevals": 20})
     else:
         pzs.least_squares(
             lambda R: (seen.append(R.detach().clone()), (R - target).reshape(-1))[1], x0, manifold=manifold

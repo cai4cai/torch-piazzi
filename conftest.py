@@ -17,6 +17,9 @@ collect_ignore_glob.append("src/piazzi/benchmark/notebook.py")
 # Likewise for NLopt (the module raises ImportError without it).
 if not importlib.util.find_spec("nlopt"):
     collect_ignore_glob.append("src/piazzi/nlopt/*")
+# Likewise for cma.
+if not importlib.util.find_spec("cma"):
+    collect_ignore_glob.append("src/piazzi/cma/*")
 # Likewise for PyPose (the modules raise ImportError without it).
 if not importlib.util.find_spec("pypose"):
     collect_ignore_glob.append("src/piazzi/pypose/*")

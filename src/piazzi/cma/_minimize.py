@@ -1,0 +1,295 @@
+"""PyTorch front end for ``cma.CMAEvolutionStrategy``: CMA-ES on a scalar function written in PyTorch."""
+
+from __future__ import annotations
+
+import math
+import warnings
+from collections.abc import Callable
+from typing import Any
+
+import cma
+import numpy as np
+import torch
+
+from .._batch import evaluate_population
+from .._charts import FixedAnchor, chart_for
+from .._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree
+from .._lbfgsb import parse_bounds
+from .._manifolds import Euclidean, Manifold, Scaled, XScale
+from .._numpy import n2t, t2n
+
+__all__ = ["minimize"]
+
+# The reasons of cma's stop() that say the search has settled: the spread of the values (tolfun, tolfunhist, tolfunrel)
+# or of the samples (tolx), or the progress of the mean (tolstagnation, tolxstagnation), fell below a tolerance. The
+# others are limits (maxfevals, maxiter, timeout), a target value (ftarget), signs of trouble (tolupsigma, tolfacupx,
+# tolconditioncov, noeffectaxis, noeffectcoord), or tolflatfitness: a generation whose values are all equal, as on a
+# plateau, or in float32 wherever the values round to the same number (on the NIST problems in float32, a third of the
+# runs that stopped on it had fewer than two correct digits). cma's tolerances are absolute, so a settled run also
+# needs a narrow final distribution to count as converged: see minimize.
+_SETTLED = ("tolfun", "tolfunhist", "tolfunrel", "tolx", "tolstagnation", "tolxstagnation")
+# Options the wrapper sets unless the user does: quiet (cma's own warnings still reach Python's warnings), no output
+# files, and no signals file: by default cma reads options from cma_signals.in in the working directory at every
+# iteration.
+_QUIET = {"verbose": -1, "verb_disp": 0, "verb_log": 0, "signals_filename": ""}
+# cma reports re-parametrising an ill-conditioned covariance matrix (its conditioncov_alleviate option) as a
+# UserWarning, about solutions injected with es.inject, which the wrapper never uses: it is information, not a problem.
+# Silenced for the run only. Remove the filter if cma stops reporting it as a warning.
+_ALLEVIATE_MESSAGE = r"\s*geno-pheno transformation introduced based on the\s+current covariance matrix"
+# Options that have an argument of their own in minimize.
+_ARGUMENTS = {"bounds": "bounds=", "CMA_stds": "x_scale=", "randn": "options['seed']"}
+
+
+def minimize(
+    fun: Callable,
+    x0: torch.Tensor,
+    *,
+    sigma0: float = 0.5,
+    bounds: Any = None,
+    manifold: Manifold | None = None,
+    x_scale: XScale | None = None,
+    has_aux: bool = False,
+    callback: Callback | None = None,
+    verbose: bool = False,
+    options: dict[str, Any] | None = None,
+    fun_batch: Callable | None = None,
+) -> OptimizeResult:
+    """Minimise a scalar function with CMA-ES, the covariance matrix adaptation evolution strategy, from ``x0``.
+
+    The calling convention of :func:`piazzi.scipy.minimize`, for the ``cma`` package's
+    ``CMAEvolutionStrategy``: a derivative-free, population-based method, which samples a generation of
+    points from a normal distribution centred at ``x0`` with standard deviation ``sigma0`` (times
+    ``x_scale``), and adapts the distribution's mean, step size and covariance to the best of them. It
+    searches more globally than a local method and is a baseline for problems with several nearby
+    minima, at the cost of many more evaluations.
+
+    Every evaluation is value-only, under ``torch.no_grad()``, and counted in ``n_fun``: ``x0`` first,
+    then each point of each generation. ``fun_batch``, if given, evaluates a whole generation in one call
+    and counts as one evaluation per point, so ``n_fun`` counts evaluations, not calls. An iteration is a
+    generation: ``callback`` receives a :class:`piazzi.IterationInfo` after each one, with the best
+    point evaluated so far (``accepted`` says whether the generation improved on it), and returning True
+    stops the run. ``n_iter`` counts the generations.
+
+    A non-finite value is never accepted: the point is ranked below every finite point of its
+    generation (cma would replace a NaN by the median of the generation), and the run goes on. A
+    generation with no finite value stops the run. An exception raised by ``fun`` propagates.
+
+    The options are cma's (``popsize``, ``maxfevals``, ``maxiter``, ``tolx``, ``tolfun``,
+    ``BoundaryHandler``, ...; see ``cma.CMAOptions()``), with its defaults, except that the run is
+    quiet (no output files, no display, and no options read from a ``cma_signals.in`` file), and
+    ``seed`` (Default: ``0``) seeds a NumPy generator of the run's own, so that a run is deterministic
+    and leaves NumPy's global random state alone (cma's own ``seed`` reseeds ``numpy.random``). cma checks
+    ``maxfevals`` and ``maxiter`` after each generation, so a run can exceed ``maxfevals`` by up to a
+    generation, plus the evaluations of ``x0`` and of the final mean. When cma stops on its own
+    criteria, the mean of the final distribution, often better than every point sampled, is
+    evaluated once more (cma's ``eval_final_mean``), unless the evaluations reached ``maxfevals``.
+
+    ``converged`` is True when cma stops because the search has settled (the spread of the values or
+    of the samples, or the progress of the mean, fell below one of its tolerances: ``tolfun``,
+    ``tolfunhist``, ``tolfunrel``, ``tolx``, ``tolstagnation`` or ``tolxstagnation``), and the final
+    distribution is narrow: its standard deviation in each variable is at most ``eps ** (1/3)``
+    (``6e-6`` in float64, ``5e-3`` in float32) times the size of the variable at its mean, or
+    ``x_scale`` (1 by default) where that is larger. cma's tolerances are absolute (``tolfun=1e-11``
+    in the units of ``fun``), so on a problem whose values are small they stop the run before ``x``
+    is resolved: ``message`` then says that the spread was too wide, and smaller tolerances let the
+    run go on. Convergence means that the search has settled at a local minimiser, which need not be
+    the global one. A run stopped by a limit (``maxfevals``, ``maxiter``, ``timeout``), by
+    ``ftarget``, by one of cma's signs of trouble (``tolupsigma``, ``tolfacupx``,
+    ``tolconditioncov``, ``noeffectaxis``, ``noeffectcoord``) or by ``tolflatfitness`` (a generation
+    of equal values: a plateau, or in float32 values that round to the same number) has not
+    converged. ``message`` lists cma's reasons for stopping.
+
+    ``bounds`` and ``x_scale`` are cma's own. With ``bounds``, cma's default ``BoundTransform`` maps
+    every sample into the box, and ``BoundaryHandler=cma.BoundPenalty`` evaluates the nearest point in
+    the box and adds a penalty to the value it ranks by; either way ``fun`` is only evaluated inside the
+    box (``BoundPenalty`` can stop early on ``tolflatfitness`` when many samples land on the same
+    corner; cma suggests ``tolflatfitness=10`` there). cma also caps each standard deviation at a third
+    of the width of the box (``maxstd_boundrange``). An ``x0`` outside the box is projected onto it, as
+    in :func:`piazzi.lbfgs`. ``x_scale`` is cma's ``CMA_stds``: the standard deviation of coordinate
+    ``i`` starts at ``sigma0 * x_scale[i]``, and cma's tolerances stay in the units of ``x``.
+
+    cma has no manifolds, so with ``manifold`` it optimises the tangent coordinates ``delta`` of a chart
+    fixed at ``x0``, ``x = manifold.plus(x0, delta)``, for the whole run (see the manifolds guide):
+    ``sigma0``, ``x_scale`` and ``tolx`` are then in tangent coordinates (radians for a rotation), and
+    ``bounds`` are not supported. Away from ``x0`` the chart distorts directions.
+
+    cma does not support a problem with a single variable (CMA-ES in one dimension "may bail or work
+    poorly", in cma's words), so the wrapper refuses one.
+
+    Args:
+        fun (Callable): the objective, ``fun(x)`` returning a scalar tensor, or ``(value, aux)``
+            with ``has_aux=True``. It is called with a tensor shaped like ``x0``, in the dtype and on
+            the device of ``x0``.
+        x0 (Tensor): the starting point, the mean of the first generation, a floating-point tensor of
+            any shape with at least two entries (two tangent coordinates with a manifold).
+
+    Keyword Args:
+        sigma0 (float, optional): the initial standard deviation of the search, in the units of
+            ``x_scale`` (of ``x`` without it). cma recommends about a quarter of the range in which
+            the minimiser is expected. Default: ``0.5``
+        bounds (tuple or Tensor, optional): the box ``lb <= x <= ub``, as in :func:`piazzi.lbfgs`: a
+            ``(lb, ub)`` pair, each a float or a tensor of the shape of ``x0`` (``-inf`` / ``inf`` for
+            none), an ``(n, 2)`` tensor of ``(min, max)`` rows, or an object with ``lb`` and ``ub``
+            attributes such as :class:`scipy.optimize.Bounds`. Default: ``None``
+        manifold (Manifold, optional): keeps ``x`` on a manifold, through a chart fixed at ``x0``
+            (see above). Default: ``None``
+        x_scale (float or Tensor, optional): the characteristic size of each variable, as in
+            :func:`piazzi.minimize`: a positive float, or a tensor of shape ``(n,)`` with ``n`` the
+            size of ``x0`` (the number of tangent coordinates with a manifold). Default: ``None``
+        has_aux (bool, optional): whether ``fun`` (and ``fun_batch``) return ``(value, aux)``.
+            Default: ``False``
+        callback (Callable, optional): called with a :class:`piazzi.IterationInfo` after each
+            generation. Returning True stops the run. Default: ``None``
+        verbose (bool, optional): print one line per generation. Default: ``False``
+        options (dict, optional): cma's options by name, and ``seed``. Default: ``None``
+        fun_batch (Callable, optional): the objective of a whole generation, ``fun_batch(X)`` with
+            ``X`` of shape ``(popsize, *x0.shape)``, in the dtype and on the device of ``x0``,
+            returning values of shape ``(popsize,)``, or ``(values, aux)`` with ``has_aux=True``, where
+            every tensor in ``aux`` has a leading dimension of size ``popsize``. Used instead of
+            ``fun`` for the generations; ``fun`` still evaluates ``x0`` and the final mean.
+            Default: ``None``
+
+    Returns:
+        OptimizeResult: the best point evaluated (``x``, ``fun``, ``aux``), the counts, ``converged``
+        and ``message``. ``raw`` is the ``cma.CMAEvolutionStrategy``.
+
+    See Also:
+        - :func:`piazzi.scipy.minimize`: the same calling convention for SciPy's minimisers.
+        - :func:`piazzi.nlopt.minimize`: the same calling convention for NLopt's algorithms.
+
+    Raises:
+        ValueError: if an option is unknown or has an argument of its own, ``x0`` has fewer than two
+            variables, the bounds do not suit the manifold, ``fun`` or ``fun_batch`` returns a value of
+            the wrong shape, or ``fun`` is not finite at ``x0``.
+
+    Example::
+
+        >>> import piazzi.cma
+        >>> def rosen(x):
+        ...     return (1 - x[0]) ** 2 + 100 * (x[1] - x[0] ** 2) ** 2
+        >>> res = piazzi.cma.minimize(rosen, torch.tensor([-1.0, 1.0], dtype=torch.float64), options={"seed": 1})
+        >>> res.converged, bool(torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-6))
+        (True, True)
+    """
+    settings = dict(options or {})
+    seed = settings.pop("seed", 0)
+    known = cma.CMAOptions()
+    for key in settings:
+        if key in _ARGUMENTS:
+            raise ValueError(f"the cma option {key!r} is set by {_ARGUMENTS[key]}, not in options")
+        if key not in known:
+            raise ValueError(f"unknown cma option {key!r}: see cma.CMAOptions() for their names")
+    box: tuple[torch.Tensor, torch.Tensor] | None = None
+    if bounds is not None:
+        flat, user_shape = check_x0(x0)
+        lower, upper = parse_bounds(bounds, flat, user_shape)  # flat, like x0, as for piazzi.lbfgs
+        if not bool(torch.isinf(lower).all() and torch.isinf(upper).all()):
+            box = lower, upper
+            x0 = torch.clamp(flat, lower, upper).reshape(user_shape)  # an x0 outside the box is projected onto it
+    chart = chart_for(x0, manifold, None)  # x_scale is cma's own CMA_stds, with or without a manifold
+    if box is not None and isinstance(chart, FixedAnchor):
+        raise ValueError("bounds are not supported with manifold=")
+    x, shape = check_x0(x0)
+    y0 = x if chart is None else chart.x0  # cma's variables: x itself, or the tangent coordinates of the chart
+    if y0.numel() < 2:
+        raise ValueError("cma does not support a problem with a single variable (CMA-ES in one dimension)")
+
+    def point(y: torch.Tensor) -> torch.Tensor:
+        """The user's point for cma's variables ``y``, flat."""
+        return y.reshape(shape).clone() if chart is None else chart.point(y)
+
+    def points(Y: np.ndarray) -> torch.Tensor:
+        """The user's points for a generation of cma's variables, of shape ``(popsize, *shape)``."""
+        flat = n2t(Y, x)
+        return torch.stack([point(y) for y in flat])
+
+    settings = _QUIET | settings
+    generator = np.random.default_rng(seed)
+    settings["seed"] = math.nan  # cma: do not touch numpy.random; samples come from the run's own generator
+    settings["randn"] = lambda *size: generator.standard_normal(size)
+    variable_scale = torch.ones_like(y0)  # the size of each of cma's variables, for the convergence test
+    if x_scale is not None:
+        scale = Scaled(Euclidean(), x_scale)._scale_for(y0, y0)  # validated: positive, finite, of the right size
+        variable_scale = scale.expand(y0.shape)
+        settings["CMA_stds"] = t2n(variable_scale)
+    if box is not None:
+        settings["bounds"] = [t2n(box[0]), t2n(box[1])]
+    es = cma.CMAEvolutionStrategy(t2n(y0), sigma0, settings)
+
+    # The start: x0 itself, so that the result is never worse than it and fun_start is f(x0).
+    values, aux_at = evaluate_population(fun, None, point(y0).unsqueeze(0), has_aux)
+    n_fun = 1
+    best_fun = values[0]
+    if not bool(torch.isfinite(best_fun)):
+        raise ValueError("fun is not finite at x0")
+    best_x, best_aux = point(y0), aux_at(0)
+    n_iter = 0
+    message: str | None = None  # why the run stopped, if not by cma's own criteria
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=_ALLEVIATE_MESSAGE, category=UserWarning, module=r"cma\.")
+        while not es.stop():
+            Y = es.ask()
+            batch = points(np.asarray(Y))
+            values, aux_at = evaluate_population(fun, fun_batch, batch, has_aux)
+            n_fun += len(Y)
+            f = t2n(values)
+            finite = np.isfinite(f)
+            if not finite.any():
+                message = f"no finite value in generation {n_iter}: cma stopped"
+                break
+            if not finite.all():  # ranked below every finite point of the generation, never accepted
+                low, high = f[finite].min(), f[finite].max()
+                f[~finite] = high + max(high - low, abs(high), np.finfo(np.float64).tiny)
+            es.tell(Y, f.tolist())
+            start = best_fun
+            i = int(np.argmin(np.where(finite, f, np.inf)))
+            improved = bool(values[i] < best_fun)
+            if improved:
+                best_fun, best_x, best_aux = values[i].clone(), batch[i].clone(), aux_at(i)
+            n_iter += 1
+            if verbose:
+                print(f"generation {n_iter - 1}: best fun = {float(best_fun):.6g} after {n_fun} evaluations")
+            if callback is not None:
+                info = IterationInfo(
+                    n_iter - 1,
+                    best_x.clone(),
+                    best_fun.clone(),
+                    start,
+                    detach_tree(best_aux, clone=True),
+                    improved,
+                    n_fun=n_fun,
+                    best_fun=best_fun.clone(),
+                )
+                if callback(info):
+                    message = "callback requested a stop"
+                    break
+
+    converged = False
+    if message is None:
+        stop = dict(es.stop() or {})
+        mean = es.result.xfavorite  # the mean of the distribution, mapped into the box like the samples
+        if es.opts["eval_final_mean"] and n_fun < es.opts["maxfevals"]:
+            values, aux_at = evaluate_population(fun, None, point(n2t(mean, x)).unsqueeze(0), has_aux)
+            n_fun += 1
+            if bool(torch.isfinite(values[0])) and bool(values[0] < best_fun):
+                best_fun, best_x, best_aux = values[0].clone(), point(n2t(mean, x)), aux_at(0)
+        message = "cma stopped: " + ", ".join(f"{key}={value}" for key, value in stop.items())
+        if any(key in _SETTLED for key in stop):
+            # cma's tolerances are absolute: a settled run converged if its distribution is also narrow relative to
+            # the size of each variable (or of x_scale, 1 by default), to eps ** (1/3) of the dtype of x0.
+            size = np.maximum(np.abs(np.asarray(mean, dtype=np.float64)), t2n(variable_scale))
+            spread = float(np.max(np.asarray(es.stds, dtype=np.float64) / size))
+            tol = float(torch.finfo(x.dtype).eps) ** (1 / 3)
+            converged = spread <= tol
+            if not converged:
+                message += f" (not converged: the final spread, {spread:.1e} of the variables' size, exceeds {tol:.1e})"
+    return OptimizeResult(
+        x=best_x,
+        fun=best_fun,
+        aux=best_aux,
+        n_iter=n_iter,
+        n_fun=n_fun,
+        converged=converged,
+        message=message,
+        raw=es,
+    )
