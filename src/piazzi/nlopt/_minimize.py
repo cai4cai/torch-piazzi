@@ -1,3 +1,5 @@
+# pyright: reportMissingImports=false
+# NLopt has no wheels for Python 3.15 yet: see the comment in __init__.py, and remove this line with that one.
 """PyTorch front end for ``nlopt.opt``: NLopt's algorithms on a scalar function written in PyTorch."""
 
 from __future__ import annotations
