@@ -65,7 +65,8 @@ class ScaledVariables(_Chart):
 
     The backend sees variables ``y`` of the size of ``x / x_scale`` (not an offset from ``x0``, which
     would start at zero), so that its tolerances relative to ``y``, its initial simplex and the like keep
-    their meaning; ``x0`` itself is reproduced exactly at ``y = y0``.
+    their meaning; ``x0`` itself is reproduced exactly at ``y = y0``. A box on ``x`` maps to one on ``y``
+    (:meth:`box`).
     """
 
     def __init__(self, x0: torch.Tensor, x_scale: XScale):
@@ -73,9 +74,24 @@ class ScaledVariables(_Chart):
         self.anchor = flat
         self.scale = Scaled(Euclidean(), x_scale)._scale_for(flat, flat)  # validated: positive, finite, sized
         self.x0 = flat / self.scale
+        self._box: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def point(self, y: torch.Tensor) -> torch.Tensor:
-        return (self.anchor + self.scale * (y.reshape(-1) - self.x0)).reshape(self.shape).clone()
+        x = self.anchor + self.scale * (y.reshape(-1) - self.x0)
+        if self._box is not None:
+            # A y on its converted bound can map an ulp outside the box on x (about 1 time in 16): clamp the value,
+            # but keep the derivative of the map, which clamp would zero there (straight-through).
+            x = x + (torch.clamp(x, *self._box) - x).detach()
+        return x.reshape(self.shape).clone()
+
+    def box(self, lower: torch.Tensor, upper: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The box ``lower <= x <= upper`` as one on ``y``, by the chart's map; :meth:`point` then stays in it.
+
+        ``lower`` and ``upper`` are flat, in the dtype and on the device of ``x0``, with ``-inf`` / ``inf`` for no
+        bound. ``x0`` is reproduced exactly if it is in the box.
+        """
+        self._box = lower, upper
+        return self.x0 + (lower - self.anchor) / self.scale, self.x0 + (upper - self.anchor) / self.scale
 
     def gradient(self, g: torch.Tensor) -> torch.Tensor:
         """A gradient with respect to ``x`` as one with respect to ``y``, flat: ``x_scale * g``."""

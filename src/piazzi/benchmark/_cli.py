@@ -28,10 +28,13 @@ from ._runner import (
     BAL_SOLVERS,
     COST_SOLVED_DIGITS,
     MGH_BOUNDED_SOLVERS,
+    MGH_NLOPT_SOLVERS,
     MGH_SOLVERS,
+    NLOPT_BUDGET,
     SCHEMA_VERSION,
     SOLVERS,
     Solver,
+    nist_nlopt_solvers,
     nist_solvers,
     run_case,
 )
@@ -64,7 +67,9 @@ def _parser() -> argparse.ArgumentParser:
             help="select the BAL regression solver preset (on its five problems, unless --problem or --suite)",
         )
     run.add_argument("--start", type=int, action="append", help="zero-based starting point index")
-    run.add_argument("--max-iter", type=int, help="per-case budget (max_nfev for SciPy least squares)")
+    run.add_argument(
+        "--max-iter", type=int, help="per-case budget (max_nfev for SciPy least squares, maxeval for NLopt)"
+    )
     run.add_argument("--device", default="cpu")
     run.add_argument("--dtype", choices=("float32", "float64"), default="float64")
     run.add_argument("--runner", default=platform.node(), help="label for this machine")
@@ -156,13 +161,34 @@ def _system_info() -> dict[str, Any]:
 
 def _solver_settings(args: argparse.Namespace) -> dict[str, tuple[Solver, int]]:
     if args.mgh_settings:
-        return MGH_SOLVERS | MGH_BOUNDED_SOLVERS  # the same trf in both
+        return MGH_SOLVERS | MGH_BOUNDED_SOLVERS | MGH_NLOPT_SOLVERS  # the same trf in both of the first two
     if args.bal_settings:
         return BAL_SOLVERS
     if args.nist_settings:
         residual, scalar = nist_solvers()
-        return residual | scalar
-    return {name: (solver, 100) for name, solver in SOLVERS.items()}
+        return residual | scalar | nist_nlopt_solvers()
+    # A budget of 100 iterations, or of NLOPT_BUDGET evaluations for NLopt, which has no iterations of its own.
+    return {name: (solver, NLOPT_BUDGET if solver.backend == "nlopt" else 100) for name, solver in SOLVERS.items()}
+
+
+def _selected_solvers(args: argparse.Namespace, registry: dict[str, tuple[Solver, int]]) -> tuple[list[str], list[str]]:
+    """The solvers to run on the problems as published and on bounded variants.
+
+    Those named with ``--solver``, or else the preset's own: opt-in solvers (NLopt's) run only when named.
+    """
+    solvers = args.solver or (
+        ["lm", "lbfgs armijo" if args.nist_settings else "lbfgs"]
+        if args.smoke
+        else [name for name, (solver, _) in registry.items() if not solver.opt_in]
+    )
+    # The MGH preset runs the regression test's solvers on each kind of problem: MGH_SOLVERS on the problems as
+    # published, MGH_BOUNDED_SOLVERS on Gay's bounded variants.
+    bounded_solvers = list(MGH_BOUNDED_SOLVERS) if args.mgh_settings and not args.solver else solvers
+    if args.mgh_settings and not args.solver and not args.smoke:
+        solvers = list(MGH_SOLVERS)
+    if unknown := (set(solvers) | set(bounded_solvers)) - registry.keys():
+        raise ValueError(f"unknown solver(s): {', '.join(sorted(unknown))}")
+    return solvers, bounded_solvers
 
 
 def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
@@ -175,16 +201,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
     dtype = torch.float32 if args.dtype == "float32" else torch.float64
     registry = _solver_settings(args)
     names = _problem_names(args)
-    solvers = args.solver or (
-        ["lm", "lbfgs armijo" if args.nist_settings else "lbfgs"] if args.smoke else list(registry)
-    )
-    # The MGH preset runs the regression test's solvers on each kind of problem: MGH_SOLVERS on the problems as
-    # published, MGH_BOUNDED_SOLVERS on Gay's bounded variants.
-    bounded_solvers = list(MGH_BOUNDED_SOLVERS) if args.mgh_settings and not args.solver else solvers
-    if args.mgh_settings and not args.solver and not args.smoke:
-        solvers = list(MGH_SOLVERS)
-    if unknown := set(solvers) - registry.keys():
-        raise ValueError(f"unknown solver(s): {', '.join(sorted(unknown))}")
+    solvers, bounded_solvers = _selected_solvers(args, registry)
     commit, dirty = _git_info()
     metadata: dict[str, Any] = {
         "runner": args.runner,
@@ -197,6 +214,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
             "scipy": _package_version("scipy"),
             "pypose": _package_version("pypose"),
             "torchmin": _package_version("pytorch-minimize"),
+            "nlopt": _package_version("nlopt"),
             "torchsparsegradutils": _package_version("torchsparsegradutils"),
         },
         "system": _system_info(),
@@ -314,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "list-solvers":
             for name, (solver, _) in _solver_settings(args).items():
-                print(f"{name}\t{', '.join(solver.dependencies) or 'required dependencies only'}")
+                needs = ", ".join(solver.dependencies) or "required dependencies only"
+                print(f"{name}\t{needs}" + ("\topt-in: run only with --solver" if solver.opt_in else ""))
         elif args.command == "run":
             if failures := _run(args):
                 for failure in failures:

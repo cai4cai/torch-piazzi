@@ -152,6 +152,18 @@ Requires the ``piazzi[torchmin]`` extra.
 
    minimize
 
+:doc:`NLopt backend <nlopt>`
+----------------------------
+
+Requires the ``piazzi[nlopt]`` extra.
+
+.. currentmodule:: piazzi.nlopt
+
+.. autosummary::
+   :nosignatures:
+
+   minimize
+
 :doc:`Benchmark problems <benchmark>`
 -------------------------------------
 
@@ -179,4 +191,5 @@ Named test problems with their starting points, bounds and known optima.
    scipy
    pypose
    torchmin
+   nlopt
    benchmark

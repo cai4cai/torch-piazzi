@@ -3,7 +3,7 @@
 piazzi also has thin wrappers around third-party solvers, so you can compare backends on the same problem. Each wrapper takes PyTorch functions (converting to the backend's arrays where it needs them) and returns the same {class}`~piazzi.OptimizeResult` as the native solvers. The backends are optional dependencies, and `import piazzi` does not load them.
 
 ```bash
-pip install "piazzi[scipy,torchmin]"
+pip install "piazzi[scipy,torchmin,nlopt]"
 ```
 
 ```python
@@ -16,6 +16,10 @@ import piazzi.torchmin
 
 res = piazzi.torchmin.minimize(cost, x0, "trust-exact")
 res = piazzi.minimize(cost, x0, method="torchmin-trust-exact")  # the same, by name
+
+import piazzi.nlopt
+
+res = piazzi.nlopt.minimize(cost, x0, "LN_BOBYQA", options={"maxeval": 500})
 ```
 
 ## SciPy
@@ -95,3 +99,13 @@ PyPose's Gauss-Newton and Levenberg-Marquardt are the same algorithms as {func}`
 - `result.converged` is torchmin's `success` and a finite value, plus a check of the gradient at the result (at most `options["gtol"]`, or torchmin's default for the method, or 1e-3 of the gradient at `x0`). BFGS, L-BFGS, Newton-CG and Newton-exact also report success when a step or a decrease falls below `xtol`; a stall at a large gradient is reported as not converged, and `message` says so. They stop before moving to the last trial point, so `x` can then differ from the last `info.x` the callback saw.
 
 Things to know about torchmin 0.1.0 itself: the trust-region methods compute the gradient and Hessian at every trial point, rejected ones included; Newton-CG and Newton-exact evaluate the point their line search accepts a second time; `trust-krylov` raises `RuntimeError("reducible T matrix encountered.")` when its Lanczos process breaks down, which it does on Rosenbrock; and its tolerance options differ per method (`gtol` for the quasi-Newton, conjugate-gradient and trust-region methods, `xtol` for the Newton ones). `torchmin.least_squares` is not wrapped: it has no callback, supports only a one-dimensional `x`, and evaluates the residual twice at every accepted point; use {func}`piazzi.least_squares`.
+
+## NLopt
+
+{func}`piazzi.nlopt.minimize` wraps [NLopt](https://nlopt.readthedocs.io/) through its Python bindings (`pip install "piazzi[nlopt]"`), for its derivative-free algorithms (BOBYQA, COBYLA, NEWUOA, Nelder-Mead, Sbplx, PRAXIS), its gradient-based ones (L-BFGS, MMA, CCSA, SLSQP, truncated Newton) and its global ones (DIRECT, CRS, ISRES, ESCH, MLSL, StoGO). It has the calling convention of {func}`piazzi.scipy.minimize`; `method` is the name of an NLopt algorithm (`"LN_BOBYQA"` by default), and `options` holds NLopt's settings by the names of its setters without `set_` (`maxeval`, which defaults to 1000, `xtol_rel`, `ftol_rel`, `initial_step`, ...).
+
+- Algorithms named `LD_*` and `GD_*` get the value and its autograd gradient, counted in `n_fun_grad`; `LN_*` and `GN_*` get value-only evaluations under `torch.no_grad()`, counted in `n_fun`. `fun` runs in the dtype and on the device of `x0`; NLopt works in float64 on the CPU.
+- NLopt has no iterations: an iteration here is an evaluation that lowers the best value so far. `callback(info)` is called at those, and can stop the run by returning `True`. The result is the best point evaluated.
+- A non-finite value or gradient stops the run (NLopt cannot step back from one) and returns the best finite point, unconverged. `converged` is `True` only when NLopt stops on `xtol_*` or `ftol_*`, and `message` gives NLopt's reason otherwise.
+- `bounds` are NLopt's own, in the forms {func}`piazzi.lbfgs` takes; an `x0` outside the box is projected onto it. `LN_NEWUOA` would ignore them, so it refuses them (use `LN_BOBYQA`), and the global algorithms need finite bounds on every variable. Prefer `LN_BOBYQA` to `LN_NEWUOA_BOUND` too: in NLopt 2.11, `LN_NEWUOA_BOUND` loops forever inside NLopt on the NIST problem Hahn1, where nothing can interrupt it.
+- NLopt has neither `x_scale` nor manifolds of its own: as for {func}`piazzi.scipy.minimize`, `x_scale=` alone is the exact change of variables `y = x / x_scale` (`bounds` are converted by the same map), and `manifold=` a chart fixed at `x0`, which does not combine with `bounds`. In both cases `initial_step` defaults to one `x_scale` (within what the bounds allow), rather than NLopt's own `abs(y0)`, which would undo the scaling: COBYLA and BOBYQA rescale their variables by the initial step.

@@ -67,7 +67,8 @@ def minimize(
 
     - with ``x_scale`` alone, SciPy works in ``y = x / x_scale``, an exact change of variables:
       ``fun`` receives ``x0 + x_scale * (y - y0)``, so ``x0`` itself first. ``bounds`` are converted
-      by the same map; a callable ``jac``, ``hess`` or ``hessp`` (of ``x``) is converted by the chain
+      by the same map, and the points ``fun`` receives are clamped to the box, which rounding in the
+      map could leave by an ulp; a callable ``jac``, ``hess`` or ``hessp`` (of ``x``) is converted by the chain
       rule, ``x_scale * g``, ``x_scale * H * x_scale`` and ``x_scale * H (x_scale * p)``. SciPy's
       tolerances, its line searches' first steps and the initial simplex of Nelder-Mead are then in
       the units of ``y``. ``constraints`` are not supported;
@@ -194,14 +195,14 @@ def minimize(
         scaled = chart = ScaledVariables(x0, x_scale)
         if bounds is not None:
             limits = bounds_limits(bounds, scaled.x0.numel(), pairs=True)
-            if limits is not None:  # by the chart's map, y = y0 + (x - x0) / x_scale, in float64
+            if limits is not None:  # by the chart's map, y = y0 + (x - x0) / x_scale
                 lower, upper, keep = limits
-                y0, anchor, scale = t2n(scaled.x0), t2n(scaled.anchor), t2n(scaled.scale)
+                lower_y, upper_y = scaled.box(n2t(lower, scaled.anchor), n2t(upper, scaled.anchor))
                 # Typed Any: SciPy's stubs declare scalars, but Bounds takes arrays as well.
-                lower_y: Any = y0 + (lower - anchor) / scale
-                upper_y: Any = y0 + (upper - anchor) / scale
+                lb_y: Any = t2n(lower_y)
+                ub_y: Any = t2n(upper_y)
                 keep_y: Any = keep
-                bounds = scipy.optimize.Bounds(lower_y, upper_y, keep_feasible=keep_y)
+                bounds = scipy.optimize.Bounds(lb_y, ub_y, keep_feasible=keep_y)
         # Derivatives of x by the chain rule: x = x0 + x_scale * (y - y0), so dx/dy = diag(x_scale).
         if callable(jac):
             jac = _chain_gradient(jac, scaled)

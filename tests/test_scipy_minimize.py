@@ -480,6 +480,23 @@ def test_x_scale_converts_bounds_by_the_same_map(x0):
 
 
 @needs_scipy
+def test_x_scale_with_bounds_never_rounds_outside_the_box():
+    # Regression: x = x0 + x_scale * (y - y0) at y on the converted bound fell an ulp below the bound for these
+    # values, so L-BFGS-B, stopping on the bound, evaluated fun outside the box. The chart now clamps the point.
+    x0 = torch.tensor([-0.59, -2.9], dtype=torch.float64)
+    seen = []
+
+    def recording(x):
+        seen.append(x.detach().clone())
+        return (x[0] + 5) ** 2 + (x[1] - 1) ** 2  # the minimiser in the box is on the lower bound of x[0]
+
+    bounds = scipy.optimize.Bounds(np.array([-1.24, -np.inf]), np.array([np.inf, np.inf]))
+    res = pzs.minimize(recording, x0, "L-BFGS-B", bounds=bounds, x_scale=torch.tensor([0.91, 1.0]))
+    assert min(x[0].item() for x in seen) >= -1.24
+    assert res.x[0].item() == -1.24
+
+
+@needs_scipy
 @pytest.mark.parametrize(
     ("method", "derivatives"),
     [("BFGS", ("jac",)), ("trust-exact", ("jac", "hess")), ("Newton-CG", ("jac", "hessp"))],
