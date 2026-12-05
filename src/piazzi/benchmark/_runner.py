@@ -56,6 +56,10 @@ class Solver:
             return "TRF does not support bounds with a manifold"  # it keeps x on a manifold, or within bounds
         if self.backend == "nlopt" and problem.manifold is not None and problem.bounds is not None:
             return "NLopt does not support bounds with a manifold"  # a fixed chart has no box
+        if self.backend == "cma" and problem.manifold is not None and problem.bounds is not None:
+            return "CMA-ES does not support bounds with a manifold"  # a fixed chart has no box
+        if self.backend == "cma" and problem.n < 2:
+            return "CMA-ES needs at least two variables"  # cma does not support one dimension
         return None
 
 
@@ -134,6 +138,28 @@ def nlopt_solvers(prefix: str, budget: int, options: dict[str, Any]) -> dict[str
     }
 
 
+# CMA-ES (piazzi.cma), opt-in everywhere like NLopt: a derivative-free global baseline, seeded so that a run is
+# repeatable. Its budget is cma's maxfevals, a number of evaluations; cma checks it after each generation. "cma" starts
+# with a standard deviation of sigma0 = 0.5 in every variable, cma's own defaults otherwise; "relative" scales it by the
+# size of each variable at the start (x_scale = abs(x0), 1 where x0 is 0), as the NIST problems' variables range
+# from 1e-6 to 1e3.
+CMA_SETTINGS: dict[str, dict[str, Any]] = {"": {"seed": 0}, "relative": {"seed": 0, "x_scale": "abs(x0)"}}
+CMA_BUDGET = 20000
+
+
+def cma_solvers(separator: str, budget: int) -> dict[str, tuple[Solver, int]]:
+    """The opt-in CMA-ES solvers, ``cma`` and ``cma`` + ``separator`` + setting, each with ``budget`` evaluations."""
+    return {
+        "cma" + (separator + setting if setting else ""): (
+            Solver("cma", "scalar", "cma", ("cma",), bounded=True, options=options, opt_in=True),
+            budget,
+        )
+        for setting, options in CMA_SETTINGS.items()
+    }
+
+
+SOLVERS.update((name, solver) for name, (solver, _) in cma_solvers("-", CMA_BUDGET).items())
+
 # Stopping tolerances for NLopt: without one, it runs until maxeval. Relative ones, as NLopt recommends: a relative
 # change of the value below ftol_rel, or of every variable below xtol_rel, ends the run as converged.
 NLOPT_TOLERANCES = {"ftol_rel": 1e-15, "xtol_rel": 1e-10}
@@ -151,6 +177,7 @@ MGH_SOLVERS = {
 # NLopt on both the published and the bounded problems, opt-in (see NLOPT_ALGORITHMS): evaluations, not iterations.
 MGH_NLOPT_BUDGET = 20000
 MGH_NLOPT_SOLVERS = nlopt_solvers("nlopt-", MGH_NLOPT_BUDGET, NLOPT_TOLERANCES)
+MGH_CMA_SOLVERS = cma_solvers("-", CMA_BUDGET)  # opt-in, on both kinds of problem
 MGH_BOUNDED_SOLVERS = {
     "trf": (SOLVERS["trf"], MGH_RESIDUAL_BUDGET),
     "dogleg-box": (Solver("dogleg", "residual", bounded=True, options={"region": "box"}), MGH_RESIDUAL_BUDGET),
@@ -245,6 +272,11 @@ def nist_nlopt_solvers(smoke: bool = False) -> dict[str, tuple[Solver, int]]:
     return nlopt_solvers("nlopt ", 20 if smoke else 20000, NLOPT_TOLERANCES)
 
 
+def nist_cma_solvers(smoke: bool = False) -> dict[str, tuple[Solver, int]]:
+    """CMA-ES with the NIST settings, opt-in: kept out of :func:`nist_solvers` and so of the notebook."""
+    return cma_solvers(" ", 20 if smoke else CMA_BUDGET)
+
+
 def _objective(problem: BenchmarkProblem) -> Callable:
     """Use the same half squared norm for residual and scalar solvers."""
     residual = problem.fun
@@ -304,6 +336,19 @@ def solve(problem: BenchmarkProblem, x0: torch.Tensor, name: str, solver: Solver
             final_poll=True,  # a claim of convergence that the objective confirms, at up to 2 n evaluations
             options={**solver.options, "maxeval": limit},
         )
+    if solver.backend == "cma":
+        options = dict(solver.options)
+        x_scale = None
+        if options.pop("x_scale", None) == "abs(x0)" and problem.manifold is None:
+            x_scale = torch.where(x0 == 0, 1.0, x0.abs()).reshape(-1)
+        return backend.minimize(
+            _objective(problem),
+            x0,
+            bounds=problem.bounds,
+            manifold=problem.manifold,
+            x_scale=x_scale,
+            options={**options, "maxfevals": limit},
+        )
     if solver.kind == "scalar":
         if solver.backend == "scipy":
             bounds = None if problem.bounds is None else torch.stack(problem.bounds, dim=-1)
@@ -337,7 +382,7 @@ def solve_nist(problem: BenchmarkProblem, start: int, name: str, solver: Solver,
     return solve(problem, problem.starts[start].clone(), name, solver, limit)
 
 
-BUDGET_WORDS = ("max_iter", "max_nfev", "maxiter", "maxeval", "maximum number", "exceeded")
+BUDGET_WORDS = ("maxfevals", "max_iter", "max_nfev", "maxiter", "maxeval", "maximum number", "exceeded")
 
 
 def _budget_exhausted(result: piazzi.OptimizeResult, limit: int) -> bool:

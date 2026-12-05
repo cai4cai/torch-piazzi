@@ -1,5 +1,6 @@
 """Command-line benchmark runs use the registry and report actual solver counts."""
 
+import importlib.util
 import json
 import math
 
@@ -474,3 +475,67 @@ def test_nlopt_refuses_bounds_with_a_manifold_as_unsupported():
     )
     row = _runner.run_case(problem, 0, "nlopt-LN_BOBYQA", 10)
     assert row["status"] == "unsupported" and "manifold" in row["message"]
+
+
+# CMA-ES: opt-in solvers of every preset, like NLopt's
+
+needs_cma = pytest.mark.skipif(importlib.util.find_spec("cma") is None, reason="cma is not installed")
+
+
+@pytest.mark.parametrize("preset", [[], ["--nist-settings"], ["--mgh-settings"]])
+def test_cma_solvers_are_offered_but_run_only_when_named(preset):
+    args = _args(*preset)
+    registry = _cli._solver_settings(args)
+    cma = {name for name, (solver, _) in registry.items() if solver.backend == "cma"}
+    assert len(cma) == len(_runner.CMA_SETTINGS)
+    assert all(registry[name][0].opt_in and registry[name][1] == _runner.CMA_BUDGET for name in cma)
+    solvers, bounded = _cli._selected_solvers(args, registry)
+    assert not cma & (set(solvers) | set(bounded))
+    assert _cli._selected_solvers(_args(*preset, "--solver", "cma"), registry) == (["cma"], ["cma"])
+
+
+def test_the_notebook_and_regression_solvers_do_not_include_cma():
+    residual, scalar = _runner.nist_solvers()
+    mgh = (*_runner.MGH_SOLVERS.values(), *_runner.MGH_BOUNDED_SOLVERS.values())
+    assert all(solver.backend != "cma" for solver, _ in (*residual.values(), *scalar.values(), *mgh))
+
+
+@needs_cma
+def test_cma_runs_the_mgh_preset_on_published_and_bounded_problems(tmp_path):
+    output = tmp_path / "mgh.json"
+    args = ["run", "--mgh-settings", "--problem", "mgh.pb4", "--bounded", "--start", "0"]
+    assert main([*args, "--solver", "cma-relative", "--out", str(output)]) == 0
+    report = json.loads(output.read_text())
+    assert report["run"]["software"]["cma"] is not None
+    rows = {row["parameters"]["bounded"]: row for row in report["runs"]}
+    assert sorted(rows) == [False, True]
+    for row in rows.values():
+        assert row["status"] != "exception", row["message"]
+        assert row["settings"]["backend"] == "cma" and row["settings"]["seed"] == 0
+        assert row["n_fun_grad"] == 0 and row["n_fun"] > 0
+
+
+@needs_cma
+def test_cma_budget_is_maxfevals_and_its_stop_is_a_max_iter_status():
+    row = _runner.run_case(get_problem("nist.strd.Misra1a"), 0, "cma", 30)
+    assert row["status"] == "max_iter", row
+    assert "maxfevals" in row["message"] and not row["converged"]
+
+
+def test_cma_refuses_bounds_with_a_manifold_and_a_single_variable():
+    problem = BenchmarkProblem(
+        name="test.so3-box",
+        title="SO(3) in a box",
+        fun=lambda R: (R - torch.eye(3, dtype=torch.float64)).reshape(-1),
+        starts=(torch.eye(3, dtype=torch.float64),),
+        optimal_cost=0.0,
+        manifold=piazzi.SO3(),
+        bounds=(torch.full((9,), -1.0, dtype=torch.float64), torch.ones(9, dtype=torch.float64)),
+    )
+    row = _runner.run_case(problem, 0, "cma", 10)
+    assert row["status"] == "unsupported" and "manifold" in row["message"]
+    line = BenchmarkProblem(
+        name="test.line", title="A line", fun=lambda x: x - 1, starts=(torch.zeros(1, dtype=torch.float64),)
+    )
+    row = _runner.run_case(line, 0, "cma", 10)
+    assert row["status"] == "unsupported" and "two variables" in row["message"]

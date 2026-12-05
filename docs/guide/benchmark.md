@@ -150,6 +150,20 @@ python -m piazzi.benchmark run --mgh-settings --solver nlopt-LN_BOBYQA --solver 
 python -m piazzi.benchmark run --nist-settings --suite nist --solver "nlopt LN_BOBYQA" --out nist-nlopt.json
 ```
 
+CMA-ES ({func}`piazzi.cma.minimize`, with the `piazzi[cma]` extra) is opt-in in
+the same way: `cma`, with cma's defaults and a starting standard deviation of
+`sigma0 = 0.5` in every variable, and `cma-relative`, with that deviation scaled
+by the size of each variable at the start (`x_scale = abs(x0)`, 1 where `x0` is
+0), as the variables of the NIST problems range from about 1e-6 to 1e3
+(`cma relative` with `--nist-settings`). Both are seeded (`seed = 0`), so a run
+is repeatable, and their budget is cma's `maxfevals`, 20,000 evaluations in
+every preset, which cma checks after each generation. For example:
+
+```bash
+python -m piazzi.benchmark run --mgh-settings --solver cma --solver cma-relative --out mgh-cma.json
+python -m piazzi.benchmark run --nist-settings --suite nist --solver cma --solver "cma relative" --out nist-cma.json
+```
+
 The JSON report has a schema version, run metadata, a problem table and
 one row per solver and starting point. The three evaluation counts come
 directly from the solver. On least-squares problems all adapters use the

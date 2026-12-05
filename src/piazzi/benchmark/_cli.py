@@ -26,14 +26,17 @@ from ._report import render_html
 from ._runner import (
     BAL_PROBLEMS,
     BAL_SOLVERS,
+    CMA_BUDGET,
     COST_SOLVED_DIGITS,
     MGH_BOUNDED_SOLVERS,
+    MGH_CMA_SOLVERS,
     MGH_NLOPT_SOLVERS,
     MGH_SOLVERS,
     NLOPT_BUDGET,
     SCHEMA_VERSION,
     SOLVERS,
     Solver,
+    nist_cma_solvers,
     nist_nlopt_solvers,
     nist_solvers,
     run_case,
@@ -161,20 +164,22 @@ def _system_info() -> dict[str, Any]:
 
 def _solver_settings(args: argparse.Namespace) -> dict[str, tuple[Solver, int]]:
     if args.mgh_settings:
-        return MGH_SOLVERS | MGH_BOUNDED_SOLVERS | MGH_NLOPT_SOLVERS  # the same trf in both of the first two
+        # The same trf in both of the first two.
+        return MGH_SOLVERS | MGH_BOUNDED_SOLVERS | MGH_NLOPT_SOLVERS | MGH_CMA_SOLVERS
     if args.bal_settings:
         return BAL_SOLVERS
     if args.nist_settings:
         residual, scalar = nist_solvers()
-        return residual | scalar | nist_nlopt_solvers()
-    # A budget of 100 iterations, or of NLOPT_BUDGET evaluations for NLopt, which has no iterations of its own.
-    return {name: (solver, NLOPT_BUDGET if solver.backend == "nlopt" else 100) for name, solver in SOLVERS.items()}
+        return residual | scalar | nist_nlopt_solvers() | nist_cma_solvers()
+    # A budget of 100 iterations, or of evaluations for NLopt and CMA-ES, which have no iterations of their own.
+    budgets = {"nlopt": NLOPT_BUDGET, "cma": CMA_BUDGET}
+    return {name: (solver, budgets.get(solver.backend, 100)) for name, solver in SOLVERS.items()}
 
 
 def _selected_solvers(args: argparse.Namespace, registry: dict[str, tuple[Solver, int]]) -> tuple[list[str], list[str]]:
     """The solvers to run on the problems as published and on bounded variants.
 
-    Those named with ``--solver``, or else the preset's own: opt-in solvers (NLopt's) run only when named.
+    Those named with ``--solver``, or else the preset's own: opt-in solvers (NLopt's and CMA-ES) run only when named.
     """
     solvers = args.solver or (
         ["lm", "lbfgs armijo" if args.nist_settings else "lbfgs"]
@@ -215,6 +220,7 @@ def _run(args: argparse.Namespace) -> list[dict[str, Any]]:
             "pypose": _package_version("pypose"),
             "torchmin": _package_version("pytorch-minimize"),
             "nlopt": _package_version("nlopt"),
+            "cma": _package_version("cma"),
             "torchsparsegradutils": _package_version("torchsparsegradutils"),
         },
         "system": _system_info(),
