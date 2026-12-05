@@ -32,6 +32,7 @@ class Solver:
     bounded: bool = False
     options: dict[str, Any] = field(default_factory=dict)
     schur: str = "direct"  # for kind "schur": "direct" (piazzi.schur_solver) or "iterative"
+    opt_in: bool = False  # left out of a run that names no solvers: run only with --solver
 
     def unavailable(self, problem: BenchmarkProblem) -> str | None:
         """The reason this solver cannot run the problem, if any."""
@@ -53,6 +54,8 @@ class Solver:
         native_trf = self.backend == "native" and self.method == "trf"
         if native_trf and problem.manifold is not None and problem.bounds is not None:
             return "TRF does not support bounds with a manifold"  # it keeps x on a manifold, or within bounds
+        if self.backend == "nlopt" and problem.manifold is not None and problem.bounds is not None:
+            return "NLopt does not support bounds with a manifold"  # a fixed chart has no box
         return None
 
 
@@ -99,6 +102,43 @@ SOLVERS = {
 }
 SOLVERS["hzcg"] = Solver("hzcg", "scalar")
 
+# NLopt's local algorithms, opt-in everywhere: no default run, regression test or notebook includes them, so their
+# baselines and outputs do not depend on NLopt. Their budget is NLopt's maxeval, a number of evaluations rather than
+# of iterations (an NLopt iteration is an evaluation that lowers the best value). LN_NEWUOA is left out, as it ignores
+# bounds, and so is LN_NEWUOA_BOUND: in NLopt 2.11 it loops forever inside NLopt on nist.strd.Hahn1 from start 0 (after
+# about 1,500 evaluations, holding the GIL, so that nothing interrupts it). BOBYQA is NLopt's successor to both.
+NLOPT_ALGORITHMS = (
+    "LN_BOBYQA",
+    "LN_COBYLA",
+    "LN_NELDERMEAD",
+    "LN_SBPLX",
+    "LN_PRAXIS",
+    "LD_LBFGS",
+    "LD_SLSQP",
+    "LD_MMA",
+    "LD_CCSAQ",
+    "LD_TNEWTON_PRECOND_RESTART",
+    "LD_VAR2",
+)
+NLOPT_BUDGET = 1000  # evaluations, NLopt's wrapper's own default, for a run that sets no budget
+
+
+def nlopt_solvers(prefix: str, budget: int, options: dict[str, Any]) -> dict[str, tuple[Solver, int]]:
+    """The opt-in NLopt solvers, named ``prefix + algorithm``, each with ``budget`` evaluations."""
+    return {
+        prefix + algorithm: (
+            Solver(algorithm, "scalar", "nlopt", ("nlopt",), bounded=True, options=options, opt_in=True),
+            budget,
+        )
+        for algorithm in NLOPT_ALGORITHMS
+    }
+
+
+# Stopping tolerances for NLopt: without one, it runs until maxeval. Relative ones, as NLopt recommends: a relative
+# change of the value below ftol_rel, or of every variable below xtol_rel, ends the run as converged.
+NLOPT_TOLERANCES = {"ftol_rel": 1e-15, "xtol_rel": 1e-10}
+SOLVERS.update((name, solver) for name, (solver, _) in nlopt_solvers("nlopt-", NLOPT_BUDGET, NLOPT_TOLERANCES).items())
+
 # The solver settings of the MGH regression benchmark, kept separate from CLI defaults: MGH_SOLVERS on the 35
 # problems, MGH_BOUNDED_SOLVERS on the ten with Gay's bounds.
 MGH_RESIDUAL_BUDGET = 1000
@@ -108,6 +148,9 @@ MGH_SOLVERS = {
     "lbfgs": (Solver("lbfgs", "scalar", bounded=True, options={"line_search": "strong_wolfe"}), MGH_SCALAR_BUDGET),
     **{name: (SOLVERS[name], MGH_SCALAR_BUDGET) for name in ("bfgs", "hzcg")},
 }
+# NLopt on both the published and the bounded problems, opt-in (see NLOPT_ALGORITHMS): evaluations, not iterations.
+MGH_NLOPT_BUDGET = 20000
+MGH_NLOPT_SOLVERS = nlopt_solvers("nlopt-", MGH_NLOPT_BUDGET, NLOPT_TOLERANCES)
 MGH_BOUNDED_SOLVERS = {
     "trf": (SOLVERS["trf"], MGH_RESIDUAL_BUDGET),
     "dogleg-box": (Solver("dogleg", "residual", bounded=True, options={"region": "box"}), MGH_RESIDUAL_BUDGET),
@@ -197,6 +240,11 @@ def nist_solvers(smoke: bool = False) -> tuple[dict[str, tuple[Solver, int]], di
     return residual, scalar
 
 
+def nist_nlopt_solvers(smoke: bool = False) -> dict[str, tuple[Solver, int]]:
+    """NLopt's algorithms with the NIST settings, opt-in: kept out of :func:`nist_solvers` and so of the notebook."""
+    return nlopt_solvers("nlopt ", 20 if smoke else 20000, NLOPT_TOLERANCES)
+
+
 def _objective(problem: BenchmarkProblem) -> Callable:
     """Use the same half squared norm for residual and scalar solvers."""
     residual = problem.fun
@@ -246,6 +294,15 @@ def solve(problem: BenchmarkProblem, x0: torch.Tensor, name: str, solver: Solver
             **solver.options,
         )
     backend = importlib.import_module(f"piazzi.{solver.backend}")
+    if solver.backend == "nlopt":
+        return backend.minimize(
+            _objective(problem),
+            x0,
+            solver.method,
+            bounds=problem.bounds,
+            manifold=problem.manifold,
+            options={**solver.options, "maxeval": limit},
+        )
     if solver.kind == "scalar":
         if solver.backend == "scipy":
             bounds = None if problem.bounds is None else torch.stack(problem.bounds, dim=-1)
@@ -279,14 +336,14 @@ def solve_nist(problem: BenchmarkProblem, start: int, name: str, solver: Solver,
     return solve(problem, problem.starts[start].clone(), name, solver, limit)
 
 
-BUDGET_WORDS = ("max_iter", "max_nfev", "maxiter", "maximum number", "exceeded")
+BUDGET_WORDS = ("max_iter", "max_nfev", "maxiter", "maxeval", "maximum number", "exceeded")
 
 
 def _budget_exhausted(result: piazzi.OptimizeResult, limit: int) -> bool:
     """Say whether a run that did not converge stopped on its budget.
 
-    The iteration count reached it, or the message says so (the wrappers of SciPy and pytorch-minimize report
-    function-evaluation limits in their own words).
+    The iteration count reached it, or the message says so (the wrappers of SciPy, pytorch-minimize and NLopt
+    report function-evaluation limits in their own words).
     """
     message = result.message.lower()
     return result.n_iter >= limit or any(word in message for word in BUDGET_WORDS)

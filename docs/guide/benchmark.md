@@ -130,6 +130,24 @@ problems of its slow tier (Ladybug 49 and 73, Trafalgar 21 and 50, Dubrovnik
 16; about five minutes in all). `--problem` runs others, such as the large ones of the
 very slow tier (up to ten minutes per run).
 
+NLopt's local algorithms ({func}`piazzi.nlopt.minimize`, with the
+`piazzi[nlopt]` extra) are opt-in: every list of solvers offers them, but a run
+includes them only when `--solver` names them, so no default run, regression
+test or notebook depends on NLopt. They are `nlopt-LN_BOBYQA`,
+`nlopt-LD_LBFGS` and so on (`nlopt LN_BOBYQA` with `--nist-settings`, as the
+other names of that preset), and `list-solvers` marks them. Their budget is
+NLopt's `maxeval`, a number of evaluations (an NLopt iteration is an
+evaluation that lowers the best value): 1,000 by default, and 20,000 with
+`--nist-settings` or `--mgh-settings`, which run them on both the published
+and the bounded problems. They stop when the value changes by less than
+`ftol_rel = 1e-15` or every variable by less than `xtol_rel = 1e-10`, relative
+to its size. For example:
+
+```bash
+python -m piazzi.benchmark run --mgh-settings --solver nlopt-LN_BOBYQA --solver nlopt-LD_SLSQP --out mgh-nlopt.json
+python -m piazzi.benchmark run --nist-settings --suite nist --solver "nlopt LN_BOBYQA" --out nist-nlopt.json
+```
+
 The JSON report has a schema version, run metadata, a problem table and
 one row per solver and starting point. The three evaluation counts come
 directly from the solver. On least-squares problems all adapters use the

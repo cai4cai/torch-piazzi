@@ -379,3 +379,79 @@ def test_the_bal_preset_matches_the_regression_test(tmp_path):
     assert math.floor(row["digits"] * 10) / 10 == expected["lre"]
     assert "best_observed_cost" not in report["problems"][0]
     assert report["problems"][0]["best_known_cost"] is not None
+
+
+# NLopt: opt-in solvers of every preset, which no default run, regression test or notebook includes
+
+
+def _args(*argv):
+    return _cli._parser().parse_args(["run", *argv, "--out", "unused.json"])
+
+
+@pytest.mark.parametrize("preset", [[], ["--nist-settings"], ["--mgh-settings"]])
+def test_nlopt_solvers_are_offered_but_run_only_when_named(preset):
+    args = _args(*preset)
+    registry = _cli._solver_settings(args)
+    nlopt = {name for name, (solver, _) in registry.items() if solver.backend == "nlopt"}
+    assert len(nlopt) == len(_runner.NLOPT_ALGORITHMS)
+    assert all(registry[name][0].opt_in for name in nlopt)
+    solvers, bounded = _cli._selected_solvers(args, registry)
+    assert not nlopt & (set(solvers) | set(bounded))
+    named = sorted(nlopt)[0]
+    assert _cli._selected_solvers(_args(*preset, "--solver", named), registry) == ([named], [named])
+
+
+def test_the_nist_notebook_solvers_do_not_include_nlopt():
+    # The notebook and tests/test_nist_benchmark.py take their solvers from nist_solvers: NLopt stays out of them, and
+    # out of the MGH regression test's solvers, so neither baseline depends on NLopt.
+    residual, scalar = _runner.nist_solvers()
+    assert all(solver.backend != "nlopt" for solver, _ in (*residual.values(), *scalar.values()))
+    mgh = (*_runner.MGH_SOLVERS.values(), *_runner.MGH_BOUNDED_SOLVERS.values())
+    assert all(solver.backend != "nlopt" for solver, _ in mgh)
+
+
+def test_nlopt_runs_the_mgh_preset_on_published_and_bounded_problems(tmp_path):
+    pytest.importorskip("nlopt")
+    output = tmp_path / "mgh.json"
+    args = ["run", "--mgh-settings", "--problem", "mgh.pb4", "--bounded", "--start", "0"]
+    assert main([*args, "--solver", "nlopt-LN_BOBYQA", "--out", str(output)]) == 0
+    report = json.loads(output.read_text())
+    assert report["run"]["software"]["nlopt"] is not None
+    rows = {row["parameters"]["bounded"]: row for row in report["runs"]}
+    assert sorted(rows) == [False, True]
+    for row in rows.values():
+        assert row["status"] != "exception", row["message"]
+        assert row["settings"]["backend"] == "nlopt" and row["settings"]["budget"] == _runner.MGH_NLOPT_BUDGET
+        assert row["n_fun_grad"] == 0 and row["n_fun"] > 0  # BOBYQA uses values only
+    assert rows[True]["solved"]
+
+
+def test_nlopt_budget_is_maxeval_and_its_stop_is_a_max_iter_status():
+    pytest.importorskip("nlopt")
+    row = _runner.run_case(get_problem("nist.strd.Misra1a"), 0, "nlopt-LN_NELDERMEAD", 7)
+    assert row["status"] == "max_iter", row
+    assert row["n_fun"] == 7 and row["message"] == "MAXEVAL_REACHED"
+
+
+def test_nlopt_runs_a_gradient_based_algorithm_on_a_nist_problem():
+    pytest.importorskip("nlopt")
+    solver, budget = _runner.nist_nlopt_solvers()["nlopt LD_SLSQP"]
+    row = _runner.run_case(get_problem("nist.strd.Misra1a"), 1, "nlopt LD_SLSQP", budget, solver)
+    assert row["status"] != "exception", row["message"]
+    assert row["n_fun_grad"] > 0  # and value-only calls in its line search, in n_fun
+    assert row["settings"]["ftol_rel"] == _runner.NLOPT_TOLERANCES["ftol_rel"]
+
+
+def test_nlopt_refuses_bounds_with_a_manifold_as_unsupported():
+    manifold = piazzi.SO3()
+    problem = BenchmarkProblem(
+        name="test.so3-box",
+        title="SO(3) in a box",
+        fun=lambda R: (R - torch.eye(3, dtype=torch.float64)).reshape(-1),
+        starts=(torch.eye(3, dtype=torch.float64),),
+        optimal_cost=0.0,
+        manifold=manifold,
+        bounds=(torch.full((9,), -1.0, dtype=torch.float64), torch.ones(9, dtype=torch.float64)),
+    )
+    row = _runner.run_case(problem, 0, "nlopt-LN_BOBYQA", 10)
+    assert row["status"] == "unsupported" and "manifold" in row["message"]
