@@ -164,6 +164,18 @@ Requires the ``piazzi[nlopt]`` extra.
 
    minimize
 
+:doc:`CMA-ES backend <cma>`
+----------------------------
+
+Requires the ``piazzi[cma]`` extra.
+
+.. currentmodule:: piazzi.cma
+
+.. autosummary::
+   :nosignatures:
+
+   minimize
+
 :doc:`Benchmark problems <benchmark>`
 -------------------------------------
 
@@ -192,4 +204,5 @@ Named test problems with their starting points, bounds and known optima.
    pypose
    torchmin
    nlopt
+   cma
    benchmark

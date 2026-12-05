@@ -3,7 +3,7 @@
 piazzi also has thin wrappers around third-party solvers, so you can compare backends on the same problem. Each wrapper takes PyTorch functions (converting to the backend's arrays where it needs them) and returns the same {class}`~piazzi.OptimizeResult` as the native solvers. The backends are optional dependencies, and `import piazzi` does not load them.
 
 ```bash
-pip install "piazzi[scipy,torchmin,nlopt]"
+pip install "piazzi[scipy,torchmin,nlopt,cma]"
 ```
 
 ```python
@@ -20,6 +20,10 @@ res = piazzi.minimize(cost, x0, method="torchmin-trust-exact")  # the same, by n
 import piazzi.nlopt
 
 res = piazzi.nlopt.minimize(cost, x0, "LN_BOBYQA", options={"maxeval": 500})
+
+import piazzi.cma
+
+res = piazzi.cma.minimize(cost, x0, sigma0=0.3, options={"maxfevals": 5000, "seed": 1})
 ```
 
 ## SciPy
@@ -124,3 +128,30 @@ Pass `final_poll=True` for a claim that the objective itself backs. When NLopt r
 With the poll, the NIST runs reported as converged at a wrong answer fell from 103 of 272 to 47 of 217, and on the MGH problems from 183 of 804 to 104 of 713. Some solved runs lose their claim, because the poll found a slightly lower point next to where NLopt stopped. The remaining wrong claims are mostly runs that settled at another local minimum, or in a narrow valley that runs at an angle to the variables, which a poll along the variables cannot see.
 
 `SUCCESS`, the generic stop of the gradient-based algorithms, is never converged, polled or not. On the NIST problems it also came on plateaus where the model saturates (DanWood, BoxBOD) and in ill-conditioned valleys (Lanczos), where the poll sees no lower point: 32 of its 70 runs would have passed the poll at a wrong answer. The benchmark runs NLopt with `final_poll=True` (see {doc}`benchmark`).
+
+## CMA-ES
+
+{func}`piazzi.cma.minimize` wraps the covariance matrix adaptation evolution strategy of the [cma](https://github.com/CMA-ES/pycma) package (`pip install "piazzi[cma]"`): a derivative-free, population-based method, which samples a generation of points around a mean, moves the mean towards the best of them and adapts the step size and the covariance of the samples as it goes. It searches more globally than a local method, so it is a baseline for problems with several nearby minima (a registration that can lose track, say), at the cost of many more evaluations. It has the calling convention of {func}`piazzi.scipy.minimize`, with `sigma0` (the initial standard deviation, 0.5 by default: cma recommends about a quarter of the range in which the minimiser is expected) and cma's options in `options` (`popsize`, `maxfevals`, `tolfun`, ...; see `cma.CMAOptions()`).
+
+- Every evaluation is value-only, under `torch.no_grad()`, and counted in `n_fun`: `x0` first (so the result is never worse than `x0`), then each point of each generation, then the mean of the final distribution when cma stops on its own criteria (cma's `eval_final_mean`). An iteration is a generation: `callback(info)` gets the best point so far after each one and can stop the run by returning `True`. The result is the best point evaluated, and `result.raw` is the `cma.CMAEvolutionStrategy`.
+- `fun_batch(X)` evaluates a whole generation at once, for objectives that render or evaluate a batch in one call: `X` has shape `(popsize, *x0.shape)`, and it returns values of shape `(popsize,)` (and, with `has_aux=True`, an `aux` whose tensors have a leading `popsize` dimension, so the best point's entry can be sliced out). It counts as `popsize` evaluations, so `n_fun` counts evaluations, not calls, and stays comparable with the other solvers: a batch lowers the time per evaluation, not their number.
+- A run is deterministic: `options["seed"]` (0 by default) seeds a NumPy generator of the run's own. cma's own `seed` option reseeds NumPy's global generator, which the wrapper leaves alone. The run is quiet: by default cma writes data files into `outcmaes/`, prints a table and reads options from a file `cma_signals.in` in the working directory at every iteration, and the wrapper turns all three off.
+- A non-finite value is never accepted: the point is ranked below every finite point of its generation, and the run goes on (cma itself would replace a NaN by the median value of the generation, after a warning). A generation with no finite value stops the run.
+- `bounds` are cma's own, in the forms {func}`piazzi.lbfgs` takes; an `x0` outside the box is projected onto it. Both of cma's boundary handlers evaluate `fun` only inside the box: the default `BoundTransform` maps every sample into it, and `BoundaryHandler=cma.BoundPenalty` evaluates the nearest point in the box and ranks it by its value plus a penalty. With `BoundPenalty`, many samples can land on the same corner and stop the run with `tolflatfitness` (cma suggests `tolflatfitness=10`). cma also caps each standard deviation at a third of the width of the box.
+- `x_scale` is cma's `CMA_stds`: the standard deviation of coordinate `i` starts at `sigma0 * x_scale[i]`, and cma's tolerances stay in the units of `x`. A manifold goes through a chart fixed at `x0` (see {doc}`manifolds`), in which `sigma0`, `x_scale` and `tolx` are in tangent coordinates; it does not combine with `bounds`.
+- cma does not support one variable ("may bail or work poorly", in its own words), so the wrapper refuses a problem with fewer than two (tangent) coordinates.
+
+**When is a run converged?** cma's tolerances are absolute: `tolfun=1e-11` stops the run when the values of the last generations agree to 1e-11, in the units of `fun`, whatever their size. On the NIST problems, trusting cma's `tolfun` and `tolx` gave `converged=True` at a wrong answer in 25 of 87 runs: on problems whose minimum is close to zero (Lanczos stopped at a cost of 1e-11, where the certified one is about 1e-25), on flat stretches, and at other local minima. So the wrapper reports `converged=True` only when cma stops because the search has settled (`tolfun`, `tolfunhist`, `tolfunrel`, `tolx`, `tolstagnation` or `tolxstagnation`) **and** the final distribution is narrow: its standard deviation in each variable is at most `eps ** (1/3)` (6e-6 in float64, 5e-3 in float32) times the size of the variable at the mean, or `x_scale` (1 by default) where that is larger. When the spread is too wide, `message` says so; smaller tolerances (`tolfun`, `tolfunhist`) let the run go on. A run that stops on `tolflatfitness` (a generation of equal values: a plateau, or in float32 values that round to the same number) or on a limit has not converged. In float32 a run at a minimum whose value is far from zero therefore usually ends on `tolflatfitness`, unconverged, even when `x` is as accurate as float32 values allow; set `tolfun` to the rounding of the values there.
+
+Convergence means that the search settled at a minimiser, which may be a local one: the remaining wrong claims in the benchmarks are mostly runs that settled at another local minimum, such as Freudenstein and Roth's at a cost of 24.49. With `--nist-settings` and `--mgh-settings` (20,000 evaluations, seed 0, float64), the two settings of `piazzi.benchmark` gave:
+
+| Problems | Setting | Runs | Solved | `converged` | `converged`, wrong answer | Median `n_fun` |
+|---|---|---:|---:|---:|---:|---:|
+| NIST StRD | `cma` | 54 | 34 | 35 | 1 | 2042 |
+| NIST StRD | `cma relative` | 54 | 34 | 35 | 4 | 1706 |
+| MGH | `cma` | 104 | 74 | 60 | 7 | 2069 |
+| MGH | `cma-relative` | 104 | 77 | 66 | 10 | 2187 |
+| MGH, Gay's bounds | `cma` | 30 | 22 | 15 | 1 | 1062 |
+| MGH, Gay's bounds | `cma-relative` | 30 | 22 | 14 | 1 | 1164 |
+
+`cma-relative` scales the initial deviation by `abs(x0)` (see {doc}`benchmark`). For comparison, a native least-squares solver such as `lm` needs a few dozen evaluations on most of these problems: CMA-ES is a global baseline, not a replacement for a local method.
