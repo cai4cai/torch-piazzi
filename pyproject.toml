@@ -71,6 +71,7 @@ docs = [
     "matplotlib>=3.8.4",
     "myst-nb>=1.1",
     "myst-parser>=3",
+    "nlopt>=2.7; python_version < '3.15'",  # see the dev group
     "pytorch-minimize>=0.1.0",
     "pypose>=0.9",
     "scipy>=1.11",

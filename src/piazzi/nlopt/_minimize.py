@@ -58,8 +58,8 @@ def minimize(
     """Minimise a scalar function with an NLopt algorithm, from ``x0``.
 
     The calling convention of :func:`piazzi.scipy.minimize` (without the SciPy-specific
-    arguments). ``method`` is the name of an NLopt algorithm (``nlopt.LN_BOBYQA``,
-    ``nlopt.LD_LBFGS``, ...). Algorithms named ``LD_*`` and ``GD_*`` get the value and the gradient
+    arguments). ``method`` is the name of an NLopt algorithm (``"LN_BOBYQA"``,
+    ``"LD_LBFGS"``, ...). Algorithms named ``LD_*`` and ``GD_*`` get the value and the gradient
     from autograd, counted in ``n_fun_grad``. Algorithms named ``LN_*`` and ``GN_*`` get value-only
     evaluations under ``torch.no_grad()``, counted in ``n_fun``.
 
@@ -97,8 +97,9 @@ def minimize(
       least one degree of freedom.
 
     In both cases ``initial_step`` defaults to 1 in NLopt's variables, one ``x_scale`` along each
-    coordinate, rather than NLopt's own default of ``abs(y0)``, which would undo ``x_scale``. NLopt's
-    COBYLA and BOBYQA rescale their variables by the initial step, and the other local derivative-free
+    coordinate, rather than NLopt's own default of ``abs(y0)``, which would undo ``x_scale``; with
+    ``bounds``, it follows NLopt's own rule for a box, which keeps the step within it. NLopt's COBYLA
+    and BOBYQA rescale their variables by the initial step, and the other local derivative-free
     algorithms start their search with it.
 
     Args:
