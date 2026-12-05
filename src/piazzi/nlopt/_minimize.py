@@ -60,8 +60,9 @@ def minimize(
     The calling convention of :func:`piazzi.scipy.minimize` (without the SciPy-specific
     arguments). ``method`` is the name of an NLopt algorithm (``"LN_BOBYQA"``,
     ``"LD_LBFGS"``, ...). Algorithms named ``LD_*`` and ``GD_*`` get the value and the gradient
-    from autograd, counted in ``n_fun_grad``. Algorithms named ``LN_*`` and ``GN_*`` get value-only
-    evaluations under ``torch.no_grad()``, counted in ``n_fun``.
+    from autograd, counted in ``n_fun_grad``, except where they ask for the value alone (SLSQP does in
+    its line search). Those, and every evaluation of the algorithms named ``LN_*`` and ``GN_*``, are
+    value-only evaluations under ``torch.no_grad()``, counted in ``n_fun``.
 
     NLopt has no iteration, so an iteration here is an evaluation that lowers the best value so far.
     ``callback`` is called only at those evaluations, and returning True stops the run. ``n_iter``
@@ -77,7 +78,7 @@ def minimize(
     result name otherwise.
 
     ``bounds`` are NLopt's own: every algorithm but ``LN_NEWUOA`` (which would ignore them; use
-    ``LN_NEWUOA_BOUND``) keeps its evaluations inside the box, and the global ones (``GN_*``, ``GD_*``)
+    ``LN_BOBYQA``) keeps its evaluations inside the box, and the global ones (``GN_*``, ``GD_*``)
     need finite bounds on every variable. An ``x0`` outside the box is projected onto it, as in
     :func:`piazzi.lbfgs`, so ``fun`` receives the projected point first.
 
@@ -174,7 +175,7 @@ def minimize(
     if method.startswith("G") and (box is None or not bool(torch.isfinite(torch.cat(box)).all())):
         raise ValueError(f"the global algorithm {method} needs finite bounds on every variable")
     if method == "LN_NEWUOA" and box is not None:  # NLopt would ignore them and evaluate outside the box
-        raise ValueError("LN_NEWUOA does not support bounds: use LN_NEWUOA_BOUND (or LN_BOBYQA)")
+        raise ValueError("LN_NEWUOA does not support bounds: use LN_BOBYQA (or LN_NEWUOA_BOUND)")
 
     settings = DEFAULT_OPTIONS | dict(options or {})
     if chart is not None and not {"initial_step", "default_initial_step"} & settings.keys():
@@ -203,7 +204,9 @@ def minimize(
         nonlocal n_fun, n_fun_grad, n_iter, best_x, best_fun, best_aux, fun_start, error, stop_message
         try:
             point = n2t(xn, x).reshape(shape)
-            if need_grad:
+            # A gradient-based algorithm may ask for the value alone (SLSQP in its line search): grad is then empty.
+            wants_grad = need_grad and grad.size > 0
+            if wants_grad:
                 point.requires_grad_(True)
                 value, aux = split_aux(fun(point), has_aux)
                 n_fun_grad += 1
@@ -218,7 +221,7 @@ def minimize(
                 stop_message = "non-finite objective value at a trial point: NLopt stopped"
                 opt.force_stop()
                 return float("nan")
-            if need_grad:
+            if wants_grad:
                 value.backward()  # the gradient is needed only for a finite value, so not computed before the check
                 g = point.grad if point.grad is not None else torch.zeros_like(point)
                 if not bool(torch.isfinite(g).all()):

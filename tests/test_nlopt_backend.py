@@ -249,7 +249,7 @@ def test_x_scale_initial_step_fits_a_narrow_box(method):
 
 def test_bounds_that_do_not_suit_the_algorithm_raise():
     x0 = torch.tensor([0.25, 0.5], dtype=torch.float64)
-    with pytest.raises(ValueError, match="LN_NEWUOA_BOUND"):  # NLopt would ignore them and leave the box
+    with pytest.raises(ValueError, match="LN_BOBYQA"):  # NLopt would ignore them and leave the box
         pzn.minimize(quadratic, x0, "LN_NEWUOA", bounds=(LOWER, UPPER))
     for bounds in (None, (LOWER, torch.full((2,), torch.inf, dtype=torch.float64))):
         with pytest.raises(ValueError, match="needs finite bounds"):
@@ -268,3 +268,20 @@ def test_a_problem_nlopt_rejects_is_an_error_not_a_non_finite_start():
     x0 = torch.tensor([0.25, 0.5], dtype=torch.float64)
     with pytest.raises(ValueError, match="NLopt did not start"):
         pzn.minimize(quadratic, x0, "LN_BOBYQA", bounds=(LOWER, UPPER), options={"initial_step": 5.0})
+
+
+def test_a_value_only_request_of_a_gradient_based_algorithm_computes_no_gradient():
+    # Regression: SLSQP asks for the value alone in its line search, with an empty grad array; the wrapper computed
+    # the gradient anyway and failed to store it ("could not broadcast input array from shape (2,) into shape (0,)").
+    # Such a call is now a value-only evaluation, counted in n_fun.
+    calls = []
+
+    def recording(x):
+        calls.append(torch.is_grad_enabled() and x.requires_grad)
+        return rosen(x)
+
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
+    res = pzn.minimize(recording, x0, "LD_SLSQP", options={"maxeval": 500, "ftol_rel": 1e-14})
+    assert res.n_fun_grad == sum(calls) and res.n_fun == len(calls) - sum(calls)
+    assert res.n_fun > 0  # SLSQP did make value-only calls here
+    torch.testing.assert_close(res.x, torch.ones(2, dtype=torch.float64), atol=1e-4, rtol=0)
