@@ -539,6 +539,7 @@ def test_cma_budget_is_maxfevals_and_its_stop_is_a_max_iter_status():
 
 
 def test_cma_refuses_bounds_with_a_manifold_and_a_single_variable():
+    pytest.importorskip("cma")  # without cma, the rows report the missing dependency first
     problem = BenchmarkProblem(
         name="test.so3-box",
         title="SO(3) in a box",
