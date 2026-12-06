@@ -112,6 +112,15 @@ def test_callback_gets_the_best_point_after_each_generation():
     assert seen[0].fun_start == quadratic(torch.zeros(3, dtype=torch.float64))
 
 
+def test_callback_gets_its_own_copy_of_the_start_value():
+    # Regression: info.fun_start was the run's own best value, so a callback that wrote into it changed the result.
+    def callback(info):
+        info.fun_start.fill_(-1.0)
+
+    res = pzc.minimize(quadratic, torch.zeros(3, dtype=torch.float64), callback=callback)
+    assert res.fun == quadratic(res.x)  # after a generation that did not improve, fun_start was the best value
+
+
 def test_callback_stops_the_run():
     seen = []
 
@@ -250,6 +259,19 @@ def test_fun_batch_runs_the_same_search_and_counts_points_not_calls():
     assert torch.equal(res.aux["x"], res.x)  # the best point's slice of aux (or fun's, if it was x0 or the mean)
 
 
+def test_fun_batch_gets_the_final_poll_as_a_smaller_batch():
+    # The poll is one batch of up to 2 n points, not popsize: the contract says the batch size varies.
+    sizes = []
+
+    def batch(X):
+        sizes.append(X.shape[0])
+        return ((X - CENTRE) ** 2).sum(-1)
+
+    res = pzc.minimize(quadratic, torch.zeros(3, dtype=torch.float64), fun_batch=batch, final_poll=True)
+    assert res.converged, res.message
+    assert sizes[:-1] == [res.raw.popsize] * res.n_iter and sizes[-1] == 2 * 3
+
+
 def test_fun_batch_checks_the_shapes():
     x0 = torch.zeros(3, dtype=torch.float64)
     with pytest.raises(ValueError, match="values of shape"):
@@ -278,6 +300,16 @@ def test_non_finite_values_are_never_accepted(bad):
     assert torch.isfinite(res.fun) and res.x[0] < 0.5
     assert all(torch.isfinite(info.fun) for info in seen)
     torch.testing.assert_close(res.x, torch.tensor([0.5, -2.0, 0.5], dtype=torch.float64), atol=1e-3, rtol=0)
+
+
+def test_non_finite_values_next_to_huge_finite_ones_do_not_overflow():
+    # Regression: the value that ranks a non-finite point last, computed in NumPy, overflowed (a RuntimeWarning, an
+    # error here) when the finite values of its generation were near the largest float.
+    def fun(x):
+        return 1e307 * (1 + quadratic(x)) if x[0] < 0.5 else torch.tensor(float("nan"), dtype=torch.float64)
+
+    res = pzc.minimize(fun, torch.zeros(3, dtype=torch.float64), options={"maxfevals": 300})
+    assert torch.isfinite(res.fun) and res.x[0] < 0.5
 
 
 def test_a_generation_with_no_finite_value_stops_the_run():
@@ -364,6 +396,27 @@ def test_bounds_take_the_forms_of_piazzi_lbfgs_and_project_x0():
         assert torch.equal(res.x, ref.x) and res.n_fun == ref.n_fun
     one_sided = pzc.minimize(quadratic, x0, bounds=(0.0, torch.inf))  # floats: the same for every entry
     torch.testing.assert_close(one_sided.x, torch.tensor([1.0, 0.0, 0.5], dtype=torch.float64), atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("x_scale", [None, SCALE])
+def test_equal_bounds_fix_a_variable(x_scale):
+    # Regression: cma requires lb < ub, and raised on bounds that fix a variable, which piazzi.lbfgs accepts. The
+    # variable is now fixed at its bound, and cma optimises the others.
+    seen = []
+    lower = torch.tensor([0.0, 0.25, -1.0], dtype=torch.float64)
+    upper = torch.tensor([2.0, 0.25, 1.0], dtype=torch.float64)
+    res = pzc.minimize(
+        recording(quadratic, seen),
+        torch.zeros(3, dtype=torch.float64),
+        bounds=(lower, upper),
+        x_scale=x_scale,
+        final_poll=True,
+    )
+    assert all(x[1] == 0.25 for x in seen)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, torch.tensor([1.0, 0.25, 0.5], dtype=torch.float64), atol=1e-5, rtol=0)
+    with pytest.raises(ValueError, match="equal bounds are fixed"):
+        pzc.minimize(quadratic, torch.zeros(3, dtype=torch.float64), bounds=(lower, torch.tensor([0.0, 0.25, 1.0])))
 
 
 def test_x_scale_scales_the_samples():

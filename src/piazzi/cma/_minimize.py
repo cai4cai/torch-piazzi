@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import warnings
 from collections.abc import Callable
 from typing import Any
@@ -120,8 +121,10 @@ def minimize(
     box (``BoundPenalty`` can stop early on ``tolflatfitness`` when many samples land on the same
     corner; cma suggests ``tolflatfitness=10`` there). cma also caps each standard deviation at a third
     of the width of the box (``maxstd_boundrange``). An ``x0`` outside the box is projected onto it, as
-    in :func:`piazzi.lbfgs`. ``x_scale`` is cma's ``CMA_stds``: the standard deviation of coordinate
-    ``i`` starts at ``sigma0 * x_scale[i]``, and cma's tolerances stay in the units of ``x``.
+    in :func:`piazzi.lbfgs`. A variable whose bounds are equal is fixed at them: cma requires
+    ``lb < ub``, so it optimises the other variables only (at least two must be free). ``x_scale``
+    is cma's ``CMA_stds``: the standard deviation of coordinate ``i`` starts at
+    ``sigma0 * x_scale[i]``, and cma's tolerances stay in the units of ``x``.
 
     cma has no manifolds, so with ``manifold`` it optimises the tangent coordinates ``delta`` of a chart
     fixed at ``x0``, ``x = manifold.plus(x0, delta)``, for the whole run (see the manifolds guide):
@@ -159,11 +162,12 @@ def minimize(
         final_poll (bool, optional): confirm convergence with a poll of ``fun`` around the best point
             (see above), at the cost of up to ``2 n`` evaluations. Default: ``False``
         options (dict, optional): cma's options by name, and ``seed``. Default: ``None``
-        fun_batch (Callable, optional): the objective of a whole generation, ``fun_batch(X)`` with
-            ``X`` of shape ``(popsize, *x0.shape)``, in the dtype and on the device of ``x0``,
-            returning values of shape ``(popsize,)``, or ``(values, aux)`` with ``has_aux=True``, where
-            every tensor in ``aux`` has a leading dimension of size ``popsize``. Used instead of
-            ``fun`` for the generations; ``fun`` still evaluates ``x0`` and the final mean.
+        fun_batch (Callable, optional): the objective of a batch of points, ``fun_batch(X)`` with
+            ``X`` of shape ``(k, *x0.shape)``, in the dtype and on the device of ``x0``, returning
+            values of shape ``(k,)``, or ``(values, aux)`` with ``has_aux=True``, where every tensor in
+            ``aux`` has a leading dimension of size ``k``. ``k`` varies: it is ``popsize`` for a
+            generation, and up to ``2 n`` for the final poll. Used instead of ``fun`` for the
+            generations and the poll; ``fun`` still evaluates ``x0`` and the final mean.
             Default: ``None``
 
     Returns:
@@ -207,12 +211,27 @@ def minimize(
     if box is not None and isinstance(chart, FixedAnchor):
         raise ValueError("bounds are not supported with manifold=")
     x, shape = check_x0(x0)
+    # A variable with equal bounds is fixed at them (x0 was projected there): cma requires lb < ub, so it optimises the
+    # free variables only, and the point puts the fixed ones back.
+    free = None if box is None or bool((box[0] < box[1]).all()) else box[0] < box[1]
+    if free is not None:
+        assert box is not None  # free is set only with a box
+        box = box[0][free], box[1][free]
     y0 = x if chart is None else chart.x0  # cma's variables: x itself, or the tangent coordinates of the chart
+    if free is not None:
+        y0 = x[free]
     if y0.numel() < 2:
-        raise ValueError("cma does not support a problem with a single variable (CMA-ES in one dimension)")
+        raise ValueError(
+            "cma does not support a problem with a single variable (CMA-ES in one dimension)"
+            + ("; variables with equal bounds are fixed and do not count" if free is not None else "")
+        )
 
     def point(y: torch.Tensor) -> torch.Tensor:
         """The user's point for cma's variables ``y``, flat."""
+        if free is not None:
+            full = x.clone()
+            full[free] = y.reshape(-1)
+            return full.reshape(shape)
         return y.reshape(shape).clone() if chart is None else chart.point(y)
 
     def points(Y: np.ndarray) -> torch.Tensor:
@@ -226,8 +245,9 @@ def minimize(
     settings["randn"] = lambda *size: generator.standard_normal(size)
     variable_scale = torch.ones_like(y0)  # the size of each of cma's variables, for the convergence test
     if x_scale is not None:
-        scale = Scaled(Euclidean(), x_scale)._scale_for(y0, y0)  # validated: positive, finite, of the right size
-        variable_scale = scale.expand(y0.shape)
+        n_scale = x if free is not None else y0  # x_scale has one entry per variable, fixed ones included
+        scale = Scaled(Euclidean(), x_scale)._scale_for(n_scale, n_scale)  # validated: positive, finite, sized
+        variable_scale = scale.expand(n_scale.shape) if free is None else scale.expand(x.shape)[free]
         settings["CMA_stds"] = t2n(variable_scale)
     if box is not None:
         settings["bounds"] = [t2n(box[0]), t2n(box[1])]
@@ -256,8 +276,9 @@ def minimize(
                 message = f"no finite value in generation {n_iter}: cma stopped"
                 break
             if not finite.all():  # ranked below every finite point of the generation, never accepted
-                low, high = f[finite].min(), f[finite].max()
-                f[~finite] = high + max(high - low, abs(high), np.finfo(np.float64).tiny)
+                low, high = float(f[finite].min()), float(f[finite].max())
+                # In Python floats, which overflow to inf without a warning, then capped: only the rank matters.
+                f[~finite] = min(high + max(high - low, abs(high), sys.float_info.min), sys.float_info.max)
             es.tell(Y, f.tolist())
             start = best_fun
             i = int(np.argmin(np.where(finite, f, np.inf)))
@@ -273,7 +294,7 @@ def minimize(
                     n_iter - 1,
                     best_x.clone(),
                     best_fun.clone(),
-                    start,
+                    start.clone(),
                     detach_tree(best_aux, clone=True),
                     improved,
                     n_fun=n_fun,

@@ -58,6 +58,8 @@ class Solver:
             return "NLopt does not support bounds with a manifold"  # a fixed chart has no box
         if self.backend == "cma" and problem.manifold is not None and problem.bounds is not None:
             return "CMA-ES does not support bounds with a manifold"  # a fixed chart has no box
+        if self.backend == "cma" and problem.manifold is not None and "x_scale" in self.options:
+            return "relative scaling needs plain vectors"  # abs(x0) gives no size for tangent coordinates
         if self.backend == "cma" and problem.n < 2:
             return "CMA-ES needs at least two variables"  # cma does not support one dimension
         return None
@@ -339,7 +341,7 @@ def solve(problem: BenchmarkProblem, x0: torch.Tensor, name: str, solver: Solver
     if solver.backend == "cma":
         options = dict(solver.options)
         x_scale = None
-        if options.pop("x_scale", None) == "abs(x0)" and problem.manifold is None:
+        if options.pop("x_scale", None) == "abs(x0)":  # unavailable() refuses it on a manifold
             x_scale = torch.where(x0 == 0, 1.0, x0.abs()).reshape(-1)
         return backend.minimize(
             _objective(problem),

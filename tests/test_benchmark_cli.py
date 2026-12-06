@@ -556,3 +556,19 @@ def test_cma_refuses_bounds_with_a_manifold_and_a_single_variable():
     )
     row = _runner.run_case(line, 0, "cma", 10)
     assert row["status"] == "unsupported" and "two variables" in row["message"]
+
+
+def test_cma_relative_is_unsupported_on_a_manifold():
+    # Regression: cma-relative dropped its x_scale on a manifold, so it ran as cma while its row said abs(x0).
+    pytest.importorskip("cma")
+    problem = BenchmarkProblem(
+        name="test.so3",
+        title="SO(3)",
+        fun=lambda R: (R - torch.eye(3, dtype=torch.float64)).reshape(-1),
+        starts=(torch.eye(3, dtype=torch.float64),),
+        optimal_cost=0.0,
+        manifold=piazzi.SO3(),
+    )
+    row = _runner.run_case(problem, 0, "cma-relative", 10)
+    assert row["status"] == "unsupported" and "plain vectors" in row["message"]
+    assert _runner.run_case(problem, 0, "cma", 10)["status"] != "unsupported"
