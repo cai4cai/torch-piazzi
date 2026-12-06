@@ -33,7 +33,7 @@ piazzi requires Python 3.11 or later and PyTorch 2.15 or later; the optional ext
 
 ## The @claude bot
 
-Maintainers can mention `@claude` in an issue, a PR comment or a review, and Claude Code works on it in GitHub Actions (`.github/workflows/claude.yml`), following `AGENTS.md`. From an issue it pushes a `claude/...` branch and opens a draft PR; on a PR it commits to the PR's branch. Only the maintainers listed in the workflow can start it (aymuos15, tvercaut and theo-barfoot), and PRs from forks are skipped (the bot says so in a comment and the run fails, instead of ending green).
+Maintainers can mention `@claude` in an issue, a PR comment or a review, and Claude Code works on it in GitHub Actions (`.github/workflows/claude.yml`), following `AGENTS.md`. From an issue it pushes a `claude/...` branch and opens a draft PR; on a PR it commits to the PR's branch. Only the maintainers listed in the workflow can start it (aymuos15, tvercaut and theo-barfoot), and PRs from forks are skipped (the bot says so in a comment and the run fails, instead of ending green). On a PR that the bot itself opened (author `claude[bot]`, a `claude/...` branch of this repository) it may run the tests and linters, so that it can act on review comments; on a PR from any other bot, such as Dependabot, the action denies every command that runs code from the checkout (`restrict_untrusted_prs`, see `claude.yml`).
 
 A repository admin installs the [Claude GitHub App](https://github.com/apps/claude) once. Each maintainer who
 wants to use the bot runs `claude setup-token` signed in to their own Claude account and stores the token
@@ -60,8 +60,8 @@ options).
 
 The bot runs on a single-use GitHub Actions VM (CPU only) and may use `uv run` (tests, linters and one-off scripts),
 `uv pip` and `uv lock` (a package and the lock file), read-only `git` (with `fetch`, `ls-remote` and
-`branch`), and `gh` to open, read and comment on PRs and to read issues, but not to merge, close or approve one. Its edit tool may change files in `src/`, `tests/`, `docs/`,
-`notebooks/` and `scripts/`, `README.md`, `pyproject.toml`, `uv.lock`, `conftest.py` and `data/README.md` (the
+`branch`), and `gh` to open, read, edit and comment on PRs and to read issues, but not to merge, close or approve one. Its edit tool may change files in `src/`, `tests/`, `docs/`,
+`notebooks/` and `scripts/`, `README.md`, `pyproject.toml`, `uv.lock`, `conftest.py`, `data/README.md` and the git-ignored `local_sandbox/` for scratch scripts (the
 `--allowedTools` of `claude.yml`). That list is not a limit: `uv run` can run any code, including any package from
 PyPI, and Claude Code's `acceptEdits` mode, which is used because auto mode was not available in the run that we
 checked, also lets file commands such as `mkdir`, `rm` or `sed` run in the checkout. The sandbox, the protected `main`,
@@ -120,6 +120,10 @@ Each workaround says, in a comment next to it, which upstream bug it avoids and 
 | The warning filter around the generations in `src/piazzi/cma/_minimize.py` (`_ALLEVIATE_MESSAGE`) | cma 4.x reports re-parametrising an ill-conditioned covariance matrix (`conditioncov_alleviate`) as a `UserWarning` about injected solutions, which the wrapper never uses: information rather than a problem, but an error under `filterwarnings = ["error"]` and in users' code that does the same | cma stops reporting it as a warning | `test_an_ill_conditioned_problem_runs_without_warnings` in `tests/test_cma_backend.py` |
 | The warning filter around `import cma` in `src/piazzi/cma/__init__.py` | cma 4.x (`cma/s.py`) imports matplotlib when it is imported, for its plots, and emits a `UserWarning` when matplotlib is missing, as in the CI test jobs, where warnings are errors | cma no longer warns when matplotlib is missing | `test_import_is_quiet_without_matplotlib` in `tests/test_cma_backend.py` |
 | The marker `python_version < '3.15'` on `nlopt` in the `dev` group of `pyproject.toml`, and `# pyright: reportMissingImports=false` at the top of `src/piazzi/nlopt/__init__.py` and `_minimize.py` | NLopt publishes no wheels for Python 3.15 ([DanielBok/nlopt-python#66](https://github.com/DanielBok/nlopt-python/issues/66)), so the CI job on 3.15 cannot install it; its tests skip there | NLopt installs on the newest Python in CI | The `test (3.15)` CI job: `uv pip install --group dev` (the marker) and `pyright` (the comments) |
+
+## Checking the workflows
+
+`.github/workflows/lint.yml` runs `actionlint` and `zizmor` on the workflows. Actions are pinned to a commit hash with the release as a comment, and Dependabot updates both. The two tools are pinned by hand, in `lint.yml` and in the command list of `AGENTS.md` (three places in all): to update one, change the version in those places together, run both commands from `AGENTS.md` and fix what they report.
 
 ## Conventions
 

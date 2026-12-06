@@ -1,0 +1,44 @@
+name: lint
+
+# Checks of the workflows themselves: actionlint finds mistakes in their syntax, expressions and shell snippets,
+# zizmor finds security problems (unpinned actions, excessive permissions, script injection, credential leaks).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to a PR cancels the run it replaces; runs on main always finish.
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          enable-cache: false
+      # The version is pinned: update it by hand when a new actionlint is wanted.
+      - run: uvx --from actionlint-py==1.7.12.25 actionlint
+
+  zizmor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          enable-cache: false
+      # The version is pinned: update it by hand when a new zizmor is wanted. The token lets the audits that look up
+      # actions and their versions use the API (read-only: the job has contents: read).
+      - run: uvx zizmor==1.33.1 .
+        env:
+          GH_TOKEN: ${{ github.token }}

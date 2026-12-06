@@ -4,7 +4,7 @@ name: claude
 # `if` can start it, and the action also checks that they have write access. From an issue it pushes a claude/* branch
 # and opens a draft PR; on a PR it commits to the PR's branch. PRs from forks are skipped.
 on:
-  issue_comment:
+  issue_comment:  # zizmor: ignore[dangerous-triggers] the job checks the actor against a fixed list, see its `if`
     types: [created]
   pull_request_review_comment:
     types: [created]
@@ -61,18 +61,45 @@ jobs:
             echo "::error::$msg"
             exit 1
           fi
+      # The action denies commands that run code from the checkout (uv, python, pytest, ...) on a pull request whose
+      # author has no write access, and it counts every bot as such, the bot's own pull requests included. That stops
+      # the bot from running the tests after a review comment. Lift it only for the pull requests that this bot
+      # opened: its own GitHub App as author, and a claude/* branch of this repository. Dependabot, other bots and
+      # anything else keep the restriction. The values are compared here and only the word true or false is passed on.
+      - name: Check whether the pull request is the bot's own
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.pull_request && github.event.issue.number || github.event.pull_request.number }}
+        run: |
+          restrict=true
+          if [ -n "$PR_NUMBER" ]; then
+            {
+              read -r author
+              read -r ref
+              read -r repo
+            } < <(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+              --jq '.user.login, .head.ref, (.head.repo.full_name // "none")')
+            if [ "$author" = "claude[bot]" ] && [ "$repo" = "$GITHUB_REPOSITORY" ] && [[ "$ref" == claude/* ]]; then
+              restrict=false
+            fi
+          fi
+          echo "Restrict commands that run the checkout's code: $restrict"
+          echo "restrict=$restrict" >> "$GITHUB_OUTPUT"
       - name: Check requester Claude credential
         env:
-          REQUESTER_TOKEN: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
+          REQUESTER_TOKEN: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}  # zizmor: ignore[overprovisioned-secrets]
         run: |
           if [ -z "$REQUESTER_TOKEN" ]; then
             echo "::error::Configure $CLAUDE_TOKEN_SECRET_NAME as described in docs/contributing.md."
             exit 1
           fi
-      - uses: actions/checkout@v4
+      # The action replaces checkout's credentials with its own token (it must push), so persist-credentials changes
+      # nothing here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0
-      - uses: astral-sh/setup-uv@v7
+          fetch-depth: 0  # zizmor: ignore[artipacked] see the comment above
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
         with:
           python-version: "3.12"
       - run: uv venv && uv pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -115,7 +142,8 @@ jobs:
         id: claude
         uses: anthropics/claude-code-action@79726e053e92242dd7646f03bbe761ca2a2a6aa6  # v1.0.293
         with:
-          claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}
+          claude_code_oauth_token: ${{ secrets[env.CLAUDE_TOKEN_SECRET_NAME] }}  # zizmor: ignore[overprovisioned-secrets]
+          restrict_untrusted_prs: ${{ steps.pr.outputs.restrict }}
           additional_permissions: |
             actions: read
           # Commands reach the hosts of `sandbox.network` (package indexes, GitHub, the benchmark data: NIST and BAL)
@@ -157,8 +185,8 @@ jobs:
           # available ... Using acceptEdits instead"), so a command that no allow rule covers is denied: nobody can
           # approve it in CI. The rules below allow what the tasks need: `uv run` (tests, linters, one-off scripts),
           # `uv pip` (a package), read-only git plus `git fetch`, `git ls-remote` and `git branch` (to continue a
-          # branch from an earlier attempt), and gh to open, read and comment on PRs and to read issues, but not to
-          # merge, close or approve one. An `Edit` rule for each directory it may change (the run on #80 was refused
+          # branch from an earlier attempt), and gh to open, read, edit and comment on PRs and to read issues, but not
+          # to merge, close or approve one. An `Edit` rule for each directory it may change (the run on #80 was refused
           # every file write, though acceptEdits should allow them in the checkout). They name the writes the Edit tool
           # allows and are not a limit: `uv run python` and the file commands that acceptEdits allows can write any
           # file. What keeps the bot from changing this workflow is that the GitHub App cannot push workflow files, and
@@ -169,7 +197,7 @@ jobs:
             --model ${{ steps.model.outputs.model }}
             --max-turns 60
             --permission-mode acceptEdits
-            --allowedTools "Bash(uv run *),Bash(uv pip *),Bash(uv lock *),Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git fetch *),Bash(git ls-remote *),Bash(git branch *),Bash(git switch *),Bash(git checkout *),Bash(gh pr create *),Bash(gh pr list *),Bash(gh pr view *),Bash(gh pr diff *),Bash(gh pr checks *),Bash(gh pr comment *),Bash(gh issue view *),Bash(gh issue list *),Edit(src/**),Edit(tests/**),Edit(docs/**),Edit(notebooks/**),Edit(scripts/**),Edit(README.md),Edit(pyproject.toml),Edit(uv.lock),Edit(conftest.py),Edit(data/README.md)"
+            --allowedTools "Bash(uv run *),Bash(uv pip *),Bash(uv lock *),Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git fetch *),Bash(git ls-remote *),Bash(git branch *),Bash(git switch *),Bash(git checkout *),Bash(gh pr create *),Bash(gh pr list *),Bash(gh pr view *),Bash(gh pr diff *),Bash(gh pr checks *),Bash(gh pr comment *),Bash(gh pr edit *),Bash(gh issue view *),Bash(gh issue list *),Edit(src/**),Edit(tests/**),Edit(docs/**),Edit(notebooks/**),Edit(scripts/**),Edit(README.md),Edit(pyproject.toml),Edit(uv.lock),Edit(conftest.py),Edit(data/README.md),Edit(local_sandbox/**)"
             --disallowedTools "WebSearch"
       # Commands that no allow rule matches are denied silently, and the run log does not say which. List them, so that
       # a rule or a hint in AGENTS.md can be fixed. Only the tool name and the start of the input are printed.

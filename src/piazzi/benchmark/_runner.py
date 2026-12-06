@@ -194,7 +194,7 @@ BAL_SOLVERS = {
     "trf": (Solver("trf", "schur"), BAL_BUDGET),
 }
 # The BAL problems of the slow regression test and of --bal-settings: each run under a minute. The other BAL problems
-# take up to ten minutes per run (schur_solver makes V^-1 W^T dense, of points times cameras).
+# take longer per run: more points and cameras, and a dense reduced camera matrix in schur_solver.
 BAL_PROBLEMS = ("bal.ladybug_49", "bal.ladybug_73", "bal.trafalgar_21", "bal.trafalgar_50", "bal.dubrovnik_16")
 MAX_COST_DIGITS = 12.0  # a cost at or below the best known one has this many digits
 

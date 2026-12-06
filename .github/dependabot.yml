@@ -4,3 +4,6 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # A new release waits a week before its update PR, so that a compromised one can be caught first.
+    cooldown:
+      default-days: 7
