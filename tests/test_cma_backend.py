@@ -150,28 +150,37 @@ def test_converged_needs_the_final_poll_not_only_cma_s_absolute_tolerances():
     torch.testing.assert_close(tighter.x, torch.ones(2, dtype=torch.float64), atol=1e-6, rtol=0)
 
 
-def test_the_poll_catches_a_settled_run_that_the_spread_does_not():
-    # Regression: on NIST's Gauss1 from its second start, with x_scale = abs(x0) (the benchmark's "cma relative"), cma
-    # stops on tolfun with a final distribution narrow enough to pass the spread check, at a cost of 6040 where the
-    # certified minimum is 658 (half the residual sum of squares): the run reports converged=True without the poll.
-    # The final poll finds a lower point.
+@pytest.mark.parametrize(
+    ("name", "start", "seed", "relative"),
+    [("Gauss1", 0, 5, True), ("Misra1a", 1, 5, False)],
+)
+def test_the_poll_catches_a_settled_run_that_the_spread_does_not(name, start, seed, relative):
+    # Regression: on these NIST runs (relative: x_scale = abs(x0), the benchmark's "cma relative"), cma stops on one of
+    # its settling criteria with a final distribution narrow enough to pass the spread check, far from the certified
+    # minimiser: without the poll the run reports converged=True. The final poll finds a lower point. The cases were
+    # picked because they behave so with both cma 4.0.0 (the lowest version the extra allows) and cma 4.6.0.
     from piazzi.benchmark import get_problem
 
-    problem = get_problem("nist.strd.Gauss1")
-    x0 = problem.starts[1].to(torch.float64)
+    problem = get_problem(f"nist.strd.{name}")
+    x0 = problem.starts[start].to(torch.float64)
+    x_scale = x0.abs() if relative else None
 
     def cost(x):
         return 0.5 * problem.fun(x).square().sum()
 
-    options = {"seed": 0, "maxfevals": 20000}
-    assert pzc.minimize(cost, x0, x_scale=x0.abs(), options=options).converged  # by default, the spread check only
-    res = pzc.minimize(cost, x0, x_scale=x0.abs(), final_poll=True, options=options)
-    assert "tolfun" in res.message and "fun is lower" in res.message
-    assert not res.converged
-    assert (res.x - problem.x_star).abs().max() > 1
+    options = {"seed": seed, "maxfevals": 20000}
+    unchecked = pzc.minimize(cost, x0, x_scale=x_scale, options=options)
+    assert unchecked.converged, unchecked.message  # by default, the spread check only
+    res = pzc.minimize(cost, x0, x_scale=x_scale, final_poll=True, options=options)
+    assert not res.converged and "fun is lower" in res.message
+    assert res.fun < unchecked.fun  # the poll's lower point is the result
+    assert (res.x - problem.x_star).abs().max() > 1e-3 * problem.x_star.abs().max()  # far from the minimiser
 
 
 def test_the_poll_stays_in_the_box_at_an_active_bound():
+    # The minimiser is on the upper bound. Whether the poll confirms it depends on how close cma's best sample came to
+    # the bound (cma 4.6.0 reaches it, 4.0.0 stops a hair inside, where the poll's step onto the bound is lower): either
+    # way the poll evaluates nothing outside the box, and its points are counted.
     seen = []
     lower, upper = -1.0, 1.0
     res = pzc.minimize(
@@ -180,9 +189,10 @@ def test_the_poll_stays_in_the_box_at_an_active_bound():
         bounds=(lower, upper),
         final_poll=True,
     )
-    assert res.converged, res.message
+    assert res.converged or "fun is lower" in res.message, res.message
     torch.testing.assert_close(res.x, torch.ones(3, dtype=torch.float64), atol=1e-6, rtol=0)
     assert all(bool(((p >= lower) & (p <= upper)).all()) for p in seen)
+    assert res.n_fun == len(seen)
 
 
 def test_a_generation_of_equal_values_is_not_convergence():
