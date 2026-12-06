@@ -461,6 +461,7 @@ def test_nlopt_runs_a_gradient_based_algorithm_on_a_nist_problem():
 
 
 def test_nlopt_refuses_bounds_with_a_manifold_as_unsupported():
+    pytest.importorskip("nlopt")  # without NLopt, the row reports the missing dependency first
     manifold = piazzi.SO3()
     problem = BenchmarkProblem(
         name="test.so3-box",
