@@ -86,18 +86,19 @@ def minimize(
 
     By default the run converged when NLopt reports ``FTOL_REACHED`` or ``XTOL_REACHED``. Those
     tolerances say that the search has settled, not that it reached a minimiser: they are absolute or
-    relative to the last step, and a stalled search meets them too (on the NIST problems, 103 of the
-    272 runs of NLopt's local algorithms reported as converged had a wrong answer). With
+    relative to the last step, and a stalled search meets them too (on the NIST problems, 103 of the 272
+    runs of NLopt's local algorithms reported as converged had a wrong answer). With
     ``final_poll=True``, the wrapper checks such a run with the objective alone, as a pattern search
-    polls its mesh: it evaluates ``fun`` a step of ``eps ** (1/3)`` of the size of each variable
-    either side of the final point (``max(abs(y_i), 1)`` in NLopt's variables, so ``x_scale`` sets the
-    size; ``eps`` of the dtype of ``x0``; inside the box), up to ``2 n`` value-only evaluations
-    counted in ``n_fun``, and stops at the first point lower than the final value by more than its
-    rounding noise (``8 * eps * abs(fun)``). The run converged if there is none; otherwise the lower
-    point is returned, with ``converged=False`` and a message that says so. A non-finite value in the
-    poll counts as a higher one. ``ROUNDOFF_LIMITED``, which BOBYQA reports at an exact minimiser, is
-    then polled and can converge too. Convergence then means a local minimiser along every variable to
-    working precision, which need not be the global one (47 wrong answers of 217 converged runs on
+    polls its mesh: it evaluates ``fun`` a step of ``eps ** (1/3)`` of the size of each variable either
+    side of the final point (``max(abs(y_i), 1)`` in NLopt's variables, so ``x_scale`` sets the size,
+    and on a manifold they are the tangent coordinates of the chart; ``eps`` of the dtype of ``x0``;
+    inside the box), up to ``2 n`` value-only evaluations counted in ``n_fun`` (on top of ``maxeval``,
+    since NLopt has already stopped), and stops at the first point lower than the final value by more
+    than its rounding noise (``8 * eps * abs(fun)``). The run converged if there is none; otherwise the
+    lower point is returned, with ``converged=False`` and a message that says so. A non-finite value in
+    the poll counts as a higher one. ``ROUNDOFF_LIMITED``, which BOBYQA reports at an exact minimiser,
+    is then polled and can converge too. Convergence then means a local minimiser along every variable
+    to working precision, which need not be the global one (47 wrong answers of 217 converged runs on
     NIST). ``SUCCESS``, the generic stop of the gradient-based algorithms, is never converged: it also
     comes at plateaus and in ill-conditioned valleys, where a poll along the variables sees no lower
     point.
