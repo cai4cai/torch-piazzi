@@ -37,8 +37,9 @@ def test_gradient_based_finds_the_minimum_and_counts_gradients():
     res = pzn.minimize(quadratic, torch.zeros(2, dtype=torch.float64), "LD_LBFGS", options={"ftol_rel": 1e-12})
     # NLopt may report SUCCESS (not one of its tolerances) when it lands exactly on the minimum: not "converged"
     assert res.message in ("SUCCESS", "FTOL_REACHED", "XTOL_REACHED")
+    assert res.converged == (res.message != "SUCCESS")
     assert torch.allclose(res.x, CENTRE, atol=1e-6)
-    assert res.n_fun_grad > 0 and res.n_fun == 0
+    assert res.n_fun_grad > 0 and res.n_fun <= 4  # the poll's value-only evaluations, 2 per variable at most
 
 
 def test_float32_keeps_the_dtype_and_the_shape():
@@ -285,3 +286,61 @@ def test_a_value_only_request_of_a_gradient_based_algorithm_computes_no_gradient
     assert res.n_fun_grad == sum(calls) and res.n_fun == len(calls) - sum(calls)
     assert res.n_fun > 0  # SLSQP did make value-only calls here
     torch.testing.assert_close(res.x, torch.ones(2, dtype=torch.float64), atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize(("method", "options"), [("LN_BOBYQA", {"ftol_rel": 1e-2}), ("LD_LBFGS", {"xtol_rel": 1e-2})])
+def test_a_run_that_stops_short_of_a_minimiser_is_not_converged(method, options):
+    # Loose tolerances stop NLopt far from the minimiser of Rosenbrock's function, with FTOL_REACHED or XTOL_REACHED:
+    # the final poll finds a lower point, which is returned. Before the poll, these runs reported converged=True.
+    seen = []
+
+    def counted(x):
+        seen.append(float(rosen(x.detach())))
+        return rosen(x)
+
+    res = pzn.minimize(counted, torch.tensor([-1.2, 1.0], dtype=torch.float64), method, options=options)
+    assert not res.converged and "but not converged" in res.message
+    assert res.message.split(",")[0] in ("FTOL_REACHED", "XTOL_REACHED")
+    assert float(res.fun) == min(seen) and len(seen) == res.n_fun + res.n_fun_grad
+    assert float(res.fun) > 1e-10  # short of the minimum, 0
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("factor", [1.0, 1e-9])
+def test_the_poll_confirms_an_exact_minimum(dtype, factor):
+    # BOBYQA solves a quadratic to the last bit and reports ROUNDOFF_LIMITED, which used to mean converged=False; the
+    # poll finds no lower point, in float32 as in float64 and whatever the scale of the objective.
+    centre = CENTRE.to(dtype)
+    res = pzn.minimize(lambda x: factor * ((x - centre) ** 2).sum(), torch.zeros(2, dtype=dtype))
+    assert res.converged, res.message
+    assert torch.allclose(res.x, centre, atol=1e-3 if dtype == torch.float32 else 1e-8)
+
+
+def test_the_poll_stays_in_the_box_at_an_active_bound():
+    seen = []
+
+    def bowl(x):
+        seen.append(x.clone())
+        return ((x - 2) ** 2).sum()
+
+    res = pzn.minimize(bowl, torch.zeros(3, dtype=torch.float64), bounds=(-1.0, 1.0))
+    assert res.converged, res.message
+    assert torch.allclose(res.x, torch.ones(3, dtype=torch.float64))
+    assert all(bool(((p >= -1) & (p <= 1)).all()) for p in seen)
+
+
+def test_poll_points():
+    from piazzi._poll import poll_points, poll_step
+
+    y = torch.tensor([0.0, 3.0, -0.5], dtype=torch.float64)
+    h = poll_step(torch.float64)
+    points = poll_points(y)
+    assert points.shape == (6, 3)
+    assert torch.allclose((points - y).abs().sum(dim=1), torch.tensor([h, 3 * h, h] * 2, dtype=torch.float64))
+    scaled = poll_points(y, torch.tensor([2.0, 2.0, 2.0], dtype=torch.float64))
+    assert torch.allclose((scaled - y).abs().sum(dim=1), torch.tensor([2 * h, 3 * h, 2 * h] * 2, dtype=torch.float64))
+    # A point that the box brings back to y is left out: y_1 sits on its upper bound.
+    box = torch.full((3,), -1.0, dtype=torch.float64), torch.tensor([1.0, 3.0, 1.0], dtype=torch.float64)
+    inside = poll_points(y, box=box)
+    assert inside.shape == (5, 3) and bool((inside <= box[1]).all())
+    assert poll_step(torch.float32) > 1e-3
