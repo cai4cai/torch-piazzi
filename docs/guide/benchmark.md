@@ -157,7 +157,8 @@ by the size of each variable at the start (`x_scale = abs(x0)`, 1 where `x0` is
 0), as the variables of the NIST problems range from about 1e-6 to 1e3
 (`cma relative` with `--nist-settings`). Both are seeded (`seed = 0`), so a run
 is repeatable, and their budget is cma's `maxfevals`, 20,000 evaluations in
-every preset, which cma checks after each generation. For example:
+every preset, which cma checks after each generation. Like NLopt's, they run
+with `final_poll=True`. For example:
 
 ```bash
 python -m piazzi.benchmark run --mgh-settings --solver cma --solver cma-relative --out mgh-cma.json

@@ -445,6 +445,22 @@ def test_nlopt_runs_in_the_benchmark_confirm_convergence_with_the_final_poll(mon
     assert seen == [True]
 
 
+def test_cma_runs_in_the_benchmark_confirm_convergence_with_the_final_poll(monkeypatch):
+    pytest.importorskip("cma")
+    import piazzi.cma
+
+    seen = []
+    minimize = piazzi.cma.minimize
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("final_poll"))
+        return minimize(*args, **kwargs)
+
+    monkeypatch.setattr(piazzi.cma, "minimize", spy)
+    _runner.run_case(get_problem("nist.strd.Misra1a"), 0, "cma", 20)
+    assert seen == [True]
+
+
 def test_nlopt_budget_is_maxeval_and_its_stop_is_a_max_iter_status():
     pytest.importorskip("nlopt")
     row = _runner.run_case(get_problem("nist.strd.Misra1a"), 0, "nlopt-LN_NELDERMEAD", 7)

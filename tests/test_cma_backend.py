@@ -53,15 +53,19 @@ def test_finds_the_minimum_and_counts_every_evaluation():
     assert torch.allclose(res.x, CENTRE, atol=1e-6)
     assert isinstance(res, piazzi.OptimizeResult) and isinstance(res.raw, cma.CMAEvolutionStrategy)
     assert res.n_fun == len(seen) and res.n_fun_grad == 0 and res.n_system == 0
-    assert torch.equal(seen[0], x0)  # x0 first, then the generations, the final mean and the final poll
+    assert torch.equal(seen[0], x0)  # x0 first, then the generations, then the final mean
     popsize = res.raw.popsize
-    assert res.n_fun == 1 + popsize * res.n_iter + 1 + 2 * 3  # the poll: a step either side along each variable
+    assert res.n_fun == 1 + popsize * res.n_iter + 1
     assert res.fun == min(quadratic(x) for x in seen)  # the best point evaluated
 
 
 def test_final_mean_is_not_evaluated_when_cma_says_so():
     res = pzc.minimize(quadratic, torch.zeros(3, dtype=torch.float64), options={"eval_final_mean": False})
-    assert res.converged and res.n_fun == 1 + res.raw.popsize * res.n_iter + 2 * 3  # with the final poll
+    assert res.converged and res.n_fun == 1 + res.raw.popsize * res.n_iter
+    polled = pzc.minimize(
+        quadratic, torch.zeros(3, dtype=torch.float64), final_poll=True, options={"eval_final_mean": False}
+    )
+    assert polled.converged and polled.n_fun == res.n_fun + 2 * 3  # the poll: a step either side along each variable
 
 
 def test_a_seed_makes_the_run_deterministic_and_leaves_numpy_alone():
@@ -149,18 +153,19 @@ def test_converged_needs_the_final_poll_not_only_cma_s_absolute_tolerances():
 def test_the_poll_catches_a_settled_run_that_the_spread_does_not():
     # Regression: on NIST's Gauss1 from its second start, with x_scale = abs(x0) (the benchmark's "cma relative"), cma
     # stops on tolfun with a final distribution narrow enough to pass the spread check, at a cost of 6040 where the
-    # certified minimum is 658 (half the residual sum of squares): the run reported converged=True. The final poll
-    # finds a lower point.
+    # certified minimum is 658 (half the residual sum of squares): the run reports converged=True without the poll.
+    # The final poll finds a lower point.
     from piazzi.benchmark import get_problem
 
     problem = get_problem("nist.strd.Gauss1")
     x0 = problem.starts[1].to(torch.float64)
-    res = pzc.minimize(
-        lambda x: 0.5 * problem.fun(x).square().sum(),
-        x0,
-        x_scale=x0.abs(),
-        options={"seed": 0, "maxfevals": 20000},
-    )
+
+    def cost(x):
+        return 0.5 * problem.fun(x).square().sum()
+
+    options = {"seed": 0, "maxfevals": 20000}
+    assert pzc.minimize(cost, x0, x_scale=x0.abs(), options=options).converged  # by default, the spread check only
+    res = pzc.minimize(cost, x0, x_scale=x0.abs(), final_poll=True, options=options)
     assert "tolfun" in res.message and "fun is lower" in res.message
     assert not res.converged
     assert (res.x - problem.x_star).abs().max() > 1
@@ -170,7 +175,10 @@ def test_the_poll_stays_in_the_box_at_an_active_bound():
     seen = []
     lower, upper = -1.0, 1.0
     res = pzc.minimize(
-        recording(lambda x: ((x - 2) ** 2).sum(), seen), torch.zeros(3, dtype=torch.float64), bounds=(lower, upper)
+        recording(lambda x: ((x - 2) ** 2).sum(), seen),
+        torch.zeros(3, dtype=torch.float64),
+        bounds=(lower, upper),
+        final_poll=True,
     )
     assert res.converged, res.message
     torch.testing.assert_close(res.x, torch.ones(3, dtype=torch.float64), atol=1e-6, rtol=0)
@@ -211,8 +219,8 @@ def test_fun_batch_runs_the_same_search_and_counts_points_not_calls():
         return quadratic(x), {"x": x.clone(), "label": "single"}
 
     x0 = torch.zeros(3, dtype=torch.float64)
-    res = pzc.minimize(fun, x0, fun_batch=batch, has_aux=True, options={"seed": 3})
-    ref = pzc.minimize(fun, x0, has_aux=True, options={"seed": 3})
+    res = pzc.minimize(fun, x0, fun_batch=batch, has_aux=True, final_poll=True, options={"seed": 3})
+    ref = pzc.minimize(fun, x0, has_aux=True, final_poll=True, options={"seed": 3})
     torch.testing.assert_close(res.x, ref.x)
     assert res.n_fun == ref.n_fun and res.n_iter == ref.n_iter
     assert calls == [(res.raw.popsize, 3)] * res.n_iter + [(2 * 3, 3)]  # one call per generation, one for the poll
