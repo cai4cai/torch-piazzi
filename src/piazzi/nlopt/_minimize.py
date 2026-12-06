@@ -23,12 +23,14 @@ __all__ = ["minimize"]
 
 # Algorithm names: LN_ and GN_ use values only, LD_ and GD_ also need the gradient (see minimize).
 _ALGORITHM = re.compile(r"(LN|LD|GN|GD)_[A-Z0-9_]+")
-# Stop codes that say the search has settled, by NLopt's own criteria (the others are limits or user stops): the run
-# converged if the final poll confirms it (see minimize and piazzi._poll). ROUNDOFF_LIMITED comes at exact minimisers (a
-# quadratic solved to the last bit). SUCCESS, the generic stop of the gradient-based algorithms, is left out: on the
-# NIST problems it came at plateaus and in ill-conditioned valleys, where a poll along the variables sees no lower
-# point (32 of its 70 runs passed the poll at a wrong answer).
-_CONVERGED = ("FTOL_REACHED", "XTOL_REACHED", "ROUNDOFF_LIMITED")
+# Stop codes that say the search has settled, by NLopt's own tolerances (the others are limits or user stops): the run
+# converged, and with final_poll=True, if the poll confirms it (see minimize and piazzi._poll). With the poll,
+# ROUNDOFF_LIMITED counts too: it comes at exact minimisers (a quadratic solved to the last bit), and only the poll can
+# tell those from a failure. SUCCESS, the generic stop of the gradient-based algorithms, is left out: on the NIST
+# problems it came at plateaus and in ill-conditioned valleys, where a poll along the variables sees no lower point
+# (32 of its 70 runs passed the poll at a wrong answer).
+_CONVERGED = ("FTOL_REACHED", "XTOL_REACHED")
+_CONVERGED_IF_POLLED = (*_CONVERGED, "ROUNDOFF_LIMITED")
 # What the result codes of nlopt.opt.last_optimize_result() are called, for the message.
 _RESULT_NAMES = (
     "SUCCESS",
@@ -58,6 +60,7 @@ def minimize(
     has_aux: bool = False,
     callback: Callback | None = None,
     verbose: bool = False,
+    final_poll: bool = False,
     options: dict[str, Any] | None = None,
 ) -> OptimizeResult:
     """Minimise a scalar function with an NLopt algorithm, from ``x0``.
@@ -81,19 +84,23 @@ def minimize(
     ``ftol_rel``, ``xtol_abs``, ``initial_step``, ...). Default: ``maxeval=1000``. ``message`` is
     NLopt's result name (``"XTOL_REACHED"``, ``"MAXEVAL_REACHED"``, ...), or why the run stopped early.
 
-    NLopt's tolerances say that the search has settled, not that it reached a minimiser: they are
-    absolute or relative to the last step, and a stalled search meets them too. So when NLopt reports
-    ``FTOL_REACHED``, ``XTOL_REACHED`` or ``ROUNDOFF_LIMITED``, the wrapper checks the
-    final point with the objective alone, as a pattern search polls its mesh: it evaluates ``fun`` a
-    step of ``eps ** (1/3)`` of the size of each variable either side of it (``max(abs(y_i), 1)`` in
-    NLopt's variables, so ``x_scale`` sets the size; ``eps`` of the dtype of ``x0``; inside the box),
-    up to ``2 n`` value-only evaluations counted in ``n_fun``, and stops at the first point lower
-    than the final value by more than its rounding noise (``8 * eps * abs(fun)``). The run converged if there
-    is none; otherwise the lower point is returned, with ``converged=False`` and a message that says
-    so. A non-finite value in the poll counts as a higher one. Convergence means a local minimiser
-    along every variable to working precision, which need not be the global one. ``SUCCESS``, the
-    generic stop of the gradient-based algorithms, is not polled and not converged: it also comes at
-    plateaus and in ill-conditioned valleys, where a poll along the variables sees no lower point.
+    By default the run converged when NLopt reports ``FTOL_REACHED`` or ``XTOL_REACHED``. Those
+    tolerances say that the search has settled, not that it reached a minimiser: they are absolute or
+    relative to the last step, and a stalled search meets them too (on the NIST problems, 103 of the
+    272 runs of NLopt's local algorithms reported as converged had a wrong answer). With
+    ``final_poll=True``, the wrapper checks such a run with the objective alone, as a pattern search
+    polls its mesh: it evaluates ``fun`` a step of ``eps ** (1/3)`` of the size of each variable
+    either side of the final point (``max(abs(y_i), 1)`` in NLopt's variables, so ``x_scale`` sets the
+    size; ``eps`` of the dtype of ``x0``; inside the box), up to ``2 n`` value-only evaluations
+    counted in ``n_fun``, and stops at the first point lower than the final value by more than its
+    rounding noise (``8 * eps * abs(fun)``). The run converged if there is none; otherwise the lower
+    point is returned, with ``converged=False`` and a message that says so. A non-finite value in the
+    poll counts as a higher one. ``ROUNDOFF_LIMITED``, which BOBYQA reports at an exact minimiser, is
+    then polled and can converge too. Convergence then means a local minimiser along every variable to
+    working precision, which need not be the global one (47 wrong answers of 217 converged runs on
+    NIST). ``SUCCESS``, the generic stop of the gradient-based algorithms, is never converged: it also
+    comes at plateaus and in ill-conditioned valleys, where a poll along the variables sees no lower
+    point.
 
     ``bounds`` are NLopt's own: every algorithm but ``LN_NEWUOA`` (which would ignore them; use
     ``LN_BOBYQA``) keeps its evaluations inside the box, and the global ones (``GN_*``, ``GD_*``)
@@ -143,6 +150,8 @@ def minimize(
             which is an evaluation that lowers the best value. Returning True stops the run.
             Default: ``None``
         verbose (bool, optional): print one line per iteration. Default: ``False``
+        final_poll (bool, optional): confirm convergence with a poll of ``fun`` around the final point
+            (see above), at the cost of up to ``2 n`` evaluations. Default: ``False``
         options (dict, optional): NLopt settings by name, applied to the ``nlopt.opt`` object.
             Default: ``None``, which gives ``maxeval=1000``
 
@@ -297,8 +306,8 @@ def minimize(
     if stop_message is not None:
         message, converged = stop_message, False
     else:
-        message, converged = name, name in _CONVERGED
-    if converged:
+        message, converged = name, name in (_CONVERGED_IF_POLLED if final_poll else _CONVERGED)
+    if converged and final_poll:
         # NLopt's tolerances say the search has settled; the poll checks, from the objective alone, that no point a
         # small step away along a variable is lower (see piazzi._poll). A lower point becomes the result.
         reference = best_fun

@@ -301,6 +301,7 @@ def solve(problem: BenchmarkProblem, x0: torch.Tensor, name: str, solver: Solver
             solver.method,
             bounds=problem.bounds,
             manifold=problem.manifold,
+            final_poll=True,  # a claim of convergence that the objective confirms, at up to 2 n evaluations
             options={**solver.options, "maxeval": limit},
         )
     if solver.kind == "scalar":

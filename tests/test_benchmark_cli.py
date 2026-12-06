@@ -426,6 +426,24 @@ def test_nlopt_runs_the_mgh_preset_on_published_and_bounded_problems(tmp_path):
     assert rows[True]["solved"]
 
 
+def test_nlopt_runs_in_the_benchmark_confirm_convergence_with_the_final_poll(monkeypatch):
+    # piazzi.nlopt polls only on request (final_poll=False by default); the benchmark asks for it, so that a run it
+    # reports as converged has been checked with the objective.
+    pytest.importorskip("nlopt")
+    import piazzi.nlopt
+
+    seen = []
+    minimize = piazzi.nlopt.minimize
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("final_poll"))
+        return minimize(*args, **kwargs)
+
+    monkeypatch.setattr(piazzi.nlopt, "minimize", spy)
+    _runner.run_case(get_problem("nist.strd.Misra1a"), 0, "nlopt-LN_NELDERMEAD", 7)
+    assert seen == [True]
+
+
 def test_nlopt_budget_is_maxeval_and_its_stop_is_a_max_iter_status():
     pytest.importorskip("nlopt")
     row = _runner.run_case(get_problem("nist.strd.Misra1a"), 0, "nlopt-LN_NELDERMEAD", 7)

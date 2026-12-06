@@ -141,7 +141,9 @@ evaluation that lowers the best value): 1,000 by default, and 20,000 with
 `--nist-settings` or `--mgh-settings`, which run them on both the published
 and the bounded problems. They stop when the value changes by less than
 `ftol_rel = 1e-15` or every variable by less than `xtol_rel = 1e-10`, relative
-to its size. For example:
+to its size. They run with `final_poll=True`, so that a run reported as converged
+has been checked with the objective, at up to `2 n` more evaluations (see
+{doc}`backends`). For example:
 
 ```bash
 python -m piazzi.benchmark run --mgh-settings --solver nlopt-LN_BOBYQA --solver nlopt-LD_SLSQP --out mgh-nlopt.json
