@@ -53,15 +53,15 @@ def test_finds_the_minimum_and_counts_every_evaluation():
     assert torch.allclose(res.x, CENTRE, atol=1e-6)
     assert isinstance(res, piazzi.OptimizeResult) and isinstance(res.raw, cma.CMAEvolutionStrategy)
     assert res.n_fun == len(seen) and res.n_fun_grad == 0 and res.n_system == 0
-    assert torch.equal(seen[0], x0)  # x0 first, then the generations, then the final mean
+    assert torch.equal(seen[0], x0)  # x0 first, then the generations, the final mean and the final poll
     popsize = res.raw.popsize
-    assert res.n_fun == 1 + popsize * res.n_iter + 1
+    assert res.n_fun == 1 + popsize * res.n_iter + 1 + 2 * 3  # the poll: a step either side along each variable
     assert res.fun == min(quadratic(x) for x in seen)  # the best point evaluated
 
 
 def test_final_mean_is_not_evaluated_when_cma_says_so():
     res = pzc.minimize(quadratic, torch.zeros(3, dtype=torch.float64), options={"eval_final_mean": False})
-    assert res.n_fun == 1 + res.raw.popsize * res.n_iter
+    assert res.converged and res.n_fun == 1 + res.raw.popsize * res.n_iter + 2 * 3  # with the final poll
 
 
 def test_a_seed_makes_the_run_deterministic_and_leaves_numpy_alone():
@@ -127,10 +127,10 @@ def test_budget_is_maxfevals_and_not_convergence():
     assert res.n_fun <= 50 + res.raw.popsize + 1  # cma checks it after each generation, plus x0
 
 
-def test_converged_needs_a_narrow_distribution_not_only_cma_s_absolute_tolerances():
+def test_converged_needs_the_final_poll_not_only_cma_s_absolute_tolerances():
     # Regression: converged=True followed cma's tolfun, an absolute tolerance on the spread of the values (1e-11).
-    # Scaled by 1e-9, Rosenbrock's values fell below it while x was still 5e-5 from the minimiser. The final spread of
-    # the distribution must now also be small relative to the variables, so the run reports that it did not converge.
+    # Scaled by 1e-9, Rosenbrock's values fell below it while x was still 5e-5 from the minimiser. The final poll finds
+    # a lower point a step of eps ** (1/3) away, so the run reports that it did not converge.
     x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
 
     def rosen_scaled(x):
@@ -144,6 +144,37 @@ def test_converged_needs_a_narrow_distribution_not_only_cma_s_absolute_tolerance
     tighter = pzc.minimize(rosen_scaled, x0, options={"seed": 2, "tolfun": 1e-22, "tolfunhist": 1e-23})
     assert tighter.converged, tighter.message
     torch.testing.assert_close(tighter.x, torch.ones(2, dtype=torch.float64), atol=1e-6, rtol=0)
+
+
+def test_the_poll_catches_a_settled_run_that_the_spread_does_not():
+    # Regression: on NIST's Gauss1 from its second start, with x_scale = abs(x0) (the benchmark's "cma relative"), cma
+    # stops on tolfun with a final distribution narrow enough to pass the spread check, at a cost of 6040 where the
+    # certified minimum is 658 (half the residual sum of squares): the run reported converged=True. The final poll
+    # finds a lower point.
+    from piazzi.benchmark import get_problem
+
+    problem = get_problem("nist.strd.Gauss1")
+    x0 = problem.starts[1].to(torch.float64)
+    res = pzc.minimize(
+        lambda x: 0.5 * problem.fun(x).square().sum(),
+        x0,
+        x_scale=x0.abs(),
+        options={"seed": 0, "maxfevals": 20000},
+    )
+    assert "tolfun" in res.message and "fun is lower" in res.message
+    assert not res.converged
+    assert (res.x - problem.x_star).abs().max() > 1
+
+
+def test_the_poll_stays_in_the_box_at_an_active_bound():
+    seen = []
+    lower, upper = -1.0, 1.0
+    res = pzc.minimize(
+        recording(lambda x: ((x - 2) ** 2).sum(), seen), torch.zeros(3, dtype=torch.float64), bounds=(lower, upper)
+    )
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, torch.ones(3, dtype=torch.float64), atol=1e-6, rtol=0)
+    assert all(bool(((p >= lower) & (p <= upper)).all()) for p in seen)
 
 
 def test_a_generation_of_equal_values_is_not_convergence():
@@ -184,7 +215,7 @@ def test_fun_batch_runs_the_same_search_and_counts_points_not_calls():
     ref = pzc.minimize(fun, x0, has_aux=True, options={"seed": 3})
     torch.testing.assert_close(res.x, ref.x)
     assert res.n_fun == ref.n_fun and res.n_iter == ref.n_iter
-    assert calls == [(res.raw.popsize, 3)] * res.n_iter  # one call per generation
+    assert calls == [(res.raw.popsize, 3)] * res.n_iter + [(2 * 3, 3)]  # one call per generation, one for the poll
     assert torch.equal(res.aux["x"], res.x)  # the best point's slice of aux (or fun's, if it was x0 or the mean)
 
 

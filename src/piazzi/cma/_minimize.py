@@ -17,6 +17,7 @@ from .._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_
 from .._lbfgsb import parse_bounds
 from .._manifolds import Euclidean, Manifold, Scaled, XScale
 from .._numpy import n2t, t2n
+from .._poll import noise, poll_points, poll_step
 
 __all__ = ["minimize"]
 
@@ -25,8 +26,8 @@ __all__ = ["minimize"]
 # others are limits (maxfevals, maxiter, timeout), a target value (ftarget), signs of trouble (tolupsigma, tolfacupx,
 # tolconditioncov, noeffectaxis, noeffectcoord), or tolflatfitness: a generation whose values are all equal, as on a
 # plateau, or in float32 wherever the values round to the same number (on the NIST problems in float32, a third of the
-# runs that stopped on it had fewer than two correct digits). cma's tolerances are absolute, so a settled run also
-# needs a narrow final distribution to count as converged: see minimize.
+# runs that stopped on it had fewer than two correct digits). cma's tolerances are absolute, so a settled run
+# converged only if its final distribution is narrow and the final poll confirms it: see minimize and piazzi._poll.
 _SETTLED = ("tolfun", "tolfunhist", "tolfunrel", "tolx", "tolstagnation", "tolxstagnation")
 # Options the wrapper sets unless the user does: quiet (cma's own warnings still reach Python's warnings), no output
 # files, and no signals file: by default cma reads options from cma_signals.in in the working directory at every
@@ -80,20 +81,33 @@ def minimize(
     ``seed`` (Default: ``0``) seeds a NumPy generator of the run's own, so that a run is deterministic
     and leaves NumPy's global random state alone (cma's own ``seed`` reseeds ``numpy.random``). cma checks
     ``maxfevals`` and ``maxiter`` after each generation, so a run can exceed ``maxfevals`` by up to a
-    generation, plus the evaluations of ``x0`` and of the final mean. When cma stops on its own
+    generation, plus the evaluations of ``x0``, of the final mean and of the final poll. When cma stops on its own
     criteria, the mean of the final distribution, often better than every point sampled, is
     evaluated once more (cma's ``eval_final_mean``), unless the evaluations reached ``maxfevals``.
 
-    ``converged`` is True when cma stops because the search has settled (the spread of the values or
-    of the samples, or the progress of the mean, fell below one of its tolerances: ``tolfun``,
-    ``tolfunhist``, ``tolfunrel``, ``tolx``, ``tolstagnation`` or ``tolxstagnation``), and the final
-    distribution is narrow: its standard deviation in each variable is at most ``eps ** (1/3)``
-    (``6e-6`` in float64, ``5e-3`` in float32) times the size of the variable at its mean, or
-    ``x_scale`` (1 by default) where that is larger. cma's tolerances are absolute (``tolfun=1e-11``
-    in the units of ``fun``), so on a problem whose values are small they stop the run before ``x``
-    is resolved: ``message`` then says that the spread was too wide, and smaller tolerances let the
-    run go on. Convergence means that the search has settled at a local minimiser, which need not be
-    the global one. A run stopped by a limit (``maxfevals``, ``maxiter``, ``timeout``), by
+    cma's tolerances say that the search has settled, not that it reached a minimiser: they are
+    absolute (``tolfun=1e-11`` in the units of ``fun``), so on a problem whose values are small they
+    stop the run before ``x`` is resolved, and a stalled search meets them too. So when cma stops
+    because the search has settled (the spread of the values or of the samples, or the progress of
+    the mean, fell below one of its tolerances: ``tolfun``, ``tolfunhist``, ``tolfunrel``, ``tolx``,
+    ``tolstagnation`` or ``tolxstagnation``), the wrapper makes two checks, with
+    ``h = eps ** (1/3)`` (``6e-6`` in float64, ``5e-3`` in float32) and the size of each variable
+    ``max(abs(y_i), x_scale_i)`` in cma's variables (``x_scale`` is 1 by default):
+
+    - the final distribution must be narrow: its standard deviation in each variable is at most ``h``
+      times the size of the variable at the mean. This sees an ill-conditioned valley, along which the
+      distribution stays wide, that the poll below can miss;
+    - the final poll, from the objective alone, as a pattern search polls its mesh: ``fun`` is
+      evaluated a step of ``h`` times the size of each variable either side of the best point (inside
+      the box), ``2 n`` value-only evaluations at most, in one batch through ``fun_batch`` when given,
+      counted in ``n_fun``. None of these points may be lower than the best value by more than its
+      rounding noise (``8 * eps * abs(fun)``); otherwise the lowest becomes the result. A non-finite
+      value counts as a higher one.
+
+    ``converged`` is True if both hold; otherwise ``message`` says which failed (smaller tolerances,
+    such as ``tolfun`` and ``tolfunhist``, let such a run go on). The poll is made only for a run whose
+    distribution is narrow. Convergence means a local minimiser to working precision, which need not
+    be the global one. A run stopped by a limit (``maxfevals``, ``maxiter``, ``timeout``), by
     ``ftarget``, by one of cma's signs of trouble (``tolupsigma``, ``tolfacupx``,
     ``tolconditioncov``, ``noeffectaxis``, ``noeffectcoord``) or by ``tolflatfitness`` (a generation
     of equal values: a plateau, or in float32 values that round to the same number) has not
@@ -223,6 +237,7 @@ def minimize(
     if not bool(torch.isfinite(best_fun)):
         raise ValueError("fun is not finite at x0")
     best_x, best_aux = point(y0), aux_at(0)
+    best_y = y0.clone()  # best_x in cma's variables, for the final poll
     n_iter = 0
     message: str | None = None  # why the run stopped, if not by cma's own criteria
     with warnings.catch_warnings():
@@ -246,6 +261,7 @@ def minimize(
             improved = bool(values[i] < best_fun)
             if improved:
                 best_fun, best_x, best_aux = values[i].clone(), batch[i].clone(), aux_at(i)
+                best_y = n2t(np.asarray(Y[i]), x)
             n_iter += 1
             if verbose:
                 print(f"generation {n_iter - 1}: best fun = {float(best_fun):.6g} after {n_fun} evaluations")
@@ -273,16 +289,32 @@ def minimize(
             n_fun += 1
             if bool(torch.isfinite(values[0])) and bool(values[0] < best_fun):
                 best_fun, best_x, best_aux = values[0].clone(), point(n2t(mean, x)), aux_at(0)
+                best_y = n2t(mean, x)
         message = "cma stopped: " + ", ".join(f"{key}={value}" for key, value in stop.items())
         if any(key in _SETTLED for key in stop):
-            # cma's tolerances are absolute: a settled run converged if its distribution is also narrow relative to
-            # the size of each variable (or of x_scale, 1 by default), to eps ** (1/3) of the dtype of x0.
+            # cma's tolerances are absolute and say only that the search has settled. Two checks follow. The final
+            # distribution must be narrow relative to the size of each variable (or of x_scale, 1 by default), to
+            # eps ** (1/3) of the dtype of x0: cma's own evidence, which sees an ill-conditioned valley that the poll
+            # along the variables misses. Then the final poll checks, from the objective alone, that no point a small
+            # step away along a variable is lower (see piazzi._poll): a lower point becomes the result. One batch, as
+            # for a generation, and only for a run whose distribution is narrow.
             size = np.maximum(np.abs(np.asarray(mean, dtype=np.float64)), t2n(variable_scale))
             spread = float(np.max(np.asarray(es.stds, dtype=np.float64) / size))
-            tol = float(torch.finfo(x.dtype).eps) ** (1 / 3)
-            converged = spread <= tol
-            if not converged:
+            tol = poll_step(x.dtype)
+            if spread > tol:
                 message += f" (not converged: the final spread, {spread:.1e} of the variables' size, exceeds {tol:.1e})"
+            else:
+                poll = poll_points(best_y, variable_scale, box)
+                values, aux_at = evaluate_population(fun, fun_batch, torch.stack([point(p) for p in poll]), has_aux)
+                n_fun += len(poll)
+                reference = best_fun
+                values = torch.where(torch.isfinite(values), values, torch.inf)  # a non-finite value counts as higher
+                i = int(torch.argmin(values))
+                if bool(values[i] < best_fun):
+                    best_fun, best_x, best_aux = values[i].clone(), point(poll[i]), aux_at(i)
+                converged = float(best_fun) >= float(reference) - noise(reference)
+                if not converged:
+                    message += f" (not converged: fun is lower at {tol:.0e} of a variable's size)"
     return OptimizeResult(
         x=best_x,
         fun=best_fun,
