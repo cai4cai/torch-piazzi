@@ -2,7 +2,7 @@
 
 The problems are those of ``piazzi.benchmark`` (``bal.*``), from their one start, BAL's initial guess, in two tiers:
 ``PROBLEMS``, the subset of the slow test (a few minutes in all), and ``LARGE_PROBLEMS``, the very slow tier (up to ten
-minutes per run: :func:`piazzi.schur_solver` makes ``V^-1 W^T`` dense, which costs points times cameras).
+minutes per run: more points and cameras, and :func:`piazzi.schur_solver` forms a dense reduced camera matrix).
 
 Every solver is a method of :func:`piazzi.least_squares_system` on the problem's sparse normal equations, on its
 manifold, with the Schur complement (:func:`piazzi.schur_solver`), as in ``notebooks/bundle_adjustment.ipynb``.
@@ -99,10 +99,19 @@ DEFAULT = Config()
 # by Config.name: a failure is an xfail, not a regression, as PLATFORM_SENSITIVE in mgh_benchmark.py. Found by
 # repeating the run: do not loosen the slack for every run instead.
 PLATFORM_SENSITIVE = {
+    # The default configuration (CPU, float64). Two runs whose final cost is the best known cost of their problem
+    # (BEST_KNOWN_COSTS): both stop at max_iter, unconverged, so their digits only measure how exactly a 100-iteration
+    # path is reproduced. trf on Venice 52 (12 digits in the baseline): from x0 scaled by 1 +- 1e-13, the same code
+    # ends at 3.9 and 2.7 digits on an M2 Pro, its costs parting by 1e-9 relative from the eighth iteration. dogleg on
+    # Ladybug 138 (11.3 digits): 4.9 digits on an M2 Pro with unchanged code.
+    "": {"trf|bal.venice_52|1", "dogleg|bal.ladybug_138|1"},
     # lm on Ladybug 73: 23 to 49 evaluations over twelve runs of the same code, with converged=True or False (5.1 to
     # 7.0 digits). lm on Trafalgar 50: 13 to 19 evaluations over twelve runs (baseline 13), and 22 in one run of the
     # benchmark, above its limit of 21.
-    "mps-float32": {"lm|bal.ladybug_73|1", "lm|bal.trafalgar_50|1"},
+    # dogleg on Trafalgar 50: 19 to 46 evaluations over three runs of the same code (baseline 24, limit 30).
+    "mps-float32": {"lm|bal.ladybug_73|1", "lm|bal.trafalgar_50|1", "dogleg|bal.trafalgar_50|1"},
+    # lm on Dubrovnik 16: 12 to 17 evaluations over three runs of the same code (baseline 12, limit 15).
+    "mps-float32-device-solve": {"lm|bal.dubrovnik_16|1"},
 }
 
 
