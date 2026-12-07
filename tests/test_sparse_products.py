@@ -50,14 +50,14 @@ needs_mps = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="ne
 
 @needs_mps
 def test_mps_product_uses_the_metal_kernel_and_matches_coo():
-    from piazzi._mps_csr import MetalCsr
+    from piazzi._mps_csr import MetalCSRTensor
     from piazzi._sparse import matvec
 
     H = random_sparse_h(dtype=torch.float32).to("mps")
     v = torch.randn(H.shape[0], device="mps", generator=None)
     cache = {}
     P = product_matrix(H, cache)
-    assert isinstance(P, MetalCsr) and product_matrix(H, cache) is P
+    assert isinstance(P, MetalCSRTensor) and product_matrix(H, cache) is P
     expected = (H @ v[:, None])[:, 0]
     torch.testing.assert_close(matvec(P, v), expected, rtol=1e-4, atol=1e-4 * expected.abs().max().item())
 
@@ -86,3 +86,15 @@ def test_cg_solver_multiplies_through_the_cached_csr_copy():
     assert "csr" in model._cache  # linear_cg passes (n, 1) vectors: they must not bypass the CSR copy
     expected = torch.linalg.solve(H.to_dense() + torch.diag(damping), -g)
     torch.testing.assert_close(step, expected, rtol=1e-6, atol=1e-8)
+
+
+@needs_mps
+def test_metal_csr_tensor_checks_its_input():
+    from piazzi._mps_csr import MetalCSRTensor
+
+    H = random_sparse_h(dtype=torch.float32).to("mps")
+    unsorted = torch.sparse_coo_tensor(H.indices().flip(1), H.values().flip(0), H.shape, check_invariants=False)
+    for bad in (unsorted, H.to_dense(), H.cpu(), H.to(torch.float16)):
+        with pytest.raises(ValueError, match="MetalCSRTensor needs"):
+            MetalCSRTensor(bad)
+    MetalCSRTensor(H.coalesce())

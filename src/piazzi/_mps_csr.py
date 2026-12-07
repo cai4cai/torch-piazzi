@@ -10,7 +10,7 @@ from functools import cache
 
 import torch
 
-__all__ = ["MetalCsr", "metal_library", "usable"]
+__all__ = ["MetalCSRTensor", "metal_library", "usable"]
 
 SOURCE = """
 #include <metal_stdlib>
@@ -39,11 +39,17 @@ def metal_library():
 
 
 def usable(H: torch.Tensor) -> bool:
-    """Whether the kernel can multiply the COO matrix ``H`` on MPS: float32 (MPS has no float64), 1 to 2^31 entries."""
-    return H.device.type == "mps" and H.dtype == torch.float32 and 0 < H._nnz() < 2**31 and metal_library() is not None
+    """Whether the kernel can multiply ``H``: a COO matrix on MPS, float32 (MPS has no float64), 1 to 2^31 entries."""
+    return (
+        H.layout == torch.sparse_coo
+        and H.device.type == "mps"
+        and H.dtype == torch.float32
+        and 0 < H._nnz() < 2**31
+        and metal_library() is not None
+    )
 
 
-class MetalCsr:
+class MetalCSRTensor:
     """A float32 sparse matrix on MPS in CSR layout, multiplied by a vector with a Metal kernel.
 
     PyTorch's COO product is about four times slower than this kernel (a 23,769-row matrix with 1.7M entries:
@@ -53,7 +59,11 @@ class MetalCsr:
     __slots__ = ("col", "crow", "device", "dtype", "lib", "shape", "val")
 
     def __init__(self, H: torch.Tensor):
-        """``H`` is a coalesced COO matrix, for which :func:`usable` is true."""
+        """Convert ``H``, a coalesced COO matrix for which :func:`usable` is true; raise a ``ValueError`` otherwise."""
+        if not usable(H):
+            raise ValueError("MetalCSRTensor needs a float32 sparse COO matrix on MPS, with entries, and the kernel")
+        if not H.is_coalesced():
+            raise ValueError("MetalCSRTensor needs a coalesced matrix (sorted by row): call coalesce() first")
         rows, cols = H.indices()
         n = H.shape[0]
         self.crow = torch.zeros(n + 1, dtype=torch.int32, device=H.device)

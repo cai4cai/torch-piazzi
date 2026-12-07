@@ -9,7 +9,7 @@ import torch
 
 from . import _mps_csr
 from ._common import transfer
-from ._mps_csr import MetalCsr
+from ._mps_csr import MetalCSRTensor
 
 __all__ = [
     "Operator",
@@ -119,7 +119,7 @@ def _rebuilt(H: torch.Tensor) -> torch.Tensor:
     ).coalesce()
 
 
-def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | MetalCsr:
+def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | MetalCSRTensor:
     """``H`` in the form that is fastest for ``H @ v`` (use it with :func:`matvec`), converted once per ``cache``.
 
     A sparse COO matrix becomes CSR: PyTorch's COO kernel for a sparse-dense product is about 20 times slower than
@@ -128,8 +128,8 @@ def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | Met
     same model reuses it; the COO matrix stays for what CSR does worse (``diagonal``). The two kernels sum each row
     in a different order, so a product may differ in the last bits.
 
-    MPS has no CSR products, so a float32 COO matrix there becomes a ``MetalCsr`` (``_mps_csr.py``), multiplied by a
-    Metal kernel (about four times faster than the COO product). Where the kernel cannot be compiled, as in a torch
+    MPS has no CSR products, so a float32 COO matrix there becomes a ``MetalCSRTensor`` (``_mps_csr.py``), multiplied
+    by a Metal kernel (about four times faster than the COO product). Where the kernel cannot be compiled, as in a torch
     without ``torch.mps.compile_shader``, or for another dtype, the COO matrix is kept, on MPS and only there. A dense
     ``H`` or another sparse layout is returned as it is.
     """
@@ -137,7 +137,7 @@ def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | Met
         return H
     if H.device.type == "mps":
         if "csr" not in cache:
-            cache["csr"] = MetalCsr(_rebuilt(H)) if _mps_csr.usable(H) else None
+            cache["csr"] = MetalCSRTensor(_rebuilt(H)) if _mps_csr.usable(H) else None
         return H if cache["csr"] is None else cache["csr"]
     if "csr" not in cache:
         with warnings.catch_warnings():
@@ -148,9 +148,9 @@ def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | Met
     return cache["csr"]
 
 
-def matvec(H: torch.Tensor | MetalCsr, v: torch.Tensor) -> torch.Tensor:
+def matvec(H: torch.Tensor | MetalCSRTensor, v: torch.Tensor) -> torch.Tensor:
     """``H @ v`` for a dense or sparse ``H`` (or a :func:`product_matrix`) and a vector ``v``."""
-    if isinstance(H, MetalCsr):
+    if isinstance(H, MetalCSRTensor):
         return H.matvec(v)
     return (H @ v[:, None])[:, 0] if is_sparse(H) else H @ v
 
