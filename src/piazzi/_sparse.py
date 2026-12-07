@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import warnings
-from functools import cache
 from typing import Any
 
 import torch
 
+from . import _mps_csr
 from ._common import transfer
+from ._mps_csr import MetalCsr
 
 __all__ = [
     "Operator",
@@ -118,60 +119,7 @@ def _rebuilt(H: torch.Tensor) -> torch.Tensor:
     ).coalesce()
 
 
-_METAL_SOURCE = """
-#include <metal_stdlib>
-using namespace metal;
-// y = A x for a CSR matrix: one SIMD group of 32 threads for each row, summed with simd_sum.
-kernel void csr_matvec(device const int* crow [[buffer(0)]], device const int* col [[buffer(1)]],
-                       device const float* val [[buffer(2)]], device const float* x [[buffer(3)]],
-                       device float* y [[buffer(4)]], uint gid [[thread_position_in_grid]],
-                       uint lane [[thread_index_in_simdgroup]]) {
-    uint i = gid / 32;
-    float acc = 0.0f;
-    for (int k = crow[i] + (int)lane; k < crow[i + 1]; k += 32) acc += val[k] * x[col[k]];
-    acc = simd_sum(acc);
-    if (lane == 0) y[i] = acc;
-}
-"""
-
-
-@cache
-def _metal_library():
-    """The compiled Metal kernel, or ``None`` where ``torch.mps.compile_shader`` is missing or fails."""
-    try:
-        return torch.mps.compile_shader(_METAL_SOURCE)
-    except Exception:  # an old torch, or a Metal compiler error: keep the COO product
-        return None
-
-
-class _MetalCsr:
-    """A float32 sparse matrix on MPS in CSR layout, multiplied by a vector with a Metal kernel.
-
-    PyTorch has no CSR products on MPS, and its COO product is about four times slower than this kernel
-    (a 23,769-row matrix with 1.7M entries: 0.55 ms against 0.14 ms on an Apple GPU).
-    """
-
-    __slots__ = ("col", "crow", "device", "dtype", "lib", "shape", "val")
-
-    def __init__(self, H: torch.Tensor, lib):
-        H = _rebuilt(H)  # sorted by row, then by column
-        rows, cols = H.indices()
-        n = H.shape[0]
-        self.crow = torch.zeros(n + 1, dtype=torch.int32, device=H.device)
-        self.crow[1:] = torch.cumsum(torch.bincount(rows, minlength=n), 0).to(torch.int32)
-        self.col = cols.to(torch.int32).contiguous()
-        self.val = H.values().contiguous()
-        self.shape, self.dtype, self.device, self.lib = H.shape, H.dtype, H.device, lib
-
-    def matvec(self, v: torch.Tensor) -> torch.Tensor:
-        y = torch.empty(self.shape[0], dtype=self.dtype, device=self.device)
-        self.lib.csr_matvec(
-            self.crow, self.col, self.val, v.contiguous(), y, threads=32 * self.shape[0], group_size=256
-        )
-        return y
-
-
-def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | _MetalCsr:
+def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | MetalCsr:
     """``H`` in the form that is fastest for ``H @ v`` (use it with :func:`matvec`), converted once per ``cache``.
 
     A sparse COO matrix becomes CSR: PyTorch's COO kernel for a sparse-dense product is about 20 times slower than
@@ -180,19 +128,16 @@ def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | _Me
     same model reuses it; the COO matrix stays for what CSR does worse (``diagonal``). The two kernels sum each row
     in a different order, so a product may differ in the last bits.
 
-    MPS has no CSR products, so a float32 COO matrix there becomes a :class:`_MetalCsr`, multiplied by a Metal kernel
-    (about four times faster than the COO product); where the kernel cannot be compiled, as in a torch without
-    ``torch.mps.compile_shader``, or for another dtype, the COO matrix is kept, on MPS and only there. A dense ``H``
-    or another sparse layout is returned as it is.
+    MPS has no CSR products, so a float32 COO matrix there becomes a ``MetalCsr`` (``_mps_csr.py``), multiplied by a
+    Metal kernel (about four times faster than the COO product). Where the kernel cannot be compiled, as in a torch
+    without ``torch.mps.compile_shader``, or for another dtype, the COO matrix is kept, on MPS and only there. A dense
+    ``H`` or another sparse layout is returned as it is.
     """
     if not is_sparse(H) or H.layout != torch.sparse_coo:
         return H
     if H.device.type == "mps":
-        if H.dtype != torch.float32 or H._nnz() == 0 or H._nnz() >= 2**31:
-            return H
         if "csr" not in cache:
-            lib = _metal_library()
-            cache["csr"] = None if lib is None else _MetalCsr(H, lib)
+            cache["csr"] = MetalCsr(_rebuilt(H)) if _mps_csr.usable(H) else None
         return H if cache["csr"] is None else cache["csr"]
     if "csr" not in cache:
         with warnings.catch_warnings():
@@ -203,9 +148,9 @@ def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | _Me
     return cache["csr"]
 
 
-def matvec(H: torch.Tensor | _MetalCsr, v: torch.Tensor) -> torch.Tensor:
+def matvec(H: torch.Tensor | MetalCsr, v: torch.Tensor) -> torch.Tensor:
     """``H @ v`` for a dense or sparse ``H`` (or a :func:`product_matrix`) and a vector ``v``."""
-    if isinstance(H, _MetalCsr):
+    if isinstance(H, MetalCsr):
         return H.matvec(v)
     return (H @ v[:, None])[:, 0] if is_sparse(H) else H @ v
 

@@ -50,23 +50,25 @@ needs_mps = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="ne
 
 @needs_mps
 def test_mps_product_uses_the_metal_kernel_and_matches_coo():
-    from piazzi._sparse import _MetalCsr, matvec
+    from piazzi._mps_csr import MetalCsr
+    from piazzi._sparse import matvec
 
     H = random_sparse_h(dtype=torch.float32).to("mps")
     v = torch.randn(H.shape[0], device="mps", generator=None)
     cache = {}
     P = product_matrix(H, cache)
-    assert isinstance(P, _MetalCsr) and product_matrix(H, cache) is P
+    assert isinstance(P, MetalCsr) and product_matrix(H, cache) is P
     expected = (H @ v[:, None])[:, 0]
     torch.testing.assert_close(matvec(P, v), expected, rtol=1e-4, atol=1e-4 * expected.abs().max().item())
 
 
 @needs_mps
 def test_mps_keeps_coo_where_the_kernel_does_not_apply(monkeypatch):
-    import piazzi._sparse as sp
+    import piazzi._mps_csr as mps_csr
 
     H = random_sparse_h(dtype=torch.float32).to("mps")
-    monkeypatch.setattr(sp, "_metal_library", lambda: None)  # a torch without compile_shader
+    mps_csr.metal_library.cache_clear()
+    monkeypatch.setattr(mps_csr, "metal_library", lambda: None)  # a torch without compile_shader
     assert product_matrix(H, {}) is H
     empty = torch.sparse_coo_tensor(
         torch.zeros(2, 0, dtype=torch.long), torch.zeros(0), (4, 4), check_invariants=True
