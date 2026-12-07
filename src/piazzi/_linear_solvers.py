@@ -383,8 +383,12 @@ def cg_solver(
         def matmul(v):
             if v.dim() == 1:
                 return model.matvec(v) + damping * v
-            # (n, k): one product for each column (k is 1 for CG), or one matrix product with an explicit H
-            hv = model.H @ v if not model._matrix_free else torch.stack([model.matvec(c) for c in v.unbind(1)], 1)
+            # (n, k): one product for each column (k is 1 for CG) where H is not a dense matrix (the products of a
+            # sparse H use its cached CSR copy), or one matrix product with a dense H
+            if model._matrix_free or model._is_sparse:
+                hv = torch.stack([model.matvec(c) for c in v.unbind(1)], 1)
+            else:
+                hv = model.H @ v
             return hv + damping[:, None] * v
 
         step, invalid = _run_cg(linear_cg, matmul, -g, tol, max_iter, precond, report_iterations, tolerance)

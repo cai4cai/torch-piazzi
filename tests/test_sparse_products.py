@@ -45,7 +45,42 @@ def test_model_matvec_matches_the_coo_product(dtype):
     assert model._cache["csr"] is product_matrix(H, model._cache)  # one conversion for every product
 
 
-@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
-def test_mps_keeps_coo():
+needs_mps = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
+
+
+@needs_mps
+def test_mps_product_uses_the_metal_kernel_and_matches_coo():
+    from piazzi._sparse import _MetalCsr, matvec
+
     H = random_sparse_h(dtype=torch.float32).to("mps")
-    assert product_matrix(H, {}) is H  # MPS has no CSR products: the workaround is only for MPS
+    v = torch.randn(H.shape[0], device="mps", generator=None)
+    cache = {}
+    P = product_matrix(H, cache)
+    assert isinstance(P, _MetalCsr) and product_matrix(H, cache) is P
+    expected = (H @ v[:, None])[:, 0]
+    torch.testing.assert_close(matvec(P, v), expected, rtol=1e-4, atol=1e-4 * expected.abs().max().item())
+
+
+@needs_mps
+def test_mps_keeps_coo_where_the_kernel_does_not_apply(monkeypatch):
+    import piazzi._sparse as sp
+
+    H = random_sparse_h(dtype=torch.float32).to("mps")
+    monkeypatch.setattr(sp, "_metal_library", lambda: None)  # a torch without compile_shader
+    assert product_matrix(H, {}) is H
+    empty = torch.sparse_coo_tensor(
+        torch.zeros(2, 0, dtype=torch.long), torch.zeros(0), (4, 4), check_invariants=True
+    ).to("mps")
+    assert product_matrix(empty, {}) is empty
+
+
+def test_cg_solver_multiplies_through_the_cached_csr_copy():
+    pytest.importorskip("torchsparsegradutils")
+    H = random_sparse_h(n=60, density=0.2) + torch.eye(60, dtype=torch.float64).to_sparse_coo() * 5
+    g = torch.randn(60, dtype=torch.float64, generator=torch.Generator().manual_seed(2))
+    model = piazzi.LocalQuadraticModel.from_normal(torch.tensor(1.0, dtype=torch.float64), g, H.coalesce())
+    damping = torch.full((60,), 0.1, dtype=torch.float64)
+    step = piazzi.cg_solver(tol=1e-12)(model, damping)
+    assert "csr" in model._cache  # linear_cg passes (n, 1) vectors: they must not bypass the CSR copy
+    expected = torch.linalg.solve(H.to_dense() + torch.diag(damping), -g)
+    torch.testing.assert_close(step, expected, rtol=1e-6, atol=1e-8)
