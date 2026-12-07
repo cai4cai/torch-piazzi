@@ -1,5 +1,7 @@
 """The scaled manifold behind ``x_scale=``, and ``x_scale=`` itself (#61)."""
 
+import importlib.util
+
 import pytest
 import torch
 
@@ -7,6 +9,9 @@ import piazzi
 from piazzi._common import quiet_jvp_warnings
 from piazzi._manifolds import Scaled
 
+NEEDS_CG = pytest.mark.skipif(
+    importlib.util.find_spec("torchsparsegradutils") is None, reason="needs torchsparsegradutils (piazzi[sparse])"
+)
 D = torch.float64
 SCALE6 = torch.tensor([100.0] * 3 + [1.0] * 3)
 
@@ -418,6 +423,7 @@ def test_jac_scale_refuses_what_it_does_not_define(kwargs, match):
         piazzi.least_squares(exponential, torch.ones(2, dtype=D), x_scale="jac", **kwargs)
 
 
+@NEEDS_CG  # a matrix-free model solves with CG by default
 def test_jac_scale_refuses_a_matrix_free_model_without_a_diagonal():
     A = torch.tensor([[1.0, 0.0], [1.0, 1.0], [1.0, 2.0]], dtype=D)
     b = torch.tensor([1.0, 2.0, 2.5], dtype=D)
