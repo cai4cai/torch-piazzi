@@ -29,7 +29,7 @@ from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._progress import with_progress
-from ._sparse import all_finite, diagonal, entries, is_sparse
+from ._sparse import all_finite, diagonal, entries, is_sparse, matvec
 
 __all__ = ["dogleg"]
 
@@ -464,8 +464,8 @@ def dogleg(
     def below_noise(pred, f_new, f_val):
         return pred <= noise(f_val) and math.isfinite(f_new) and f_new <= f_val + noise(f_val)
 
-    def predicted_decrease(mc, d):
-        return -(torch.dot(mc.g, d) + 0.5 * torch.dot(d, mc.matvec(d))).item()
+    def predicted_decrease(gc, product, d):
+        return -(torch.dot(gc, d) + 0.5 * torch.dot(d, product(d))).item()
 
     def solve(mc, ridge):
         return mc._solve(ridge, linear_solver, report_iterations=count_linear)
@@ -507,9 +507,12 @@ def dogleg(
         def __init__(self, mc, free=None):
             Hc, gc = mc.H, mc.g
             self.mc = mc  # the unpinned model: its products are those of hess_scaled
+            product = mc.matvec  # through the cached CSR copy of H
             if free is not None:  # box mode: the active and fixed coordinates do not move
                 Hc, gc = _pin(Hc, gc, free)
                 mc = LocalQuadraticModel(mc.loss, gc, Hc, mc.aux)
+                # The pinned H is used for two products only: not worth a CSR copy of its own for each linearisation.
+                product = lambda v: matvec(Hc, v)  # noqa: E731
             diag = diagonal(Hc)
             magnitude = diag.abs()
             floor = max(1e-12 * magnitude.max().item(), torch.finfo(gc.dtype).tiny)
@@ -528,7 +531,7 @@ def dogleg(
             self.gs = gc / self.scale
             g_norm2 = torch.dot(self.gs, self.gs).item()
             u = self.gs / self.scale
-            curvature = torch.dot(u, mc.matvec(u)).item()
+            curvature = torch.dot(u, product(u)).item()
             self.alpha = g_norm2 / curvature if curvature > 0 else math.inf
             self.gn = self.gn_pred = self.gns = None
             self.mu_used = math.inf
@@ -539,7 +542,7 @@ def dogleg(
                 if all_finite(d) and torch.dot(gc, d).item() < 0:
                     self.gn, self.mu_used = d, mu_state[0]
                     self.gns = d * self.scale
-                    self.gn_pred = predicted_decrease(mc, d)
+                    self.gn_pred = predicted_decrease(gc, product, d)
                     break
                 mu_state[0] *= MU_FACTOR
             self.subspace = None
@@ -638,7 +641,7 @@ def dogleg(
             x_new = torch.where((s == lower_step).to(x.device), lb, x_new)
             x_new = torch.where((s == upper_step).to(x.device), ub, x_new)
             s = host(x_new) - point
-        pred = predicted_decrease(mc, s)
+        pred = predicted_decrease(mc.g, mc.matvec, s)
         moved = not torch.equal(x_new, x)
         if not moved:  # nothing to evaluate: a step that does not change x is never accepted
             f_new, mc_new = f, None  # nothing is evaluated: the model is not known
@@ -721,7 +724,7 @@ def dogleg(
                 full_step = model.box_distance_step(box_state)
                 if full_step is not None:
                     full_point = (x + transfer(full_step, x.device, x.dtype)).clamp(*limits)
-                    full_pred = predicted_decrease(mc, full_step)
+                    full_pred = predicted_decrease(mc.g, mc.matvec, full_step)
                     if unmoved(manifold, x, full_point) or below_noise(abs(full_pred), fn, f_val):
                         return result(it + 1, True, "feasible dogleg step below working precision")
             if d_gn is not None and math.isfinite(fn):
