@@ -98,5 +98,10 @@ def test_metal_csr_tensor_checks_its_input():
         with pytest.raises(ValueError, match="MetalCSRTensor needs"):
             MetalCSRTensor(bad)
     P = MetalCSRTensor(H.coalesce())
-    with pytest.raises(ValueError, match="vector of shape"):
-        P @ torch.ones(H.shape[0], 2, device="mps")
+    n = H.shape[0]
+    for v in (torch.ones(n, 2, device="mps"), torch.ones(n - 1, device="mps")):
+        with pytest.raises(ValueError, match="vector of shape"):
+            P @ v
+    for v in (torch.ones(n, dtype=torch.float16, device="mps"), torch.ones(n)):
+        with pytest.raises(ValueError, match="vector on MPS"):
+            P @ v

@@ -80,8 +80,12 @@ class MetalCSRTensor:
 
     def __matmul__(self, v: torch.Tensor) -> torch.Tensor:
         """``self @ v`` for a vector ``v`` of shape ``(n,)`` on the matrix's device, in float32."""
-        if v.dim() != 1:
-            raise ValueError(f"MetalCSRTensor multiplies a vector of shape (n,), got shape {tuple(v.shape)}")
+        if v.dim() != 1 or v.shape[0] != self.shape[1]:
+            raise ValueError(
+                f"MetalCSRTensor multiplies a vector of shape ({self.shape[1]},), got shape {tuple(v.shape)}"
+            )
+        if v.dtype != self.dtype or v.device.type != "mps":
+            raise ValueError(f"MetalCSRTensor needs a {self.dtype} vector on MPS, got {v.dtype} on {v.device}")
         y = torch.empty(self.shape[0], dtype=self.dtype, device=self.device)
         self.lib.csr_matvec(
             self.crow, self.col, self.val, v.contiguous(), y, threads=32 * self.shape[0], group_size=256
