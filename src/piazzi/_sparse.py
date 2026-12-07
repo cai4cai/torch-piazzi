@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import warnings
+from typing import Any
+
 import torch
 
 from ._common import transfer
@@ -100,6 +103,27 @@ def column_sq_norms(A: torch.Tensor) -> torch.Tensor:
         A = A.coalesce()  # the square of a sum is not the sum of the squares of duplicates
     _, cols, values = entries(A)
     return torch.zeros(A.shape[1], dtype=A.dtype, device=A.device).index_add_(0, cols, values * values)
+
+
+def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor:
+    """``H`` in the layout that is fastest for ``H @ v``: a sparse COO matrix as CSR, converted once per ``cache``.
+
+    PyTorch's COO kernel for a sparse-dense product is about 20 times slower than its CSR kernel on a bundle
+    adjustment-sized ``H`` (see the changelog), and the conversion is cheap next to one COO product.
+    The copy is kept in ``cache`` (a model's ``_cache``), so that every product with the same model reuses it; the COO
+    matrix stays for what CSR does worse (``diagonal``). A dense ``H``, another sparse layout, or a matrix on MPS is
+    returned as it is: MPS has no CSR products, so COO is kept there and only there. The two kernels sum each row in
+    a different order, so a product may differ in the last bits.
+    """
+    if not is_sparse(H) or H.layout != torch.sparse_coo or H.device.type == "mps":
+        return H
+    if "csr" not in cache:
+        with warnings.catch_warnings():
+            # PyTorch 2.15 warns on every creation of a CSR tensor that "Sparse CSR tensor support is in beta state".
+            # Drop this filter, and its row in docs/contributing.md, once a PyTorch release no longer warns.
+            warnings.filterwarnings("ignore", r"Sparse CSR tensor support is in beta state", UserWarning)
+            cache["csr"] = H.to_sparse_csr()
+    return cache["csr"]
 
 
 def matvec(H: torch.Tensor, v: torch.Tensor) -> torch.Tensor:

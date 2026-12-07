@@ -39,7 +39,7 @@ from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._progress import with_progress
-from ._sparse import all_finite, diagonal, is_sparse, matvec
+from ._sparse import all_finite, diagonal, is_sparse
 
 __all__ = ["trf"]
 
@@ -466,7 +466,7 @@ def trf(
         def __init__(self, mc, x_h, radius):
             Hc, gc = mc.H, mc.g
             n = gc.numel()
-            self.H = Hc
+            self.mc = mc
             v, dv = _cl_scaling(x_h, gc, lb_h, ub_h)
             self.g_norm = (gc * v).abs().max().item()
             scale_inv = _scale_inverse(Hc, damping, scale_inv_state[0])
@@ -513,7 +513,7 @@ def trf(
                 self.gn_pred = -self.value(self.gn_h)
 
         def bh(self, p):
-            return self.d * matvec(self.H, self.d * p) + self.diag_h * p
+            return self.d * self.mc.matvec(self.d * p) + self.diag_h * p
 
         def value(self, p):
             return (torch.dot(self.g_h, p) + 0.5 * torch.dot(p, self.bh(p))).item()
