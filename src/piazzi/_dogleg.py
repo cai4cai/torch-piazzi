@@ -589,7 +589,8 @@ def dogleg(
         return result(0, True, "no free parameters")
     if limits is not None and torch.equal(*limits):
         return result(0, True, "no free parameters")
-    gc, _ = mc.g, mc.H  # reading H forms it, for the finiteness check below
+    gc = mc.g
+    _ = mc.H  # forms H now, so that _is_finite checks it and not J
     radius = min(initial_radius, max_radius)
     new_model, rejections = True, 0
     model: Model | None = None
@@ -693,7 +694,8 @@ def dogleg(
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux, f_val = x_new, f_new, aux_new, f_next
             mc = mc_new
-            gc, _ = mc.g, mc.H  # reading H forms it, for the finiteness check below
+            gc = mc.g
+            _ = mc.H  # forms H now, so that _is_finite checks it and not J
             new_model, rejections, rejected = True, 0, None
             stop = notify(it, f_start, True)
             if converged:
