@@ -301,10 +301,11 @@ def test_jac_scale_makes_the_run_independent_of_the_units_of_the_variables(metho
 def test_jac_scale_adds_no_evaluations():
     plain = piazzi.least_squares(exponential, torch.tensor([1.0, 1.0], dtype=D), x_scale=1.0)
     scaled = piazzi.least_squares(exponential, torch.tensor([1.0, 1.0], dtype=D), x_scale="jac")
-    # A different path may take another iteration, but each costs one system evaluation, as without the scale (and
-    # no value-only trial is added: a rejected trial is a value_fun call here, counted in n_fun).
+    # A different path may take another iteration, but every evaluation is of a kind that the solver counts: one
+    # system evaluation at x0, and one per accepted step, the rest value-only (``value_fun``).
+    assert scaled.n_system == scaled.n_iter + 1
+    assert plain.n_system == plain.n_iter + 1
     assert scaled.n_system <= plain.n_system + 1
-    assert scaled.n_system + scaled.n_fun <= scaled.n_iter + 1 + scaled.n_fun
 
 
 def test_jacobian_scaled_manifold_only_grows_and_follows_the_point():
@@ -328,6 +329,52 @@ def test_jacobian_scaled_manifold_only_grows_and_follows_the_point():
     assert torch.equal(M.plus(x1, step), x1 + torch.tensor([0.125, 1.0], dtype=D))
     M.observe(x2, Model([2.0, 3.0]))
     assert torch.equal(M.plus(x2, step), x2 + torch.tensor([0.125, 1 / 3], dtype=D))
+
+
+def test_jacobian_scaled_manifold_keeps_the_current_point_through_many_trials():
+    class Model:
+        def __init__(self, norm):
+            self._d = torch.full((2,), norm**2, dtype=D)
+
+        def diag(self):
+            return self._d
+
+    M = piazzi._manifolds.JacobianScaled(piazzi.Euclidean())
+    x0 = torch.zeros(2, dtype=D)
+    step = torch.ones(2, dtype=D)
+    M.observe(x0, Model(4.0))
+    assert torch.equal(M.plus(x0, step), x0 + 0.25)  # the solver moves from x0 ...
+    for k in range(1, 9):  # ... and evaluates many trials that it rejects (no value_fun), each with a larger scale
+        M.observe(torch.full((2,), float(k), dtype=D), Model(4.0 * (k + 1)))
+        assert torch.equal(M.plus(x0, step), x0 + 0.25)  # still the scale of x0, not that of the last trial
+    # minus is a query: it does not move the reference of the next evaluation
+    M.minus(torch.full((2,), 8.0, dtype=D), torch.full((2,), 8.0, dtype=D))
+    assert torch.equal(M.observe(torch.full((2,), 9.0, dtype=D), Model(1.0)), torch.full((2,), 0.25, dtype=D))
+    with pytest.raises(ValueError, match="not evaluated"):
+        M.plus(torch.full((2,), 100.0, dtype=D), step)
+
+
+def test_jac_scale_with_many_rejected_trials_and_no_value_fun():
+    # least_squares_system has no value_fun unless given one, so every rejected trial is a full evaluation of the
+    # system: a start that takes many of them in a row must still step in the coordinates of its current point.
+    unit = torch.tensor([1e4, 1e-3], dtype=D)
+    runs = []
+    for u in (torch.ones(2, dtype=D), unit):
+        streak = longest = 0
+
+        def count(info):
+            nonlocal streak, longest
+            streak = 0 if info.accepted else streak + 1
+            longest = max(longest, streak)
+
+        system = piazzi.residual_model(lambda p, u=u: exponential(p, u))
+        start = torch.tensor([0.1, 20.0], dtype=D) / u
+        res = piazzi.least_squares_system(system, start, x_scale="jac", tau=1e-14, max_iter=200, callback=count)
+        assert res.converged
+        runs.append((res.x * u, res.n_iter, res.n_system, longest))
+    assert runs[0][1:] == runs[1][1:]
+    assert runs[0][3] >= 5  # more rejected trials in a row than the manifold remembers points
+    assert torch.allclose(runs[0][0], runs[1][0], rtol=1e-6)
 
 
 def test_jac_scale_on_a_manifold():
