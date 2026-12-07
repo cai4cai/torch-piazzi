@@ -41,7 +41,7 @@ def test_model_matvec_matches_the_coo_product(dtype):
     tol = 1e-4 if dtype == torch.float32 else 1e-12
     torch.testing.assert_close(model.matvec(v), expected, rtol=tol, atol=tol * expected.abs().max().item())
     assert model._cache["csr"].layout == torch.sparse_csr
-    assert model.matvec(v + 1) is not None
+    model.matvec(v + 1)
     assert model._cache["csr"] is product_matrix(H, model._cache)  # one conversion for every product
 
 
@@ -97,4 +97,6 @@ def test_metal_csr_tensor_checks_its_input():
     for bad in (unsorted, H.to_dense(), H.cpu(), H.to(torch.float16)):
         with pytest.raises(ValueError, match="MetalCSRTensor needs"):
             MetalCSRTensor(bad)
-    MetalCSRTensor(H.coalesce())
+    P = MetalCSRTensor(H.coalesce())
+    with pytest.raises(ValueError, match="vector of shape"):
+        P @ torch.ones(H.shape[0], 2, device="mps")

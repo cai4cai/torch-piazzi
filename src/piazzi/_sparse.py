@@ -151,7 +151,7 @@ def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | Met
 def matvec(H: torch.Tensor | MetalCSRTensor, v: torch.Tensor) -> torch.Tensor:
     """``H @ v`` for a dense or sparse ``H`` (or a :func:`product_matrix`) and a vector ``v``."""
     if isinstance(H, MetalCSRTensor):
-        return H.matvec(v)
+        return H @ v
     return (H @ v[:, None])[:, 0] if is_sparse(H) else H @ v
 
 

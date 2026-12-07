@@ -1,4 +1,8 @@
-"""``H @ v`` for a sparse matrix on MPS, with a Metal kernel (PyTorch has no CSR products there).
+"""``H @ v`` for a sparse matrix on MPS, with a Metal kernel.
+
+PyTorch has no sparse CSR (or CSC, BSR, BSC) tensor on MPS yet, and its COO product there is slow: see the tracking
+issue https://github.com/pytorch/pytorch/issues/196192. :class:`MetalCSRTensor` keeps the three arrays of a CSR matrix
+in plain tensors instead, and a Metal kernel multiplies them by a vector.
 
 Everything that is specific to Metal lives here; ``_sparse.product_matrix`` is the only caller. Remove this module,
 and its two lines in ``_sparse.py``, once PyTorch multiplies a sparse matrix on MPS as fast as this kernel.
@@ -74,7 +78,10 @@ class MetalCSRTensor:
         assert lib is not None  # usable(H) checked that the kernel compiles
         self.shape, self.dtype, self.device, self.lib = H.shape, H.dtype, H.device, lib
 
-    def matvec(self, v: torch.Tensor) -> torch.Tensor:
+    def __matmul__(self, v: torch.Tensor) -> torch.Tensor:
+        """``self @ v`` for a vector ``v`` of shape ``(n,)`` on the matrix's device, in float32."""
+        if v.dim() != 1:
+            raise ValueError(f"MetalCSRTensor multiplies a vector of shape (n,), got shape {tuple(v.shape)}")
         y = torch.empty(self.shape[0], dtype=self.dtype, device=self.device)
         self.lib.csr_matvec(
             self.crow, self.col, self.val, v.contiguous(), y, threads=32 * self.shape[0], group_size=256
