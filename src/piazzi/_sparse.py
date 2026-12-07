@@ -111,7 +111,8 @@ def column_sq_norms(A: torch.Tensor) -> torch.Tensor:
 def _rebuilt(H: torch.Tensor) -> torch.Tensor:
     """``H`` as a coalesced COO matrix with contiguous indices and values: ``H`` itself when it is, else a rebuilt copy.
 
-    ``to_sparse_csr`` reads the indices of a COO matrix flagged as coalesced as if they were contiguous (PyTorch 2.15).
+    ``to_sparse_csr`` reads the indices of a COO matrix flagged as coalesced as if they were contiguous (PyTorch 2.15;
+    fixed after it: https://github.com/pytorch/pytorch/issues/202122, so drop this function once the floor has the fix).
     The ``to_sparse_coo()`` of a dense MPS tensor has indices of strides ``(1, 2)``, and an entry of 10.09 came out
     as 1.20. Calling ``coalesce`` does not help, as the flag is set. The matrix is rebuilt from contiguous copies of
     its parts, which ``coalesce`` then sorts and sums. A matrix that is already fine is not copied.
