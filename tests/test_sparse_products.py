@@ -105,3 +105,20 @@ def test_metal_csr_tensor_checks_its_input():
     for v in (torch.ones(n, dtype=torch.float16, device="mps"), torch.ones(n)):
         with pytest.raises(ValueError, match="vector on MPS"):
             P @ v
+
+
+def test_csr_copy_of_a_coo_matrix_with_strided_indices_is_right():
+    """The ``to_sparse_coo()`` of a dense MPS tensor has indices of strides (1, 2): to_sparse_csr misread them."""
+    indices = torch.tensor([[0, 0, 1, 1], [0, 1, 0, 1]]).t().contiguous().t()
+    values = torch.tensor([10.0, -8.0, -8.0, 15.0], dtype=torch.float64)
+    H = torch.sparse_coo_tensor(indices, values, (2, 2), is_coalesced=True, check_invariants=False)
+    assert not indices.is_contiguous()
+    csr = product_matrix(H, {})
+    torch.testing.assert_close(csr.to_dense(), torch.tensor([[10.0, -8.0], [-8.0, 15.0]], dtype=torch.float64))
+
+
+def test_a_sound_coo_matrix_is_not_copied_for_the_csr_conversion():
+    from piazzi._sparse import _rebuilt
+
+    H = random_sparse_h().coalesce()
+    assert _rebuilt(H) is H

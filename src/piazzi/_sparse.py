@@ -19,6 +19,7 @@ __all__ = [
     "entries",
     "is_sparse",
     "matvec",
+    "product_matrix",
     "scale_columns",
     "scale_rows",
 ]
@@ -108,14 +109,18 @@ def column_sq_norms(A: torch.Tensor) -> torch.Tensor:
 
 
 def _rebuilt(H: torch.Tensor) -> torch.Tensor:
-    """A fresh, coalesced copy of the COO matrix ``H``, made from its indices and values.
+    """``H`` as a coalesced COO matrix with contiguous indices and values: ``H`` itself when it is, else a rebuilt copy.
 
-    ``H.to_sparse_csr()`` of a COO matrix that was moved from MPS to the CPU gave wrong values (PyTorch 2.15: an entry
-    of 10.09 came out as 1.20, with sorted indices and the coalesced flag set), so the layout is never trusted: the
-    matrix is rebuilt from contiguous copies of its parts, which is then sorted and summed by ``coalesce``.
+    ``to_sparse_csr`` reads the indices of a COO matrix flagged as coalesced as if they were contiguous (PyTorch 2.15).
+    The ``to_sparse_coo()`` of a dense MPS tensor has indices of strides ``(1, 2)``, and an entry of 10.09 came out
+    as 1.20. Calling ``coalesce`` does not help, as the flag is set. The matrix is rebuilt from contiguous copies of
+    its parts, which ``coalesce`` then sorts and sums. A matrix that is already fine is not copied.
     """
+    indices, values = H._indices(), H._values()
+    if H.is_coalesced() and indices.is_contiguous() and values.is_contiguous():
+        return H
     return torch.sparse_coo_tensor(
-        H._indices().contiguous(), H._values().contiguous(), H.shape, check_invariants=False
+        indices.contiguous(), values.contiguous(), H.shape, check_invariants=False
     ).coalesce()
 
 
