@@ -628,6 +628,86 @@ def _group_by_degree(point: torch.Tensor):
     return groups
 
 
+def _camera_graph(point: torch.Tensor, retained: torch.Tensor, size: int, n_cameras: int):
+    """The weighted adjacency of the cameras: how many points each pair of distinct cameras sees together.
+
+    ``point`` and ``retained`` are the pairs of :func:`_point_couplings`, and a retained variable belongs to the
+    camera ``retained // size``. Returns ``(i, j, w)``: the pairs ``i != j``, sorted, and their counts. The cliques of
+    the points are generated in batches of at most ``_SCHUR_SCRATCH_ENTRIES`` entries, as the point products of the
+    Schur solvers are, and merged as they grow, so that the scratch does not depend on the number of cameras that see a
+    point.
+    """
+    keys = torch.unique(point * n_cameras + retained // size)
+    camera = keys % n_cameras
+    budget = _SCHUR_SCRATCH_ENTRIES
+    chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
+    held, floor = 0, 0
+
+    def merge():
+        nonlocal held, floor
+        unique, inverse = torch.unique(torch.cat([k for k, _ in chunks]), return_inverse=True)
+        counts = torch.zeros_like(unique).index_add_(0, inverse, torch.cat([c for _, c in chunks]))
+        chunks[:] = [(unique, counts)]
+        held = floor = unique.numel()
+
+    for _, slots in _group_by_degree(keys // n_cameras):
+        degree = slots.shape[1]
+        n_points = max(1, budget // degree**2)
+        n_rows = degree if degree**2 <= budget else max(1, budget // degree)
+        for s in slots.split(n_points):
+            members = camera[s]  # (points, degree)
+            for start in range(0, degree, n_rows):
+                rows = members[:, start : start + n_rows]
+                pair = rows[:, :, None] * n_cameras + members[:, None, :]
+                pair = pair[rows[:, :, None] != members[:, None, :]]
+                unique, counts = torch.unique(pair, return_counts=True)
+                chunks.append((unique, counts))
+                held += unique.numel()
+                if held > max(budget, 2 * floor):
+                    merge()
+    if not chunks:  # no camera shares a point with another: every camera is a cluster of its own
+        empty = torch.empty(0, dtype=torch.int64, device=point.device)
+        return empty, empty, empty
+    merge()
+    unique, counts = chunks[0]
+    return unique // n_cameras, unique % n_cameras, counts
+
+
+def _cluster_cameras(
+    i: torch.Tensor, j: torch.Tensor, w: torch.Tensor, n_cameras: int, cluster_size: int
+) -> list[torch.Tensor]:
+    """Greedy clusters of at most ``cluster_size`` cameras from their weighted adjacency ``(i, j, w)``.
+
+    A cluster grows from the unassigned camera of the largest weighted degree, then adds the unassigned neighbour
+    with the largest total weight to the cluster, ties going to the lowest index: deterministic.
+    """
+    ends = torch.searchsorted(i, torch.arange(1, n_cameras + 1, device=i.device)).tolist()  # (i, j) are sorted
+    js, ws = j.tolist(), w.tolist()
+    neighbours = [list(zip(ws[a:b], js[a:b], strict=True)) for a, b in zip([0, *ends[:-1]], ends, strict=True)]
+    degree = [sum(wk for wk, _ in nbrs) for nbrs in neighbours]
+    assigned = [-1] * n_cameras
+    clusters = []
+    for seed in sorted(range(n_cameras), key=lambda c: (-degree[c], c)):
+        if assigned[seed] >= 0:
+            continue
+        cluster = [seed]
+        assigned[seed] = len(clusters)
+        gain: dict[int, int] = {}
+        for wk, k in neighbours[seed]:
+            if assigned[k] < 0:
+                gain[k] = gain.get(k, 0) + wk
+        while len(cluster) < cluster_size and gain:
+            c = min(gain, key=lambda k: (-gain[k], k))
+            del gain[c]
+            cluster.append(c)
+            assigned[c] = len(clusters)
+            for wk, k in neighbours[c]:
+                if assigned[k] < 0:
+                    gain[k] = gain.get(k, 0) + wk
+        clusters.append(torch.tensor(sorted(cluster), dtype=torch.int64, device=i.device))
+    return clusters
+
+
 def _small_product(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """``a @ b.mT`` for ``a`` of shape ``(k, m, s)`` and ``b`` of shape ``(k, n, s)`` with a small ``s``."""
     out = a[:, :, None, 0] * b[:, None, :, 0]
@@ -719,6 +799,7 @@ def iterative_schur_solver(
     preconditioner: str | ModelPreconditioner | None = "jacobi",
     *,
     preconditioner_block_size: int | None = None,
+    cluster_size: int | None = None,
 ) -> LinearSolver:
     """Make a solver that runs conjugate gradients on the reduced (Schur) system of an arrow-shaped ``H``.
 
@@ -746,14 +827,22 @@ def iterative_schur_solver(
             ``"schur-jacobi"`` applies the inverse of each diagonal block of ``S`` and falls back to
             scalar Jacobi if its block factorisation fails; a block with a diagonal entry within rounding of
             ``eps * (diag(U) + damping)`` is replaced by that diagonal, as scalar Jacobi does entry by entry.
-            A :class:`piazzi.ModelPreconditioner` gets
+            ``"cluster-jacobi"`` groups the blocks into clusters of cameras that see the same points, and
+            applies the inverse of each cluster's block of ``S``, Ceres Solver's ``CLUSTER_JACOBI``; a camera
+            whose block is rounding noise is replaced by its diagonal, and the preconditioner falls back to
+            scalar Jacobi if a factorisation fails. A :class:`piazzi.ModelPreconditioner` gets
             a matrix-free reduced model (with the effects of eliminated-variable damping already
             included) and the retained-variable damping separately. ``None`` disables preconditioning.
             Default: ``"jacobi"``
 
     Keyword Args:
         preconditioner_block_size (int, optional): size of each consecutive block of retained variables
-            for ``"schur-jacobi"``. Must divide the number of retained variables. Default: ``None``
+            for ``"schur-jacobi"`` and ``"cluster-jacobi"`` (a whole camera for a bundle adjustment: 9
+            variables for ``bal.*``). Must divide the number of retained variables. Default: ``None``
+        cluster_size (int, optional): the largest number of preconditioner blocks in a cluster for
+            ``"cluster-jacobi"``: each cluster's dense block then has at most
+            ``cluster_size * preconditioner_block_size`` variables. Larger clusters trade a setup that
+            grows cubically for fewer CG iterations. Only for ``"cluster-jacobi"``. Default: ``None`` (8)
 
     Returns:
         LinearSolver: ``solver(model, damping) -> d``, for the ``linear_solver`` argument of
@@ -788,13 +877,19 @@ def iterative_schur_solver(
     if isinstance(preconditioner, ModelPreconditioner):
         if not preconditioner.requires <= {"matvec", "diag"}:
             raise ValueError("a reduced Schur preconditioner can only require 'matvec' and 'diag'")
-    elif preconditioner is not None and preconditioner not in ("jacobi", "schur-jacobi"):
+    elif preconditioner is not None and preconditioner not in ("jacobi", "schur-jacobi", "cluster-jacobi"):
         raise ValueError(f"unknown Schur preconditioner {preconditioner!r}")
-    if preconditioner == "schur-jacobi":
+    if preconditioner in ("schur-jacobi", "cluster-jacobi"):
         if preconditioner_block_size is None or preconditioner_block_size < 1:
-            raise ValueError("'schur-jacobi' requires a positive preconditioner_block_size")
+            raise ValueError(f"{preconditioner!r} requires a positive preconditioner_block_size")
     elif preconditioner_block_size is not None:
-        raise ValueError("preconditioner_block_size is only used with 'schur-jacobi'")
+        raise ValueError("preconditioner_block_size is only used with 'schur-jacobi' or 'cluster-jacobi'")
+    if cluster_size is None:
+        cluster_size = 8
+    elif preconditioner != "cluster-jacobi":
+        raise ValueError("cluster_size is only used with 'cluster-jacobi'")
+    elif cluster_size < 1:
+        raise ValueError(f"cluster_size must be at least 1, got {cluster_size!r}")
     try:
         from torchsparsegradutils.utils import linear_cg
     except ImportError as err:
@@ -803,7 +898,14 @@ def iterative_schur_solver(
             "or pass another linear_solver (for example piazzi.schur_solver)"
         ) from err
     return _IterativeSchurSolver(
-        n_eliminate, block_size, tol, max_iter, preconditioner, preconditioner_block_size, linear_cg
+        n_eliminate,
+        block_size,
+        tol,
+        max_iter,
+        preconditioner,
+        preconditioner_block_size,
+        cluster_size,
+        linear_cg,
     )
 
 
@@ -812,10 +914,14 @@ class _IterativeSchurSolver:
 
     requires = frozenset({"H"})
 
-    def __init__(self, n_eliminate, block_size, tol, max_iter, preconditioner, preconditioner_block_size, linear_cg):
+    def __init__(
+        self, n_eliminate, block_size, tol, max_iter, preconditioner, preconditioner_block_size, cluster_size, linear_cg
+    ):
         self.n_eliminate, self.block_size, self.tol, self.max_iter = n_eliminate, block_size, tol, max_iter
         self.preconditioner, self.linear_cg = preconditioner, linear_cg
         self.preconditioner_block_size = preconditioner_block_size
+        self.cluster_size = cluster_size
+        self._memo = None
 
     def _blocks(self, model: LocalQuadraticModel):
         """``(U, W, W^T, V, pairs)`` of ``H`` before damping, all sparse or small, kept with the model."""
@@ -858,6 +964,104 @@ class _IterativeSchurSolver:
         reference = (diagonal(U) + damping).clamp(min=torch.finfo(damping.dtype).tiny)
         return _factor_blocks(blocks.index_add(0, cameras, -correction), damping, reference)
 
+    def _clusters(self, model):
+        """The camera clusters and, per cluster, its local variables, couplings and undamped block of ``U``."""
+        size = self.preconditioner_block_size
+        assert size is not None  # 'cluster-jacobi' requires it, and iterative_schur_solver checks that
+        key = f"cluster-jacobi:{self.n_eliminate}:{self.block_size}:{size}:{self.cluster_size}"
+        cached = model._cache.get(key)
+        if cached is not None:
+            return cached
+        U, _, _, _, (cross, point, retained) = self._blocks(model)
+        if U.shape[0] % size:
+            raise ValueError(f"model size {U.shape[0]} must be divisible by preconditioner block size {size}")
+        n_cameras = U.shape[0] // size
+        # The visibility graph depends on the sparsity only: a new model of the same problem reuses the clusters.
+        memo = self._memo
+        if (
+            memo is not None
+            and memo[0] == (n_cameras, size, self.cluster_size)
+            and memo[1].shape == point.shape
+            and memo[1].device == point.device
+            and torch.equal(memo[1], point)
+            and torch.equal(memo[2], retained)
+        ):
+            clusters = memo[3]
+        else:
+            clusters = _cluster_cameras(*_camera_graph(point, retained, size, n_cameras), n_cameras, self.cluster_size)
+            self._memo = ((n_cameras, size, self.cluster_size), point, retained, clusters)
+        device, n_clusters = U.device, len(clusters)
+        # Where each camera sits: its cluster and its rank in it. Everything below is sorted by cluster once, so
+        # that the work is linear in the entries, not the number of clusters times the number of entries.
+        members = torch.cat(clusters)
+        lengths = torch.tensor([len(c) for c in clusters], device=device)
+        offsets = lengths.cumsum(0) - lengths
+        cam_cluster = torch.empty(n_cameras, dtype=torch.int64, device=device)
+        cam_rank = torch.empty(n_cameras, dtype=torch.int64, device=device)
+        cam_cluster[members] = torch.repeat_interleave(torch.arange(n_clusters, device=device), lengths)
+        cam_rank[members] = torch.arange(n_cameras, device=device) - torch.repeat_interleave(offsets, lengths)
+
+        def local(v):  # the position of the retained variable v in the block of its cluster
+            return cam_rank[v // size] * size + v % size
+
+        # torch.bincount is slow on MPS (0.5 s for 1.8 million entries): the sizes come from the sorted ids instead.
+        bounds = torch.arange(n_clusters + 1, device=device)
+
+        def sort_by_cluster(camera):  # the order that groups entries by the cluster of their camera, and the sizes
+            ids, order = torch.sort(cam_cluster[camera], stable=True)  # stable: keeps the order of the points
+            return order, torch.diff(torch.searchsorted(ids, bounds)).tolist()
+
+        order, pair_split = sort_by_cluster(retained // size)
+        pair_cross, pair_point, pair_local = cross[order], point[order], local(retained)[order]
+        rows, cols = U.indices()
+        same = cam_cluster[rows // size] == cam_cluster[cols // size]
+        rows, cols, values = rows[same], cols[same], U.values()[same]
+        u_order, u_split = sort_by_cluster(rows // size)
+        u_rows, u_cols, u_values = local(rows)[u_order], local(cols)[u_order], values[u_order]
+        structure = []
+        pa = ua = 0
+        for cluster, n_pairs, n_u in zip(clusters, pair_split, u_split, strict=True):
+            idx = (cluster[:, None] * size + torch.arange(size, device=device)).reshape(-1)
+            U_local = torch.zeros((idx.numel(), idx.numel()), dtype=U.dtype, device=device)
+            u = slice(ua, ua + n_u)
+            U_local.index_put_((u_rows[u], u_cols[u]), u_values[u], accumulate=True)
+            p = slice(pa, pa + n_pairs)
+            structure.append((idx, pair_cross[p], pair_local[p], _group_by_degree(pair_point[p]), U_local))
+            pa, ua = pa + n_pairs, ua + n_u
+        model._cache[key] = structure
+        return structure
+
+    def _cluster_preconditioner(self, model, V_inv, damping):
+        size = self.preconditioner_block_size
+        assert size is not None
+        eps, tiny = torch.finfo(damping.dtype).eps, torch.finfo(damping.dtype).tiny
+        actions = []
+        for idx, cross, local, groups, U_local in self._clusters(model):
+            S = torch.zeros_like(U_local)
+            _point_contributions(S, V_inv, cross, local, groups)
+            S.neg_().add_(U_local)  # S = U - W V^-1 W^T
+            d = damping[idx]
+            reference = (U_local.diagonal() + d).clamp(min=tiny)
+            # As for "schur-jacobi", but per camera: a camera whose reduced diagonal is rounding noise becomes
+            # diag(reference) and is uncoupled from the others, instead of the whole cluster losing its coupling.
+            noise = (S.diagonal() + d <= eps * reference).reshape(-1, size).any(-1).repeat_interleave(size)
+            if bool(noise.any()):
+                S[noise, :] = 0
+                S[:, noise] = 0
+                S.diagonal().copy_(torch.where(noise, reference - d, S.diagonal()))
+            action = _factor_blocks(S[None], d, reference)
+            if action is None:
+                return None
+            actions.append((idx, action))
+
+        def apply(v):
+            out = torch.empty_like(v)
+            for idx, action in actions:
+                out[idx] = action(v[idx])
+            return out
+
+        return apply
+
     def __call__(self, model: LocalQuadraticModel, damping: torch.Tensor) -> torch.Tensor:
         return self._solve_with_options(model, damping)
 
@@ -889,7 +1093,9 @@ class _IterativeSchurSolver:
 
         if self.preconditioner == "schur-jacobi":
             precond = self._block_preconditioner(model, U, W, V_inv, d_c_damp)
-        if self.preconditioner in ("jacobi", "schur-jacobi") and precond is None:
+        elif self.preconditioner == "cluster-jacobi":
+            precond = self._cluster_preconditioner(model, V_inv, d_c_damp)
+        if self.preconditioner in ("jacobi", "schur-jacobi", "cluster-jacobi") and precond is None:
             base = (diag_U + d_c_damp).clamp(min=torch.finfo(diag_U.dtype).tiny)
             diag_S = schur_diagonal(base)
             # S is positive definite, but its diagonal is a difference: where rounding leaves it at (or below) the

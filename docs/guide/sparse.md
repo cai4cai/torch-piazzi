@@ -9,7 +9,7 @@
 | {func}`piazzi.qr_solver` | QR of the Jacobian instead of the normal equations, so that `JᵀJ` is never formed and the condition number is not squared. It needs a dense `J` (a sparse one makes it raise), which {func}`piazzi.least_squares` gives it (`linear_solver="qr"`, or {func}`piazzi.LocalQuadraticModel.from_jacobian` in your own system); with a `(loss, g, H)` system it raises a `ValueError`. It is for ill-conditioned problems, not large sparse ones (see below). |
 | {func}`piazzi.lsmr_solver` | LSMR on the Jacobian, from products with `J` and `Jᵀ` only: no `JᵀJ`, no factorisation and no copy of `J`, which can be dense or sparse (COO, CSR or CSC). It needs the Jacobian, not `H` (see below), and the same optional dependency as the CG solver. Its tolerances are tight by default (`1e-10`); loosen them for a large problem. |
 | {func}`piazzi.schur_solver` | Schur complement for the arrow-shaped normal equations of a bundle adjustment: it eliminates the block-diagonal points (`schur_solver(n_eliminate=3 * n_points, block_size=3)`, cameras first) and solves an exact reduced system for the cameras. The point–camera coupling stays sparse; each point contributes only to the coordinates it couples. The reduced camera matrix remains dense. Blocks are checked and cached with the model so that a rejected trial does not read them again. |
-| {func}`piazzi.iterative_schur_solver` | The same elimination, but CG on the reduced camera system instead of a dense Cholesky: `S = U - W V⁻¹ Wᵀ` is never formed (only products with sparse `U` and `W` and the small blocks of `V⁻¹`), so memory stays that of `H` and it reaches many more cameras than `schur_solver`, at the price of an approximate step (like Ceres's `ITERATIVE_SCHUR`). It takes `tol`, `max_iter` and a preconditioner: Jacobi from the diagonal of `S` by default, `"schur-jacobi"` from its diagonal blocks (see below) or a {class}`~piazzi.ModelPreconditioner`; it needs torchsparsegradutils. |
+| {func}`piazzi.iterative_schur_solver` | The same elimination, but CG on the reduced camera system instead of a dense Cholesky: `S = U - W V⁻¹ Wᵀ` is never formed (only products with sparse `U` and `W` and the small blocks of `V⁻¹`), so memory stays that of `H` and it reaches many more cameras than `schur_solver`, at the price of an approximate step (like Ceres's `ITERATIVE_SCHUR`). It takes `tol`, `max_iter` and a preconditioner: Jacobi from the diagonal of `S` by default, `"schur-jacobi"` from its diagonal blocks or `"cluster-jacobi"` from the blocks of clustered cameras (see below), or a {class}`~piazzi.ModelPreconditioner`; it needs torchsparsegradutils. |
 | any `solver(model, damping) -> d` | See {data}`piazzi.LinearSolver`. |
 
 For a solver that works on the Jacobian, `system(x)` returns a {class}`~piazzi.LocalQuadraticModel` built with `from_jacobian(loss, r, J)` (the weighted residuals and Jacobian for a robust loss, with `J` dense or sparse) instead of the tuple; `H` is then only formed if a solver reads it, and for a sparse `J` it is a sparse `H` (so the default solver is CG). A system that creates new tensors at every call, such as the sparse `H` here, saves a copy of `H` by returning a `LocalQuadraticModel(loss, g, H)`, which the solver keeps without copying (a tuple is copied, since a system may reuse its buffers): do not modify those tensors afterwards.
@@ -46,6 +46,20 @@ on {func}`piazzi.cg_solver`, or `preconditioner="schur-jacobi"` on
 to match the layout of the variables (the retained camera variables in
 Schur). The Schur variant factors only the diagonal blocks of the reduced
 system and never forms the full reduced matrix.
+
+`preconditioner="cluster-jacobi"` goes beyond consecutive blocks: it groups
+the blocks into clusters of cameras that see the same points, and factors
+each cluster's block of the reduced system, like Ceres's `CLUSTER_JACOBI`.
+The unit of a cluster is still `preconditioner_block_size` variables (a whole
+camera), and `cluster_size` (8 by default) caps how many it holds. The
+clustering is deterministic: a cluster grows from the camera of the largest
+weighted degree, then adds the camera that shares the most points with the
+cluster, ties going to the lowest index. The visibility graph is built once
+per model and kept with it, so a rejected trial does not build it again.
+On one damped solve at BAL's starting point, with `tol=1e-6` and damping
+`1e-3 * diag(H)`, `"cluster-jacobi"` (block size 9, cluster size 8) takes 90
+CG iterations against 131 for `"schur-jacobi"` and 232 for `"jacobi"` on
+`bal.ladybug_49`, and 75 against 103 and 273 on `bal.trafalgar_50`.
 
 A block should hold every variable of a camera, so that the coupling between
 its rotation, translation and intrinsics stays inside it: a camera of
