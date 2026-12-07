@@ -117,7 +117,7 @@ def gauss_newton(
       ``gll_memory=1`` and ``zh_eta=0`` give the monotone Armijo search.
 
     ``D`` is the identity, or with ``damping="marquardt"`` ``diag(H)``: for ``method="lm"`` the largest
-    seen so far during the run, as in MINPACK's ``lmder`` (``x_scale="jac"`` in SciPy), and for
+    seen so far during the run, as in MINPACK's ``lmder`` (SciPy's ``x_scale="jac"`` for ``lm``), and for
     ``method="gn"`` the current one.
 
     Three optional tolerances (all off by default) add stopping rules, each with its own ``message``
@@ -240,7 +240,8 @@ def gauss_newton(
             (``D = diag(H)``, floored at ``1e-12 * max(diag H)``; for ``method="lm"`` the largest
             one seen so far during the run, as in MINPACK). The Marquardt damping scales with each
             parameter's curvature, which helps when parameters have very different units; it
-            plays the role of ``x_scale="jac"`` in :func:`scipy.optimize.least_squares`.
+            is close to ``x_scale="jac"`` in :func:`scipy.optimize.least_squares`, which also changes the
+            coordinates (``max_step``, ``step_tol``, ``gtol``): see ``x_scale`` of :func:`piazzi.least_squares`.
             Default: ``"identity"``
         solve_dtype (torch.dtype, optional): dtype of the linear solve.
             Default: ``torch.float64``

@@ -787,7 +787,8 @@ class Scaled(Manifold):
         if isinstance(scale, str):
             raise ValueError(
                 f"x_scale must be a number or an array of numbers, got {scale!r}; "
-                "for SciPy's x_scale='jac', use damping='marquardt'"
+                "x_scale='jac' is supported by least_squares and least_squares_system with method 'lm', 'gn' or "
+                "'dogleg' (not region='box'); damping='marquardt' is the nearest thing elsewhere"
             )
         if isinstance(scale, torch.Tensor):
             scale = scale.detach().clone()  # the solver keeps it for the whole run: no aliasing of the caller's tensor
@@ -821,6 +822,81 @@ class Scaled(Manifold):
     def minus(self, y, x):
         delta = self.manifold.minus(y, x)
         return delta / self._scale_for(x, delta)
+
+    def project(self, x):
+        return self.manifold.project(x)
+
+    def entry_scale(self, x):
+        return self.manifold.entry_scale(x)
+
+
+class JacobianScaled(Manifold):
+    """Another manifold with tangent coordinates scaled by the Jacobian's column norms, as ``x_scale="jac"`` in SciPy.
+
+    What ``x_scale="jac"`` of :func:`piazzi.least_squares` and :func:`piazzi.least_squares_system` builds; an internal
+    class, not exported. ``plus(x, y) = manifold.plus(x, scale * y)`` with ``1 / scale = max(||J_i||)`` over the points
+    the run has evaluated, as SciPy's ``trf``, ``dogbox`` and MINPACK's ``lm`` do: the scale only grows (a column of
+    zeros counts as 1 at the first point). Its value is a function of the point: :meth:`observe` records, at each
+    point the system is evaluated at, the scale of the coordinates that the model there is expressed in, and
+    :meth:`plus` applies the scale of the point it moves from. A trial that is rejected thus leaves the coordinates of
+    the current model as they were, with no signal from the solver, and an accepted one changes them from its own
+    point on. The step that the solver takes from a point is always in that point's coordinates.
+
+    Only a few points are remembered, the latest ones: a solver moves from its current point, which is the last
+    accepted one, or one evaluated just after it.
+    """
+
+    _KEEP = 4
+
+    def __init__(self, manifold: Manifold):
+        self.manifold = manifold
+        self.ambient_shape = manifold.ambient_shape
+        self._points: list[tuple[torch.Tensor, torch.Tensor]] = []  # (flat point, 1 / scale), the latest last
+        self._base: torch.Tensor | None = None  # 1 / scale at the point that the last step started from
+
+    def _lookup(self, x: torch.Tensor) -> torch.Tensor | None:
+        flat = x.detach().reshape(-1)
+        for point, inverse in reversed(self._points):
+            if point.dtype == flat.dtype and point.shape == flat.shape and torch.equal(point, flat):
+                return inverse
+        return self._points[-1][1] if self._points else None  # an unknown point: the latest scale
+
+    def observe(self, x: torch.Tensor, model) -> torch.Tensor:
+        """Record the scale at ``x``, whose ``model`` is in the plain coordinates, and return ``scale``.
+
+        ``1 / scale`` is the larger of the column norms of the model's Jacobian (``sqrt(diag(H))``) and of the
+        scale at the point that the last step started from (none at the first point, where a zero norm counts
+        as 1). A non-finite norm, which the solver will refuse, keeps the previous scale.
+        """
+        norms = model.diag().sqrt()
+        base = self._base
+        if base is None:
+            inverse = torch.where(norms > 0, norms, torch.ones_like(norms))
+        else:
+            inverse = torch.maximum(norms, base.to(dtype=norms.dtype, device=norms.device))
+        if not bool(torch.isfinite(inverse).all()):
+            inverse = torch.ones_like(norms) if base is None else base.to(dtype=norms.dtype, device=norms.device)
+        flat = x.detach().reshape(-1).clone()
+        self._points = [*self._points, (flat, inverse)][-self._KEEP :]
+        return 1 / inverse
+
+    def _scale_at(self, x: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+        inverse = self._lookup(x)
+        self._base = inverse
+        if inverse is None:
+            return torch.ones_like(like)
+        return 1 / inverse.to(dtype=like.dtype, device=like.device)
+
+    def tangent_size(self, x):
+        return self.manifold.tangent_size(x)
+
+    def plus(self, x, delta):
+        delta = delta.reshape(-1)
+        return self.manifold.plus(x, self._scale_at(x, delta) * delta)
+
+    def minus(self, y, x):
+        delta = self.manifold.minus(y, x)
+        return delta / self._scale_at(x, delta)
 
     def project(self, x):
         return self.manifold.project(x)

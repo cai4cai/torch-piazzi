@@ -14,7 +14,7 @@ from ._gauss_newton import gauss_newton
 from ._linear_solvers import resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._losses import Loss, check_loss, robust_cost, robust_terms
-from ._manifolds import Manifold, Scaled, XScale, scaled_manifold
+from ._manifolds import Euclidean, JacobianScaled, Manifold, Scaled, XScale, scaled_manifold
 from ._sparse import scale_rows
 from ._trf import trf
 
@@ -237,10 +237,28 @@ def _scale_system(system: Callable, manifold: Scaled, has_aux: bool) -> Callable
     return scaled
 
 
-def _check_x_scale(x_scale: XScale | None, method: str, region: str | None) -> None:
+def _jacobian_scale_system(system: Callable, manifold: JacobianScaled, has_aux: bool) -> Callable:
+    """``system`` in the variables of ``x_scale="jac"``: each model in the coordinates ``manifold`` chooses for it."""
+
+    def scaled(x):
+        model = LocalQuadraticModel._from_system_output(system(x), has_aux, copy=False)
+        if not model.has_diag:
+            raise ValueError("x_scale='jac' needs the Jacobian or diag(H): this matrix-free model has no diagonal")
+        return model._scaled(manifold.observe(x, model))
+
+    return scaled
+
+
+def _is_jac(x_scale: XScale | None) -> bool:
+    return isinstance(x_scale, str) and x_scale == "jac"
+
+
+def _check_x_scale(x_scale: XScale | None, method: str, region: str | None, damping: str | None = None) -> None:
     """Refuse an ``x_scale`` that the method cannot use, before it becomes a scaled manifold."""
     if x_scale is None:
         return
+    if _is_jac(x_scale) and damping == "marquardt":
+        raise ValueError("x_scale='jac' does not combine with damping='marquardt': both scale by diag(H)")
     if method == "trf":
         raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
     if method == "dogleg" and region == "box":
@@ -299,10 +317,12 @@ def least_squares_system(
             ``result.aux`` and ``info.aux``. Default: ``False``
         manifold (Manifold, optional): keeps ``x`` on a manifold (see :class:`piazzi.Manifold`); cannot be combined
             with ``bounds``. Default: ``None``
-        x_scale (float or Tensor, optional): the characteristic size of each variable, as in
+        x_scale (float, Tensor or str, optional): the characteristic size of each variable, as in
             :func:`piazzi.least_squares`. ``system`` stays in the variables ``x``: ``g``, ``H`` and ``J`` are
-            rescaled for the solver, which makes new tensors (another copy of ``J`` or ``H``). Not supported by
-            ``method="trf"`` or ``region="box"``. Default: ``None``
+            rescaled for the solver, which makes new tensors (another copy of ``J`` or ``H``). ``x_scale="jac"`` is
+            SciPy's scaling by the column norms of ``J``, as in :func:`piazzi.least_squares`, taken from the
+            model's ``J`` or ``diag(H)`` (a matrix-free model needs ``diag=``). Not supported by ``method="trf"`` or
+            ``region="box"``. Default: ``None``
         bounds (tuple, optional): ``(lb, ub)`` for ``method="trf"`` or ``method="dogleg", region="box"``.
             See :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
         value_fun (Callable, optional): ``value_fun(x) -> loss``, the loss alone, which the solvers use for the
@@ -336,11 +356,15 @@ def least_squares_system(
         gn True
         dogleg True
     """
-    _check_x_scale(x_scale, method, kwargs.get("region"))
-    scaled = scaled_manifold(manifold, x_scale)
-    if x_scale is not None:
-        assert isinstance(scaled, Scaled)  # scaled_manifold gives a Scaled manifold when there is an x_scale
-        system = _scale_system(system, scaled, has_aux)
+    _check_x_scale(x_scale, method, kwargs.get("region"), kwargs.get("damping"))
+    if _is_jac(x_scale):
+        scaled = JacobianScaled(Euclidean() if manifold is None else manifold)
+        system = _jacobian_scale_system(system, scaled, has_aux)
+    else:
+        scaled = scaled_manifold(manifold, x_scale)
+        if x_scale is not None:
+            assert isinstance(scaled, Scaled)  # scaled_manifold gives a Scaled manifold when there is an x_scale
+            system = _scale_system(system, scaled, has_aux)
     if value_fun is not None:
         kwargs["value_fun"] = value_fun
     return _dispatch(system, x0, method=method, has_aux=has_aux, manifold=scaled, bounds=bounds, **kwargs)
@@ -391,7 +415,7 @@ def least_squares(
             :func:`piazzi.residual_model`. Default: ``"irls"``
         manifold (Manifold, optional): keeps ``x`` on a manifold (see
             :class:`piazzi.Manifold`); cannot be combined with ``bounds``. Default: ``None``
-        x_scale (float or Tensor, optional): the characteristic size of each variable, as in
+        x_scale (float, Tensor or str, optional): the characteristic size of each variable, as in
             :func:`scipy.optimize.least_squares`: the solver works in ``y = x / x_scale``, that is, ``x`` changes by
             ``x_scale * y``. It balances what is measured in the variables' own coordinates: the identity damping
             of Levenberg-Marquardt and the trust region of the dog-leg (``damping="identity"``), ``max_step``, and
@@ -400,8 +424,18 @@ def least_squares(
             :class:`piazzi.SE3`: three translations and three rotations in radians; for a :class:`piazzi.Product`,
             one entry per tangent coordinate of all the blocks, in order), positive and finite. ``fun`` and the
             result see ``x`` itself, but the stopping tests on the gradient and the step (``gtol``, ``step_tol``) and
-            ``max_step`` are measured in the scaled coordinates. Not supported by ``method="trf"``, which scales its
-            variables by itself (see ``damping``), or by ``region="box"``. Default: ``None``
+            ``max_step`` are measured in the scaled coordinates. ``x_scale="jac"`` is SciPy's scaling by the
+            Jacobian: the variables are scaled by the inverse column norms of ``J`` (``sqrt(diag(H))``), the
+            largest seen at the points evaluated so far, which only grows as in SciPy's ``lm``, ``trf`` and
+            ``dogbox`` (a column of zeros at ``x0`` counts as 1). It uses the ``J`` or ``H`` that each
+            iteration has, so it adds no evaluation; the scale of a point is that of the coordinates its
+            model is in, so a rejected trial does not change them. It is the same change of coordinates as
+            ``x_scale=`` with those numbers, so ``max_step``, ``gtol`` and ``step_tol`` are measured in the
+            scaled variables, and a run no longer depends on the units of the variables. It needs a method
+            with the Jacobian or ``diag(H)`` (``"lm"``, ``"gn"``, ``"dogleg"``, a matrix-free model needs
+            ``diag=``) and does not combine with ``damping="marquardt"``, which scales by the same
+            ``diag(H)``. Not supported by ``method="trf"``, which scales its variables by itself (see
+            ``damping``), or by ``region="box"``. Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``
             (``-inf`` / ``inf`` for none), for ``method="trf"`` or ``method="dogleg", region="box"``;
             see :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
@@ -448,7 +482,7 @@ def least_squares(
         >>> res.x
         tensor([2.5026, 1.3005])
     """
-    _check_x_scale(x_scale, method, kwargs.get("region"))
+    _check_x_scale(x_scale, method, kwargs.get("region"), kwargs.get("damping"))
     if jacobian_mode == "products":
         chosen = kwargs.get("linear_solver")
         # "qr" and "lsmr" are named here rather than resolved: resolving "lsmr" imports an optional dependency
@@ -459,7 +493,13 @@ def least_squares(
             )
         if needs_jacobian:
             raise ValueError("jacobian_mode='products' cannot use a linear solver that requires J or r")
-    scaled = scaled_manifold(manifold, x_scale)
+    jac_scale = _is_jac(x_scale)
+    # "jac" scales by the Jacobian that the system gives, so the system is built in the plain variables.
+    scaled = (
+        JacobianScaled(Euclidean() if manifold is None else manifold)
+        if jac_scale
+        else scaled_manifold(manifold, x_scale)
+    )
     # Without jac, autodiff through the scaled manifold gives the Jacobian in the scaled variables directly.
     system = residual_model(
         fun,
@@ -467,11 +507,14 @@ def least_squares(
         loss=loss,
         f_scale=f_scale,
         curvature=curvature,
-        manifold=scaled if jac is None else manifold,
+        manifold=scaled if jac is None and not jac_scale else manifold,
         jac=jac,
         jacobian_mode=jacobian_mode,
     )
-    if jac is not None and x_scale is not None:
+    if jac_scale:
+        assert isinstance(scaled, JacobianScaled)
+        system = _jacobian_scale_system(system, scaled, has_aux)
+    elif jac is not None and x_scale is not None:
         assert isinstance(scaled, Scaled)
         system = _scale_system(system, scaled, has_aux)
 

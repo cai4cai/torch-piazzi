@@ -316,8 +316,8 @@ def trf(
         first_trial (str, optional): ``"system"``, ``"value"`` or ``"auto"``, as for :func:`piazzi.dogleg`.
             Default: ``"auto"``
         damping (str, optional): ``"identity"`` or ``"marquardt"``: with ``"marquardt"`` the variables are
-            scaled by the inverse column norms ``sqrt(diag(H))`` (the largest seen so far), which plays
-            the role of ``x_scale="jac"`` in :func:`scipy.optimize.least_squares`. Default: ``"identity"``
+            scaled by the inverse column norms ``sqrt(diag(H))`` (the largest seen so far), which is
+            ``x_scale="jac"`` of :func:`scipy.optimize.least_squares`. Default: ``"identity"``
         solve_dtype (torch.dtype, optional): dtype of the linear algebra. Default: ``torch.float64``
         solve_device (str or torch.device, optional): device of the linear algebra. Default: ``"cpu"``
         linear_solver (LinearSolver or str, optional): ``solver(model, damping) -> d``, for ``tr_solver="subspace"``
