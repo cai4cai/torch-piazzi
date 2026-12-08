@@ -222,6 +222,11 @@ def transfer(t: torch.Tensor, device, dtype: torch.dtype) -> torch.Tensor:
     return t.to(device).to(dtype)
 
 
+def host_scalars(*values: torch.Tensor) -> list[float]:
+    """Read scalar diagnostics with a single synchronisation on an accelerator."""
+    return [v.item() for v in values] if values[0].device.type == "cpu" else torch.stack(values).tolist()
+
+
 # How many units in the last place an entry of x may change by and still count as unmoved.
 # Tuned on a float32 benchmark (Rosenbrock from random starts, SE(3) registration with data
 # perturbed by an ulp, robust and far-off exponential fits, scaled objectives, runs capped by

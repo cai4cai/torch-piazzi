@@ -28,7 +28,7 @@ from collections import deque
 
 import torch
 
-from ._common import detach_tree, unmoved, within
+from ._common import detach_tree, host_scalars, unmoved, within
 
 __all__: list[str] = []  # private module; nothing exported directly
 
@@ -317,9 +317,8 @@ def wolfe_search(
 
     x_new = retract(manifold, x, t * d)
     f_new, aux_new, g_new = eval_full(x_new)
-    f_new_v = f_new.item()
     g_new_v: torch.Tensor = g_new
-    gtd_new = torch.dot(g_new_v, d).item()
+    f_new_v, gtd_new = host_scalars(f_new, torch.dot(g_new_v, d))
     x_first = x_new if math.isfinite(f_new_v) else None
     first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
 
@@ -365,9 +364,8 @@ def wolfe_search(
         t = t_new
         x_new = retract(manifold, x, t * d)
         f_new, aux_new, g_new = eval_full(x_new)
-        f_new_v = f_new.item()
         g_new_v = g_new
-        gtd_new = torch.dot(g_new_v, d).item()
+        f_new_v, gtd_new = host_scalars(f_new, torch.dot(g_new_v, d))
         ls_iter += 1
 
     if ls_iter == max_ls and not done and not bracket:
@@ -435,9 +433,8 @@ def wolfe_search(
 
         x_new = retract(manifold, x, t * d)
         f_new, aux_new, g_new = eval_full(x_new)
-        f_new_v = f_new.item()
         g_new_v = g_new
-        gtd_new = torch.dot(g_new_v, d).item()
+        f_new_v, gtd_new = host_scalars(f_new, torch.dot(g_new_v, d))
         ls_iter += 1
 
         if not math.isfinite(f_new_v) or f_new_v > f_val + c1 * t * gtd or f_new_v >= bracket_f[low_pos]:
@@ -564,8 +561,9 @@ def hager_zhang_search(
         x_t = retract(manifold, x, t * d)
         f_t, aux_t, g_t = eval_full(x_t)
         alphas.append(t)
-        values.append(f_t.item())
-        slopes.append(torch.dot(g_t, d).item())
+        f_value, slope = host_scalars(f_t, torch.dot(g_t, d))
+        values.append(f_value)
+        slopes.append(slope)
         pts_x.append(x_t)
         pts_f.append(f_t)
         pts_aux.append(aux_t)
