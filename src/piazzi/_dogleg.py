@@ -511,7 +511,7 @@ def dogleg(
                 mc = LocalQuadraticModel(mc.loss, gc, Hc, mc.aux)
                 # The pinned H is used for two products only: not worth a CSR copy of its own for each linearisation.
                 product = lambda v: matvec(Hc, v)  # noqa: E731
-            diag = diagonal(Hc)
+            diag = mc.diag()  # in box mode, of the pinned model
             magnitude = diag.abs()
             floor = max(1e-12 * magnitude.max().item(), torch.finfo(gc.dtype).tiny)
             # The ridge is relative to each diagonal entry, as in Ceres (mu * diag(J^T J)), whatever the shape of the

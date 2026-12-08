@@ -118,11 +118,11 @@ def _make_strictly_feasible(x, lb, ub, rstep=0.0):
     return xc.to(dev)
 
 
-def _scale_inverse(H, damping, previous=None):
-    """Inverse variable scale: 1, or with Marquardt damping the column norms ``sqrt(diag H)`` (the largest seen)."""
+def _scale_inverse(diag, damping, previous=None):
+    """Inverse variable scale: 1, or with Marquardt damping the column norms ``sqrt(diag)`` (the largest seen)."""
     if damping == "identity":
-        return torch.ones(H.shape[0], dtype=H.dtype, device=H.device)
-    norms = diagonal(H).clamp(min=0).sqrt()
+        return torch.ones_like(diag)
+    norms = diag.clamp(min=0).sqrt()
     norms[norms == 0] = 1.0
     return norms if previous is None else torch.maximum(previous, norms)
 
@@ -130,7 +130,7 @@ def _scale_inverse(H, damping, previous=None):
 def _default_radius(x, g, H, lb, ub, damping):
     """SciPy's initial radius: the norm of ``x`` in the scaled variables, or 1 if that is 0."""
     v, dv = _cl_scaling(x, g, lb, ub)
-    scale_inv = _scale_inverse(H, damping)
+    scale_inv = _scale_inverse(diagonal(H), damping)
     v[dv != 0] *= scale_inv[dv != 0]
     return (x * scale_inv / v.sqrt()).norm().item() or 1.0
 
@@ -467,7 +467,7 @@ def trf(
             self.mc = mc
             v, dv = _cl_scaling(x_h, gc, lb_h, ub_h)
             self.g_norm = (gc * v).abs().max().item()
-            scale_inv = _scale_inverse(Hc, damping, scale_inv_state[0])
+            scale_inv = _scale_inverse(mc.diag(), damping, scale_inv_state[0])
             scale_inv_state[0] = scale_inv
             scale = 1.0 / scale_inv
             v_s = v.clone()
@@ -491,7 +491,7 @@ def trf(
                     self.gn_h = -self.V @ (self.gt / self.lam)
                     self.distance = self.d * self.gn_h
             else:
-                bh_diag = self.d**2 * diagonal(Hc) + self.diag_h
+                bh_diag = self.d**2 * mc.diag() + self.diag_h
                 unit = max(bh_diag.mean().item(), torch.finfo(gc.dtype).tiny)
                 reg = self._reg_term(radius)
                 # A singular H (and no regularisation) makes the linear solve fail, or return a step that is
