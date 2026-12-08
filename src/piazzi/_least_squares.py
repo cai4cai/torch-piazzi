@@ -186,7 +186,8 @@ def residual_model(
         else:
             H = point.new_zeros((0, 0))
         aux = rebuild(extra[1]) if has_aux else None
-        return LocalQuadraticModel.from_normal(0.5 * torch.dot(r, r), g, H, aux)
+        # g and H are new tensors: from_normal would copy them again
+        return LocalQuadraticModel._from_system_output((0.5 * torch.dot(r, r), g, H, aux), True, copy=False)
 
     def weighted_model(r, J, aux):
         if not robust:

@@ -55,6 +55,37 @@ def test_from_normal_copies_and_flattens():
     assert m.g.shape == (2,) and m.g.sum() == 2 and m.H.sum() == 2
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])  # float32 is cast for the float64 solve
+@pytest.mark.parametrize(
+    "solver",
+    [
+        lambda s, x: piazzi.gauss_newton(s, x, method="lm"),
+        lambda s, x: piazzi.gauss_newton(s, x, method="gn"),
+        piazzi.trf,
+        piazzi.dogleg,
+    ],
+    ids=["lm", "gn", "trf", "dogleg"],
+)
+def test_a_system_reusing_its_output_buffers_gives_the_same_run(solver, dtype):
+    # Rosenbrock from (-1.2, 1) evaluates trial points while it keeps g and H of the current one.
+    def rosenbrock(x):
+        r = torch.stack([10 * (x[1] - x[0] ** 2), 1 - x[0]])
+        one, zero = torch.ones_like(x[0]), torch.zeros_like(x[0])
+        J = torch.stack([torch.stack([-20 * x[0], 10 * one]), torch.stack([-one, zero])])
+        return 0.5 * torch.dot(r, r), J.T @ r, J.T @ J
+
+    g_buf, H_buf = torch.empty(2, dtype=dtype), torch.empty(2, 2, dtype=dtype)
+
+    def reusing(x):
+        loss, g, H = rosenbrock(x)
+        return loss, g_buf.copy_(g), H_buf.copy_(H)
+
+    x0 = torch.tensor([-1.2, 1.0], dtype=dtype)
+    a, b = solver(rosenbrock, x0), solver(reusing, x0)
+    assert torch.equal(a.x, b.x)
+    assert (a.n_iter, a.n_system, a.message) == (b.n_iter, b.n_system, b.message)
+
+
 @CSR_BETA
 def test_is_finite_and_diag_and_matvec_dense_and_sparse():
     H = torch.tensor([[2.0, 1.0], [1.0, 3.0]])

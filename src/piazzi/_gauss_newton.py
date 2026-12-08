@@ -328,14 +328,12 @@ def gauss_newton(
         with torch.no_grad():
             out = system(xv.reshape(shape))
         counts["sys"] += 1
-        # _from_system_output copies: a system may write into the same output buffers at every call, and
-        # the solver keeps g and H of the current point while it evaluates trial points.
-        m = LocalQuadraticModel._from_system_output(out, has_aux)
+        # A tuple's g and H are copied, once, on the solve side: a system may write into the same output buffers at
+        # every call, and the solver keeps g and H of the current point while it evaluates trial points.
+        m = LocalQuadraticModel._from_system_output(out, has_aux, copy=False)
         if not needs_jacobian:
             m = m._as_normal()  # formed in the objective's dtype, as the system used to
-        # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
-        # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
-        return m.loss, m.aux, m._to(solve_device, solve_dtype)
+        return m.loss, m.aux, m._to(solve_device, solve_dtype, copy=not isinstance(out, LocalQuadraticModel))
 
     def eval_trial(xv):
         """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known.
