@@ -606,6 +606,7 @@ def trf(
     else:
         x_h = tangent_origin
         lb_h, ub_h = torch.full_like(x_h, -math.inf), torch.full_like(x_h, math.inf)
+    lb_cpu, ub_cpu = lb.cpu(), ub.cpu()  # _make_strictly_feasible works on the CPU, at every trial
     radius = initial_radius if initial_radius is not None else _default_radius(x_h, gc, Hc, lb_h, ub_h, damping)
     radius0 = radius
     new_model, rejections = True, 0
@@ -617,7 +618,6 @@ def trf(
     f_val = f.item()  # the loss of the current point, read once: kept until the point changes
     for it in range(max_iter):
         f_start = f
-        x_h = host(x) if tangent_origin is None else tangent_origin
         if new_model:
             # Checks the H read into Hc above (mc caches it), not J: J^T J can overflow where J is finite.
             if not mc._is_finite():
@@ -632,7 +632,7 @@ def trf(
         step_h_norm = step_h.norm().item()
         x_new = retract(manifold, x, transfer(step, x.device, x.dtype))
         if bounds is not None:
-            x_new = _make_strictly_feasible(x_new, lb, ub)
+            x_new = _make_strictly_feasible(x_new, lb_cpu, ub_cpu)
         moved = not torch.equal(x_new, x)
         repeated = rejected is not None and torch.equal(x_new, rejected[0])
         if not moved:
@@ -693,6 +693,7 @@ def trf(
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux, f_val = x_new, f_new, aux_new, f_next
+            x_h = host(x) if tangent_origin is None else tangent_origin
             mc = mc_new
             gc, Hc = mc.g, mc.H
             new_model, rejections, rejected = True, 0, None
