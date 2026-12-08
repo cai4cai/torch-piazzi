@@ -74,6 +74,7 @@ class LimitedMemory:
         self._gradient_changes: list[torch.Tensor] = []
         self._rho: list[torch.Tensor] = []
         self._scale: torch.Tensor | None = None
+        self._host: list[tuple[torch.Tensor, torch.Tensor]] = []  # the first pairs on the CPU in float64 (L-BFGS-B)
 
     def __bool__(self) -> bool:
         return bool(self._steps)
@@ -82,6 +83,7 @@ class LimitedMemory:
         self._steps.clear()
         self._gradient_changes.clear()
         self._rho.clear()
+        self._host.clear()
         self._scale = None
 
     def update(self, s: torch.Tensor, y: torch.Tensor) -> None:
@@ -93,10 +95,18 @@ class LimitedMemory:
             self._gradient_changes.pop(0)
             if self._rho:
                 self._rho.pop(0)
+            if self._host:
+                self._host.pop(0)
+
+    def host_pairs(self) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        """The stored steps and gradient changes on the CPU in float64 (for L-BFGS-B), each pair moved there once."""
+        for s, y in zip(self._steps[len(self._host) :], self._gradient_changes[len(self._host) :], strict=True):
+            self._host.append((transfer(s, "cpu", torch.float64), transfer(y, "cpu", torch.float64)))
+        return [s for s, _ in self._host], [y for _, y in self._host]
 
     def direction(self, g: torch.Tensor) -> torch.Tensor:
         """``-H g`` for the inverse Hessian ``H`` of the stored pairs, with ``H = (s.y / y.y) I`` before them."""
-        # Fill the cache lazily: L-BFGS-B reads the pairs directly and does not use these coefficients.
+        # Fill the cache lazily: L-BFGS-B reads the pairs through host_pairs and does not use these coefficients.
         for i in range(len(self._rho), len(self._steps)):
             self._rho.append(1.0 / torch.dot(self._gradient_changes[i], self._steps[i]))
         pairs = list(zip(self._steps, self._gradient_changes, self._rho, strict=True))
@@ -308,10 +318,7 @@ def quasi_newton(
     def box_direction(memory):
         """The L-BFGS-B direction from ``x`` (on the CPU in float64), back on the device of ``x``."""
         assert isinstance(mem, LimitedMemory)  # bounds need the stored pairs; bfgs has no bounds
-        s_h, y_h = (
-            [transfer(v, "cpu", torch.float64) for v in vs] if memory else []
-            for vs in (mem._steps, mem._gradient_changes)
-        )
+        s_h, y_h = mem.host_pairs() if memory else ([], [])
         d_h = bounded_direction(
             transfer(x, "cpu", torch.float64), transfer(g, "cpu", torch.float64), lb_h, ub_h, s_h, y_h
         )
