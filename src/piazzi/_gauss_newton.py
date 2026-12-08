@@ -559,20 +559,23 @@ def gauss_newton(
     pred_first, first_x, first_unmoved, gn_checked, gn_pred = math.inf, None, None, None, None
     aux_new, mc_new = aux, mc
     f_val = f.item()  # the loss of the current point, read once: kept until the point changes
+    checked = None  # the model last checked: a rejected trial or a failed solve leaves mc unchanged
+    tolerance = None
     for it in range(max_iter):
         f_start = f
-        if not mc._is_finite():
-            return result(it, False, "gradient or curvature is not finite")
-        g_max = gc.abs().max().item()
-        if g_max == 0:  # stationary, and H may be singular (e.g. J = 0)
-            return result(it, True, "gradient is zero")
-        if gradient_small(gtol, g_max):
-            return result(it, True, "gradient below gtol")
-        tolerance = None
-        if inexact_linear:
-            if initial_gradient is None:
-                initial_gradient = g_max
-            tolerance = MAX_FORCING_TOLERANCE * math.sqrt(min(g_max / initial_gradient, 1.0))
+        if mc is not checked:
+            checked = mc
+            if not mc._is_finite():
+                return result(it, False, "gradient or curvature is not finite")
+            g_max = gc.abs().max().item()
+            if g_max == 0:  # stationary, and H may be singular (e.g. J = 0)
+                return result(it, True, "gradient is zero")
+            if gradient_small(gtol, g_max):
+                return result(it, True, "gradient below gtol")
+            if inexact_linear:
+                if initial_gradient is None:
+                    initial_gradient = g_max
+                tolerance = MAX_FORCING_TOLERANCE * math.sqrt(min(g_max / initial_gradient, 1.0))
         if method == "gn":
             try:
                 gn_step = solve(
