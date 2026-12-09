@@ -176,6 +176,39 @@ def test_float32_stops_at_nonzero_minimum():
     torch.testing.assert_close(result.x, expected, atol=1e-5, rtol=0)
 
 
+def _offset_residual(x, t, target):
+    return x[0] * torch.exp(-x[1] * t) + x[2] - target
+
+
+def _offset_jacobian(x, t, target):
+    decay = torch.exp(-x[1] * t)
+    return torch.stack((decay, -x[0] * t * decay, torch.ones_like(t)), dim=-1)
+
+
+def test_float32_noisy_fits_converge_where_levenberg_marquardt_does():
+    """At a float32 minimiser with nonzero residuals, rounding noise in the gradient keeps the Gauss-Newton step above
+    step_tol. Three of these 32 rows used to stop on "too many rejected steps in a row", unconverged at the minimiser,
+    where least_squares stops converged on its predicted decrease below rounding noise."""
+    gen = torch.Generator().manual_seed(0)
+    B = 32
+    t = torch.linspace(0, 4, 40)
+    params = torch.stack(
+        [1 + torch.rand(B, generator=gen), 0.5 + torch.rand(B, generator=gen), 0.1 * torch.rand(B, generator=gen)], -1
+    )
+    targets = params[:, :1] * torch.exp(-params[:, 1:2] * t) + params[:, 2:] + 0.05 * torch.randn(B, 40, generator=gen)
+    x0 = torch.tensor([1.0, 1.0, 0.0]).repeat(B, 1)
+    ts = t.expand_as(targets)
+    result = piazzi.least_squares_batched(_offset_residual, x0, jac=_offset_jacobian, args=(ts, targets))
+
+    scalar = [
+        piazzi.least_squares(lambda p, y=y: _offset_residual(p, t, y), x, jac=lambda p, y=y: _offset_jacobian(p, t, y))
+        for x, y in zip(x0, targets, strict=True)
+    ]
+    assert all(fit.converged for fit in scalar)
+    assert result.converged.all(), result.message
+    torch.testing.assert_close(result.fun, torch.stack([fit.fun for fit in scalar]), rtol=1e-5, atol=0)
+
+
 def test_trial_with_invalid_jacobian_does_not_replace_checked_point():
     targets = torch.tensor([[0.25], [2.0]])
     result = piazzi.least_squares_batched(

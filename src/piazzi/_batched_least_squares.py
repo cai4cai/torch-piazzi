@@ -154,8 +154,13 @@ def least_squares_batched(
     evaluated again. Only strictly decreasing, finite trials with finite models are accepted.
 
     A row converges at a zero gradient, on ``gtol``, when the damped and lightly ridged
-    Gauss-Newton steps both meet the step tolerance, or when a stalled trial has both
-    negligible loss change and an independently checked Gauss-Newton step. ``ftol``
+    Gauss-Newton steps both meet the step tolerance, or (``"at working precision"``) when a
+    rejected trial leaves the loss within its rounding noise ``8 * eps * |loss|`` and the
+    lightly ridged Gauss-Newton step from the current point is a descent step that either
+    predicts a decrease below that noise or moves no entry by more than 64 units in the last
+    place of its scale. As in :func:`piazzi.levenberg_marquardt`, that step need not meet
+    ``step_tol``: in float32, rounding noise in the gradient keeps it above ``step_tol`` at
+    the minimiser of a problem with nonzero residuals. ``ftol``
     only applies after an accepted, lightly damped, uncapped step. Non-finite starting
     points or models, too many rejections, the iteration limit and a callback stop all
     report non-convergence for the affected rows.
@@ -375,7 +380,7 @@ def least_squares_batched(
             entry_scale = p.abs().clamp(min=math.sqrt(eps) * p.abs().amax(dim=-1, keepdim=True))
             resolved = ((p + gn_move - p).abs() <= RESOLUTION_ULPS * eps * entry_scale).all(dim=-1)
             below_noise = (gn_pred <= transfer(noise[check], solve_device, solve_dtype)).to(x.device)
-            stalled = resolved | (short(gn_move, p) & below_noise)
+            stalled = resolved | below_noise
             close = torch.where(accepted[check], short(gn_move, p), stalled) & descent.to(x.device)
             status[rows[check][close]] = torch.where(accepted[check][close], _Stop.SHORT_STEP, _Stop.WORKING_PRECISION)
 
