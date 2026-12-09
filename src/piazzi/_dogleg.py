@@ -29,7 +29,7 @@ from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._progress import with_progress
-from ._sparse import all_finite, diagonal, entries, is_sparse, matvec
+from ._sparse import all_finite, entries, is_sparse, matvec
 
 __all__ = ["dogleg"]
 
@@ -43,28 +43,32 @@ MAX_DISTANCE_MU = 1e-3
 BOX_RADIUS_HIT = 0.9
 
 
-def _pin(H: torch.Tensor, g: torch.Tensor, free: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """``H`` and ``g`` with the coordinates that are not free pinned: a zero step along them, at full size.
+def _pin(
+    H: torch.Tensor, g: torch.Tensor, free: torch.Tensor, diag: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``H``, ``g`` and ``diag(H)`` with the coordinates that are not free pinned: a zero step along them, at full size.
 
     Their rows and columns of ``H`` are zero but for a diagonal entry, and their entries of ``g`` are zero, so every
     step leaves them where they are. Removing them instead would change the layout that a structured linear solver
     relies on (the eliminated blocks of :func:`piazzi.schur_solver`). The diagonal entry is the largest free one, so
     that the floors and means relative to ``diag(H)`` are those of the free coordinates. A sparse ``H`` stays sparse.
+    ``diag`` is ``diag(H)``, as the model caches it; the pinned diagonal is made from it, without a pass over ``H``.
     """
     pinned = ~free
-    free_diag = diagonal(H)[free].abs()
+    free_diag = diag[free].abs()
     pin = free_diag.max().item() if free_diag.numel() else 1.0
     pin = pin if pin > 0 else 1.0
     g = torch.where(pinned, torch.zeros_like(g), g)
+    pinned_diag = torch.where(pinned, torch.full_like(diag, pin), diag)
     if not is_sparse(H):
         keep = (free[:, None] & free[None, :]).to(H.dtype)
-        return H * keep + torch.diag(pinned.to(H.dtype) * pin), g
+        return H * keep + torch.diag(pinned.to(H.dtype) * pin), g, pinned_diag
     rows, cols, values = entries(H)
     keep = free[rows] & free[cols]
     where = pinned.nonzero().reshape(-1)
     indices = torch.cat((torch.stack((rows[keep], cols[keep])), torch.stack((where, where))), dim=1)
     values = torch.cat((values[keep], values.new_full((where.numel(),), pin)))
-    return torch.sparse_coo_tensor(indices, values, H.shape, check_invariants=False).coalesce(), g
+    return torch.sparse_coo_tensor(indices, values, H.shape, check_invariants=False).coalesce(), g, pinned_diag
 
 
 def _bound_stride(start, direction, lower, upper):
@@ -427,14 +431,12 @@ def dogleg(
             point = xv.reshape(shape)
             out = system(point.clone() if box else point)
         counts["sys"] += 1
-        # _from_system_output copies: a system may write into the same output buffers at every call, and
-        # the solver keeps g and H of the current point while it evaluates trial points.
-        m = LocalQuadraticModel._from_system_output(out, has_aux)
+        # A tuple's g and H are copied, once, on the solve side: a system may write into the same output buffers at
+        # every call, and the solver keeps g and H of the current point while it evaluates trial points.
+        m = LocalQuadraticModel._from_system_output(out, has_aux, copy=False)
         m._require_h("dogleg")
         m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
-        # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
-        # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
-        return m.loss, m.aux, m._to(solve_device, solve_dtype)
+        return m.loss, m.aux, m._to(solve_device, solve_dtype, copy=not isinstance(out, LocalQuadraticModel))
 
     def eval_trial(xv):
         """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known.
@@ -509,11 +511,12 @@ def dogleg(
             self.mc = mc  # the unpinned model: its products are those of hess_scaled
             product = mc.matvec  # through the cached CSR copy of H
             if free is not None:  # box mode: the active and fixed coordinates do not move
-                Hc, gc = _pin(Hc, gc, free)
+                Hc, gc, pinned_diag = _pin(Hc, gc, free, mc.diag())
                 mc = LocalQuadraticModel(mc.loss, gc, Hc, mc.aux)
                 # The pinned H is used for two products only: not worth a CSR copy of its own for each linearisation.
                 product = lambda v: matvec(Hc, v)  # noqa: E731
-            diag = diagonal(Hc)
+                mc._cache["diag"] = pinned_diag  # what mc.diag() would compute, by another pass over Hc
+            diag = mc.diag()  # in box mode, of the pinned model
             magnitude = diag.abs()
             floor = max(1e-12 * magnitude.max().item(), torch.finfo(gc.dtype).tiny)
             # The ridge is relative to each diagonal entry, as in Ceres (mu * diag(J^T J)), whatever the shape of the

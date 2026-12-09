@@ -38,7 +38,9 @@ __all__ = [
 #: Signature of a linear solver for :func:`piazzi.gauss_newton`: ``solver(model, damping) -> d``
 #: solves ``(H + diag(damping)) d = -g`` for the :class:`~piazzi.LocalQuadraticModel` ``model``
 #: (``model.H`` of shape ``(n, n)``, dense or sparse COO or CSR, and ``model.g`` of shape
-#: ``(n,)``), with ``damping`` and ``d`` of shape ``(n,)``.
+#: ``(n,)``), with ``damping`` and ``d`` of shape ``(n,)``. The solver must not modify ``model`` or
+#: ``damping``: the nonlinear solver reads both again after the solve (to judge the step, and to test
+#: whether the damping is light).
 LinearSolver = Callable[["LocalQuadraticModel", torch.Tensor], torch.Tensor]
 
 

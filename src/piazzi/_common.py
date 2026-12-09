@@ -222,6 +222,19 @@ def transfer(t: torch.Tensor, device, dtype: torch.dtype) -> torch.Tensor:
     return t.to(device).to(dtype)
 
 
+def host_scalars(*values: torch.Tensor) -> list[float]:
+    """Read scalar diagnostics with a single synchronisation on an accelerator."""
+    return [v.item() for v in values] if values[0].device.type == "cpu" else stacked_scalars(values)
+
+
+def stacked_scalars(values: tuple[torch.Tensor, ...]) -> list[float]:
+    """The values, of one entry each, read together: the read of :func:`host_scalars` on an accelerator.
+
+    Each is made 0-d first, as ``.item()`` would read it: a loss of shape ``(1,)`` stacks with a 0-d slope.
+    """
+    return torch.stack([v.reshape(()) for v in values]).tolist()
+
+
 # How many units in the last place an entry of x may change by and still count as unmoved.
 # Tuned on a float32 benchmark (Rosenbrock from random starts, SE(3) registration with data
 # perturbed by an ulp, robust and far-off exponential fits, scaled objectives, runs capped by

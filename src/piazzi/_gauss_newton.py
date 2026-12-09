@@ -328,14 +328,12 @@ def gauss_newton(
         with torch.no_grad():
             out = system(xv.reshape(shape))
         counts["sys"] += 1
-        # _from_system_output copies: a system may write into the same output buffers at every call, and
-        # the solver keeps g and H of the current point while it evaluates trial points.
-        m = LocalQuadraticModel._from_system_output(out, has_aux)
+        # A tuple's g and H are copied, once, on the solve side: a system may write into the same output buffers at
+        # every call, and the solver keeps g and H of the current point while it evaluates trial points.
+        m = LocalQuadraticModel._from_system_output(out, has_aux, copy=False)
         if not needs_jacobian:
             m = m._as_normal()  # formed in the objective's dtype, as the system used to
-        # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
-        # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
-        return m.loss, m.aux, m._to(solve_device, solve_dtype)
+        return m.loss, m.aux, m._to(solve_device, solve_dtype, copy=not isinstance(out, LocalQuadraticModel))
 
     def eval_trial(xv):
         """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known.
@@ -468,12 +466,10 @@ def gauss_newton(
         return d is not None and unmoved(manifold, x, retract(manifold, x, transfer(d, x.device, x.dtype)))
 
     def solve(mc, lam, current=False, tolerance=None, *, cap_step=True):
-        d = mc._solve(
-            damping_vector(mc, lam, current),
-            linear_solver,
-            report_iterations=count_linear,
-            tolerance=tolerance,
-        )
+        return solve_damped(mc, damping_vector(mc, lam, current), tolerance, cap_step=cap_step)
+
+    def solve_damped(mc, damp, tolerance=None, *, cap_step=True):
+        d = mc._solve(damp, linear_solver, report_iterations=count_linear, tolerance=tolerance)
         return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12)) if cap_step else d
 
     tracker: NonmonotoneTracker | None = None
@@ -559,20 +555,23 @@ def gauss_newton(
     pred_first, first_x, first_unmoved, gn_checked, gn_pred = math.inf, None, None, None, None
     aux_new, mc_new = aux, mc
     f_val = f.item()  # the loss of the current point, read once: kept until the point changes
+    checked = None  # the model last checked: a rejected trial or a failed solve leaves mc unchanged
+    tolerance = None
     for it in range(max_iter):
         f_start = f
-        if not mc._is_finite():
-            return result(it, False, "gradient or curvature is not finite")
-        g_max = gc.abs().max().item()
-        if g_max == 0:  # stationary, and H may be singular (e.g. J = 0)
-            return result(it, True, "gradient is zero")
-        if gradient_small(gtol, g_max):
-            return result(it, True, "gradient below gtol")
-        tolerance = None
-        if inexact_linear:
-            if initial_gradient is None:
-                initial_gradient = g_max
-            tolerance = MAX_FORCING_TOLERANCE * math.sqrt(min(g_max / initial_gradient, 1.0))
+        if mc is not checked:
+            checked = mc
+            if not mc._is_finite():
+                return result(it, False, "gradient or curvature is not finite")
+            g_max = gc.abs().max().item()
+            if g_max == 0:  # stationary, and H may be singular (e.g. J = 0)
+                return result(it, True, "gradient is zero")
+            if gradient_small(gtol, g_max):
+                return result(it, True, "gradient below gtol")
+            if inexact_linear:
+                if initial_gradient is None:
+                    initial_gradient = g_max
+                tolerance = MAX_FORCING_TOLERANCE * math.sqrt(min(g_max / initial_gradient, 1.0))
         if method == "gn":
             try:
                 gn_step = solve(
@@ -665,7 +664,8 @@ def gauss_newton(
             continue
         # Levenberg-Marquardt.
         try:
-            d = solve(mc, lam, tolerance=tolerance)
+            damp = damping_vector(mc, lam)
+            d = solve_damped(mc, damp, tolerance)
         except LINALG_ERROR:
             if notify(it, f_start, False):
                 return result(it + 1, False, "stopped by callback")
@@ -676,12 +676,6 @@ def gauss_newton(
             floor_ratio = max(floor_ratio, next_lam / max(curvature_unit(mc), solve_info.tiny))
             lam, nu = next_lam, nu * 2.0
             continue
-        # With light damping (at most 1e-3 of the curvature on every coordinate), the damped step
-        # is already the Gauss-Newton step to within 0.1 %: no separate Gauss-Newton solve needed.
-        # Without the diagonal of H there is no per-coordinate curvature to compare with: never "lightly damped".
-        lightly_damped = (
-            not inexact_linear and mc.has_diag and bool((damping_vector(mc, lam) <= 1e-3 * mc.diag().abs()).all())
-        )
         pred = predicted_decrease(mc, d)
         if rejections == 0:
             # The prediction of the first trial from this point: rejections raise lam and shrink
@@ -724,6 +718,10 @@ def gauss_newton(
                 # Gauss-Newton step from the same point (one extra solve, no evaluation, unless
                 # the damping is light) is what estimates the distance to the minimiser. Without
                 # a Gauss-Newton descent step there is no such estimate, and no convergence.
+                # With light damping (at most 1e-3 of the curvature on every coordinate), the damped step
+                # is already the Gauss-Newton step to within 0.1 %: no separate Gauss-Newton solve needed.
+                # Without the diagonal of H there is no per-coordinate curvature to compare with: never lightly damped.
+                lightly_damped = not inexact_linear and mc.has_diag and bool((damp <= 1e-3 * mc.diag().abs()).all())
                 d_gn = descent_or_none(gc, d) if lightly_damped else gauss_newton_step(mc)
                 converged = d_gn is not None and short(d_gn, x)
             ftol_hit = function_change_small(ftol, f_val, fn)

@@ -507,11 +507,11 @@ def test_huge_finite_bounds(bound, tr_solver):
 
 def test_default_radius_follows_the_marquardt_scaling():
     """SciPy's initial radius is |x0 * scale_inv / sqrt(v)| with scale_inv the column norms: here sqrt(1e6)."""
-    x, g, H = t(1.0, 2.0), t(1.0, -1.0), torch.diag(t(1e6, 4.0))
+    x, mc = t(1.0, 2.0), piazzi.LocalQuadraticModel(t(0.0)[0], t(1.0, -1.0), torch.diag(t(1e6, 4.0)))
     inf = t(-INF, -INF), t(INF, INF)
-    assert _default_radius(x, g, H, *inf, "identity") == pytest.approx(math.sqrt(5.0))
-    assert _default_radius(x, g, H, *inf, "marquardt") == pytest.approx(math.sqrt(1e6 + 16.0))
-    assert _default_radius(t(0.0, 0.0), g, H, *inf, "marquardt") == 1.0
+    assert _default_radius(x, mc, *inf, "identity") == pytest.approx(math.sqrt(5.0))
+    assert _default_radius(x, mc, *inf, "marquardt") == pytest.approx(math.sqrt(1e6 + 16.0))
+    assert _default_radius(t(0.0, 0.0), mc, *inf, "marquardt") == 1.0
 
 
 def test_a_singular_h_in_the_subspace_solver_does_not_crash():

@@ -39,7 +39,7 @@ from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._progress import with_progress
-from ._sparse import all_finite, diagonal, is_sparse
+from ._sparse import all_finite, is_sparse
 
 __all__ = ["trf"]
 
@@ -118,19 +118,22 @@ def _make_strictly_feasible(x, lb, ub, rstep=0.0):
     return xc.to(dev)
 
 
-def _scale_inverse(H, damping, previous=None):
-    """Inverse variable scale: 1, or with Marquardt damping the column norms ``sqrt(diag H)`` (the largest seen)."""
+def _scale_inverse(mc, damping, previous=None):
+    """Inverse variable scale: 1, or with Marquardt damping the column norms ``sqrt(diag H)`` (the largest seen).
+
+    The diagonal is the one ``mc`` caches, and is only read with Marquardt damping.
+    """
     if damping == "identity":
-        return torch.ones(H.shape[0], dtype=H.dtype, device=H.device)
-    norms = diagonal(H).clamp(min=0).sqrt()
+        return torch.ones_like(mc.g)
+    norms = mc.diag().clamp(min=0).sqrt()
     norms[norms == 0] = 1.0
     return norms if previous is None else torch.maximum(previous, norms)
 
 
-def _default_radius(x, g, H, lb, ub, damping):
+def _default_radius(x, mc, lb, ub, damping):
     """SciPy's initial radius: the norm of ``x`` in the scaled variables, or 1 if that is 0."""
-    v, dv = _cl_scaling(x, g, lb, ub)
-    scale_inv = _scale_inverse(H, damping)
+    v, dv = _cl_scaling(x, mc.g, lb, ub)
+    scale_inv = _scale_inverse(mc, damping)
     v[dv != 0] *= scale_inv[dv != 0]
     return (x * scale_inv / v.sqrt()).norm().item() or 1.0
 
@@ -391,14 +394,12 @@ def trf(
         with torch.no_grad():
             out = system(point(xv))
         counts["sys"] += 1
-        # _from_system_output copies: a system may write into the same output buffers at every call, and
-        # the solver keeps g and H of the current point while it evaluates trial points.
-        m = LocalQuadraticModel._from_system_output(out, has_aux)
+        # A tuple's g and H are copied, once, on the solve side: a system may write into the same output buffers at
+        # every call, and the solver keeps g and H of the current point while it evaluates trial points.
+        m = LocalQuadraticModel._from_system_output(out, has_aux, copy=False)
         m._require_h("trf")
         m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
-        # On the solve device, in the solve dtype, at once: the copy on the objective's side is not kept
-        # (when nothing needs casting, ``to`` shares the tensors, so there is a single copy of H).
-        return m.loss, m.aux, m._to(solve_device, solve_dtype)
+        return m.loss, m.aux, m._to(solve_device, solve_dtype, copy=not isinstance(out, LocalQuadraticModel))
 
     def eval_trial(xv):
         """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known.
@@ -469,7 +470,7 @@ def trf(
             self.mc = mc
             v, dv = _cl_scaling(x_h, gc, lb_h, ub_h)
             self.g_norm = (gc * v).abs().max().item()
-            scale_inv = _scale_inverse(Hc, damping, scale_inv_state[0])
+            scale_inv = _scale_inverse(mc, damping, scale_inv_state[0])
             scale_inv_state[0] = scale_inv
             scale = 1.0 / scale_inv
             v_s = v.clone()
@@ -493,7 +494,7 @@ def trf(
                     self.gn_h = -self.V @ (self.gt / self.lam)
                     self.distance = self.d * self.gn_h
             else:
-                bh_diag = self.d**2 * diagonal(Hc) + self.diag_h
+                bh_diag = self.d**2 * mc.diag() + self.diag_h
                 unit = max(bh_diag.mean().item(), torch.finfo(gc.dtype).tiny)
                 reg = self._reg_term(radius)
                 # A singular H (and no regularisation) makes the linear solve fail, or return a step that is
@@ -599,16 +600,16 @@ def trf(
         return result(0, False, "objective is not finite at x0")
     if mc.g.numel() == 0:
         return result(0, True, "no free parameters")
-    gc, Hc = mc.g, mc.H
     if tr_solver == "exact" and mc._is_sparse:  # the layout is only known once the system has been evaluated
         raise ValueError("tr_solver='exact' needs a dense H; use tr_solver='subspace' for a sparse one")
-    tangent_origin = torch.zeros_like(gc) if manifold is not None else None
+    tangent_origin = torch.zeros_like(mc.g) if manifold is not None else None
     if tangent_origin is None:
         x_h, lb_h, ub_h = host(x), host(lb), host(ub)
     else:
         x_h = tangent_origin
         lb_h, ub_h = torch.full_like(x_h, -math.inf), torch.full_like(x_h, math.inf)
-    radius = initial_radius if initial_radius is not None else _default_radius(x_h, gc, Hc, lb_h, ub_h, damping)
+    lb_cpu, ub_cpu = lb.cpu(), ub.cpu()  # _make_strictly_feasible works on the CPU, at every trial
+    radius = initial_radius if initial_radius is not None else _default_radius(x_h, mc, lb_h, ub_h, damping)
     radius0 = radius
     new_model, rejections = True, 0
     model: Model | None = None
@@ -619,9 +620,8 @@ def trf(
     f_val = f.item()  # the loss of the current point, read once: kept until the point changes
     for it in range(max_iter):
         f_start = f
-        x_h = host(x) if tangent_origin is None else tangent_origin
         if new_model:
-            # Checks the H read into Hc above (mc caches it), not J: J^T J can overflow where J is finite.
+            # Checks H (eval_sys formed it, and mc keeps it), not J: J^T J can overflow where J is finite.
             if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
             model, gn_unmoved, new_model = Model(mc, x_h, radius), None, False
@@ -634,7 +634,7 @@ def trf(
         step_h_norm = step_h.norm().item()
         x_new = retract(manifold, x, transfer(step, x.device, x.dtype))
         if bounds is not None:
-            x_new = _make_strictly_feasible(x_new, lb, ub)
+            x_new = _make_strictly_feasible(x_new, lb_cpu, ub_cpu)
         moved = not torch.equal(x_new, x)
         repeated = rejected is not None and torch.equal(x_new, rejected[0])
         if not moved:
@@ -695,8 +695,8 @@ def trf(
             )
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux, f_val = x_new, f_new, aux_new, f_next
+            x_h = host(x) if tangent_origin is None else tangent_origin
             mc = mc_new
-            gc, Hc = mc.g, mc.H
             new_model, rejections, rejected = True, 0, None
             stop = notify(it, f_start, True)
             if converged:

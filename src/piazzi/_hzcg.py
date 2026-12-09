@@ -18,6 +18,7 @@ from ._common import (
     detach_tree,
     function_change_small,
     gradient_small,
+    host_scalars,
     relative_step_small,
     retract,
     split_aux,
@@ -38,11 +39,6 @@ GRADIENT_ROUNDOFF_EPS = 4.0
 CYCLE_MEMORY = 8
 
 
-def _host_scalars(*values: torch.Tensor) -> list[float]:
-    """Read scalar diagnostics with a single synchronisation on an accelerator."""
-    return [v.item() for v in values] if values[0].device.type == "cpu" else torch.stack(values).tolist()
-
-
 def _direction(g: torch.Tensor, g_new: torch.Tensor, d: torch.Tensor, eta: float) -> tuple[torch.Tensor, bool]:
     """The safeguarded Hager-Zhang direction, or steepest descent after a degenerate update.
 
@@ -50,7 +46,7 @@ def _direction(g: torch.Tensor, g_new: torch.Tensor, d: torch.Tensor, eta: float
     coefficient with the factor 2, rather than the later limited-memory generalisation.
     """
     y = g_new - g
-    dy, d_norm, y_norm, g_norm, yg, yy, dg = _host_scalars(
+    dy, d_norm, y_norm, g_norm, yg, yy, dg = host_scalars(
         torch.dot(d, y),
         torch.linalg.vector_norm(d),
         torch.linalg.vector_norm(y),
@@ -70,7 +66,7 @@ def _direction(g: torch.Tensor, g_new: torch.Tensor, d: torch.Tensor, eta: float
     if not math.isfinite(beta):
         return -g_new, False
     candidate = -g_new + beta * d
-    slope, g_new_norm, candidate_norm = _host_scalars(
+    slope, g_new_norm, candidate_norm = host_scalars(
         torch.dot(g_new, candidate), torch.linalg.vector_norm(g_new), torch.linalg.vector_norm(candidate)
     )
     scale = g_new_norm * candidate_norm
@@ -323,7 +319,7 @@ def hzcg(
     d, conjugate, length = -g, False, initial_length()
     for it in range(max_iter):
         f_start, x_start = f, x
-        slope, d_max = _host_scalars(torch.dot(g, d), d.abs().max())
+        slope, d_max = host_scalars(torch.dot(g, d), d.abs().max())
         if not math.isfinite(slope) or slope >= 0:
             stop = notify(it, f_start, False)
             return result(it + 1, False, "stopped by callback" if stop else "no finite descent direction")
@@ -340,7 +336,7 @@ def hzcg(
             x_new, f_new, aux_new, g_new, length, _, _, ok = trial
             if ok:
                 new_key = x_new.detach().cpu()
-                f_new_val, g_new_max = _host_scalars(f_new, g_new.abs().max())
+                f_new_val, g_new_max = host_scalars(f_new, g_new.abs().max())
                 if not torch.equal(new_key, cache[0][0]) and math.isfinite(f_new_val) and math.isfinite(g_new_max):
                     next_point = x_new, f_new, aux_new, g_new, new_key, f_new_val, g_new_max
         if next_point is None:

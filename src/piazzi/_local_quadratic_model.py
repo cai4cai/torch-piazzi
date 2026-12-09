@@ -197,8 +197,9 @@ class LocalQuadraticModel:
     def from_normal(cls, loss: torch.Tensor, g: torch.Tensor, H: torch.Tensor, aux: Any = None) -> LocalQuadraticModel:
         """Make the model of pre-assembled normal equations, keeping its own copy of the data.
 
-        The copies are detached: a ``system`` may write into the same output buffers at every call,
-        while a solver keeps the model of the current point as it evaluates trial points.
+        The copies (of ``loss``, ``g``, ``H`` and the tensors of ``aux``) are detached: a ``system`` may write into
+        the same output buffers at every call, while a solver keeps the model of the current point as it evaluates
+        trial points.
 
         Args:
             loss (Tensor): the loss, a scalar tensor.
@@ -209,7 +210,8 @@ class LocalQuadraticModel:
         Returns:
             LocalQuadraticModel: the model, with ``g`` flattened to ``(n,)``.
         """
-        return cls(loss.detach(), g.detach().reshape(-1).clone(), H.detach().clone(), detach_tree(aux))
+        g, H = g.detach().reshape(-1).clone(), H.detach().clone()
+        return cls(loss.detach().clone(), g, H, detach_tree(aux, clone=True))
 
     @classmethod
     def _from_system_output(cls, out: Any, has_aux: bool, copy: bool = True) -> LocalQuadraticModel:
@@ -217,7 +219,8 @@ class LocalQuadraticModel:
 
         A returned model owns its tensors (see the class docstring): only detached views are taken, no
         copy. The tuple ``(loss, g, H[, aux])`` goes through :meth:`from_normal`, which copies, unless ``copy`` is
-        false (for a caller that makes new tensors from it at once).
+        false (for a caller that makes new tensors of ``g`` and ``H`` at once): then only ``loss`` and ``aux``, which
+        a caller keeps as they are, are copied.
         """
         if isinstance(out, LocalQuadraticModel):
             aux = detach_tree(out.aux) if has_aux else None
@@ -233,20 +236,26 @@ class LocalQuadraticModel:
         else:
             (loss, g, H), aux = out, None
         if not copy:
-            return cls(loss.detach(), g.detach().reshape(-1), H.detach(), detach_tree(aux))
+            return cls(loss.detach().clone(), g.detach().reshape(-1), H.detach(), detach_tree(aux, clone=True))
         return cls.from_normal(loss, g, H, aux)
 
-    def _to(self, device: str | torch.device, dtype: torch.dtype) -> LocalQuadraticModel:
+    def _to(self, device: str | torch.device, dtype: torch.dtype, copy: bool = False) -> LocalQuadraticModel:
         """The model on ``device`` in ``dtype`` (``g`` and ``H``; ``loss`` and ``aux`` stay where they are).
 
         Casts on the side that supports the wider dtype, so that nothing is ever created in float64
         on a device without it (MPS). Returns a model sharing the tensors that need no change. The products of a
         matrix-free model keep running where the user's function does, the vectors crossing to it and back.
+        With ``copy``, ``g`` and ``H`` are always new tensors: a cast or a move makes one, else they are cloned.
         """
+
+        def move(t):
+            moved = transfer(t, device, dtype)
+            return moved.clone() if copy and moved is t else moved
+
         model = LocalQuadraticModel(
             self.loss,
-            transfer(self.g, device, dtype),
-            None if self._H is None else transfer(self._H, device, dtype),
+            move(self.g),
+            None if self._H is None else move(self._H),
             self.aux,
         )
         if self.J is not None and self.r is not None:
