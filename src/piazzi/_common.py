@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import sys
 import warnings
 from collections.abc import Callable
@@ -285,6 +286,25 @@ def check_tolerances(ftol: float, gtol: float, xtol: float) -> None:
 def function_change_small(ftol: float, f_old: float, f_new: float) -> bool:
     """Whether ``|f_old - f_new| <= ftol * max(|f_old|, |f_new|, tiny)``; never for ``ftol = 0``."""
     return ftol > 0 and abs(f_old - f_new) <= ftol * max(abs(f_old), abs(f_new), sys.float_info.min)
+
+
+def rounding_noise(value: float, dtype: torch.dtype) -> float:
+    """The rounding noise of a loss ``value`` computed in ``dtype``: ``8 * eps * abs(value)``.
+
+    Two evaluations of the same loss on different code paths, or at points that rounding cannot tell apart, may differ
+    by this much; the solvers treat a change of the loss within it as no change.
+    """
+    return 8 * torch.finfo(dtype).eps * abs(value)
+
+
+def below_noise(pred: float, f_new: float, f_val: float, dtype: torch.dtype) -> bool:
+    """Whether a model predicts less than the rounding noise of ``f_val`` and the loss did not measurably rise.
+
+    ``pred`` is the predicted decrease, ``f_new`` the loss at the trial point and ``f_val`` the current one. A failed
+    trial for which this holds says that the current point is a minimiser to working precision.
+    """
+    noise = rounding_noise(f_val, dtype)
+    return pred <= noise and math.isfinite(f_new) and f_new <= f_val + noise
 
 
 def gradient_small(gtol: float, g_max: float) -> bool:

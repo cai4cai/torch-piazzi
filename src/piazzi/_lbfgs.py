@@ -20,11 +20,12 @@ from ._common import (
     gradient_small,
     relative_step_small,
     retract,
+    rounding_noise,
     split_aux,
     transfer,
     within,
 )
-from ._lbfgsb import bounded_direction, parse_bounds, projected_gradient_norm, step_in_box
+from ._lbfgsb import bounded_direction, parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
 from ._line_search import (
     NonmonotoneTracker,
     armijo_search,
@@ -49,17 +50,6 @@ NEAR_ULPS = 16 * RESOLUTION_ULPS
 # pair is taken as rounding noise and skipped. Noise-made pairs at a float32 noise floor measured 3 to 5 % of
 # the bound, sound pairs 70 % and more; 0.25 skipped sound pairs on the NIST benchmark.
 NOISY_CURVATURE = 0.1
-
-
-def feasible_step(x: torch.Tensor, d: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> float:
-    """The largest ``t`` with ``lb <= x + t d <= ub`` (``inf`` if ``d`` never reaches a bound)."""
-    up, down = d > 0, d < 0
-    t = math.inf
-    if bool(up.any()):
-        t = min(t, ((ub - x) / d)[up].min().item())
-    if bool(down.any()):
-        t = min(t, ((lb - x) / d)[down].min().item())
-    return max(t, 0.0)
 
 
 class LimitedMemory:
@@ -368,7 +358,7 @@ def quasi_newton(
         # The extrapolating searches need the cap: they may not step past max_step or (after the first
         # iteration in L-BFGS-B) past the box along d.
         if bounded and it > 0 and not backtracking:
-            t_cap = min(t_cap, feasible_step(x, d if scale is None else scale * d, lb, ub))
+            t_cap = min(t_cap, max(step_to_bound(x, d if scale is None else scale * d, lb, ub)[0], 0.0))
         pred, step0 = -t * gtd, t * d_max
         step0_small = step0 < step_tol or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, t * d)))
 
@@ -414,7 +404,7 @@ def quasi_newton(
             # moved x (within NEAR_ULPS) is the accepted-step rule below with the Armijo test lost to
             # rounding: near a zero residual the loss's noise is absolute, so a trial that leaves the
             # loss unchanged can miss a sufficient decrease smaller than an ulp of the loss (#131).
-            noise = 8 * torch.finfo(f.dtype).eps * abs(f_val)
+            noise = rounding_noise(f_val, f.dtype)
             verdict = None
             if first_unmoved:
                 verdict = "step below the resolution of x"
@@ -448,7 +438,7 @@ def quasi_newton(
             # An accepted step that does not change x: every further iteration would repeat it. That is a
             # stationary point to working precision when the model predicts no measurable decrease (a gradient of
             # rounding size, not exactly zero, at a minimiser).
-            at_noise = pred <= 8 * torch.finfo(f.dtype).eps * abs(f_val)
+            at_noise = pred <= rounding_noise(f_val, f.dtype)
             notify(it, f, False)
             if at_noise:
                 return mk_result(it + 1, True, "predicted decrease below rounding noise")
@@ -517,7 +507,7 @@ def quasi_newton(
                 decrease = f_start_value - f_value
                 if tracker is not None:
                     decrease = abs(decrease)
-                if step_small and decrease <= 8 * torch.finfo(f.dtype).eps * abs(f_start_value):
+                if step_small and decrease <= rounding_noise(f_start_value, f.dtype):
                     return mk_result(it + 1, True, "step below step_tol")
                 if function_change_small(ftol, f_start_value, f_value):
                     return mk_result(it + 1, True, "function change below ftol")

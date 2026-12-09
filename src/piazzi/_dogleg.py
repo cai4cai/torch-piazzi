@@ -16,17 +16,19 @@ from ._common import (
     Callback,
     IterationInfo,
     OptimizeResult,
+    below_noise,
     check_tolerances,
     check_x0,
     function_change_small,
     gradient_small,
     relative_step_small,
     retract,
+    rounding_noise,
     transfer,
     unmoved,
 )
-from ._lbfgsb import parse_bounds, projected_gradient_norm, step_in_box
-from ._line_search import backtrack, quadratic_step
+from ._lbfgsb import parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
+from ._line_search import CERES_SUFFICIENT_DECREASE, backtrack, ceres_step
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, coordinate_scale, rescales_vectors
@@ -43,13 +45,6 @@ MU_FACTOR = 10.0
 MAX_DISTANCE_MU = 1e-3
 # Expand a rectangular region only if the step used nearly all of its radius.
 BOX_RADIUS_HIT = 0.9
-# The projected Armijo line search of the bounded ellipsoid (Ceres: line_search_sufficient_function_decrease,
-# max_line_search_step_contraction and min_line_search_step_contraction): a trial step ``a`` that fails the sufficient
-# decrease is followed by one in [1e-3 a, 0.6 a], the minimiser of the quadratic through the loss and slope at 0 and
-# the loss at ``a``.
-LS_SUFFICIENT_DECREASE = 1e-4
-LS_MAX_CONTRACTION = 1e-3
-LS_MIN_CONTRACTION = 0.6
 
 
 def _pin(
@@ -81,11 +76,9 @@ def _pin(
 
 
 def _bound_stride(start, direction, lower, upper):
-    """The first nonnegative stride along a ray, and the faces that it reaches."""
-    limit = torch.where(direction > 0, upper, lower)
-    strides = torch.where(direction != 0, (limit - start) / direction, math.inf)
-    stride = max(0.0, strides.min().item())
-    return stride, strides == stride, limit
+    """The first nonnegative stride along a ray, the faces that it reaches, and their bounds."""
+    stride, faces = step_to_bound(start, direction, lower, upper)
+    return max(0.0, stride), faces, torch.where(direction > 0, upper, lower)
 
 
 def _box_step(g, gn, alpha, lower, upper):
@@ -120,17 +113,6 @@ class _Trial:
     f: torch.Tensor
     aux: object
     model: LocalQuadraticModel | None
-
-
-def _ceres_step(a, f0, slope, fa):
-    """The step that the projected line search tries after the step ``a`` failed, with loss ``fa``.
-
-    As Ceres's ``ArmijoLineSearch`` with quadratic interpolation: ``quadratic_step`` within ``[1e-3 a, 0.6 a]``, and
-    half of ``a`` when ``fa`` is not finite (Ceres's invalid sample).
-    """
-    if not math.isfinite(fa):
-        return 0.5 * a
-    return quadratic_step(a, fa, f0, slope, (LS_MAX_CONTRACTION, LS_MIN_CONTRACTION))
 
 
 def _traditional_step(gs, gns, alpha, radius):
@@ -543,12 +525,6 @@ def dogleg(
         """``t`` on the solve device in the solve dtype, where the box-mode step and its bounds are computed."""
         return transfer(t, solve_device, solve_dtype)
 
-    def noise(f_val):
-        return 8 * torch.finfo(f.dtype).eps * abs(f_val)
-
-    def below_noise(pred, f_new, f_val):
-        return pred <= noise(f_val) and math.isfinite(f_new) and f_new <= f_val + noise(f_val)
-
     def project(a, path_x, faces=None):
         """The trial point ``P(x + a s)``, its step on the solve side, and whether a bound cut it.
 
@@ -571,11 +547,9 @@ def dogleg(
         Coordinates already on a bound that the path points out of do not count: they stay clipped at every step.
         """
         assert box_state is not None  # the bounded ellipsoid has it
-        _, lower, upper = box_state
-        gap = torch.where(path > 0, upper, lower)
-        strides = torch.where((path != 0) & (gap != 0), gap / path, math.inf)
-        stride = strides.min().item()
-        return stride, (strides == stride).to(x.device)
+        _, lower, upper = box_state  # the gaps to the bounds: the step from 0
+        stride, faces = step_to_bound(torch.zeros_like(path), path, lower, upper, skip_zero_gaps=True)
+        return stride, faces.to(x.device)
 
     def projected_search(
         trial: _Trial, f_first: float, path_x: torch.Tensor, slope: float, to_bound: float, faces: torch.Tensor | None
@@ -591,14 +565,14 @@ def dogleg(
             # projected, so it keeps the direction of the dog-leg step, and the next iteration pins the bound if the
             # gradient points out of the box there. Ceres backtracks along the projected path alone, which from near
             # a bound creeps towards it: a tiny unprojected step at every iteration (MGH 18 with bounds).
-            return to_bound if 0 < to_bound < a else _ceres_step(a, f_val, slope, fa)
+            return to_bound if 0 < to_bound < a else ceres_step(a, f_val, slope, fa)
 
         def evaluate(a: float) -> float | None:
             x_a, s_a, clipped_a = project(a, path_x, faces if a == to_bound else None)
             pred_a = predicted_decrease(mc.g, mc.matvec, s_a)
             # Nothing left to measure: a change that the model puts below the rounding noise of the loss, or a point
             # that rounding does not tell apart from the last one or from x.
-            if abs(pred_a) <= noise(f_val) or torch.equal(x_a, trial.x) or torch.equal(x_a, x):
+            if abs(pred_a) <= rounding_noise(f_val, f.dtype) or torch.equal(x_a, trial.x) or torch.equal(x_a, x):
                 return None
             trial.x, trial.s, trial.clipped, trial.pred = x_a, s_a, clipped_a, pred_a
             trial.f, trial.aux, trial.model = eval_trial(x_a)
@@ -620,7 +594,7 @@ def dogleg(
 
     def armijo(f_new, a, slope):
         """Ceres's sufficient decrease along the projected path, and a strict decrease, which rounding can hide."""
-        return math.isfinite(f_new) and f_new < f_val and f_new <= f_val + LS_SUFFICIENT_DECREASE * a * slope
+        return math.isfinite(f_new) and f_new < f_val and f_new <= f_val + CERES_SUFFICIENT_DECREASE * a * slope
 
     def predicted_decrease(gc, product, d):
         return -(torch.dot(gc, d) + 0.5 * torch.dot(d, product(d))).item()
@@ -868,7 +842,7 @@ def dogleg(
             )
         rho = (f_val - fn) / max(pred, 1e-20)
         rho_radius = (f_val - fn) / max(pred_path, 1e-20) if projected else rho
-        small = s.abs().max().item() < step_tol and fn <= f_val + noise(f_val)
+        small = s.abs().max().item() < step_tol and fn <= f_val + rounding_noise(f_val, f.dtype)
         # No measurable decrease from a trial step below step_tol: no step at that scale can improve
         # the loss. This ends runs whose Gauss-Newton step is no distance estimate (a singular H at the
         # minimiser), where the trust region collapses instead. In the box, only a step that the radius limits shows the
@@ -879,7 +853,7 @@ def dogleg(
             and not clipped
             and small
             and math.isfinite(fn)
-            and pred <= noise(f_val)
+            and pred <= rounding_noise(f_val, f.dtype)
         )
         accept = moved and math.isfinite(fn) and (rho > min_gain or (pred <= 0 and fn <= f_val) or small)
         if bounded and accept:
@@ -891,7 +865,7 @@ def dogleg(
                 fn = f_new.item()
                 # The system computes the loss on another code path than value_fun: within the rounding noise it is
                 # the same decrease, and rejecting it would throw away the evaluation of the system.
-                accept = math.isfinite(fn) and fn <= f_val + noise(f_val)
+                accept = math.isfinite(fn) and fn <= f_val + rounding_noise(f_val, f.dtype)
         if first_trial == "auto" and rejections == 0:
             # Bet on the full system after a first trial that was accepted, else value-only.
             full_first = accept and a == 1.0
@@ -939,7 +913,7 @@ def dogleg(
                 # above the prediction shrinks the radius by up to 1000 rather than 2. Halving took more than the 20
                 # rejections allowed to come down from x = 3e-14 on r = x^2 + 5, where the Gauss-Newton model misses
                 # the curvature and every trial at the radius raised the loss measurably.
-                radius = _ceres_step(a, f_val, slope, fn) * step_norm
+                radius = ceres_step(a, f_val, slope, fn) * step_norm
             else:
                 radius *= 0.5
             rejections += 1
@@ -953,7 +927,7 @@ def dogleg(
                 if full_step is not None:
                     full_point = (x + transfer(to_ambient(full_step), x.device, x.dtype)).clamp(*limits)
                     full_pred = predicted_decrease(mc.g, mc.matvec, full_step)
-                    if unmoved(manifold, x, full_point) or below_noise(abs(full_pred), fn, f_val):
+                    if unmoved(manifold, x, full_point) or below_noise(abs(full_pred), fn, f_val, f.dtype):
                         return result(it + 1, True, "feasible dogleg step below working precision")
             if d_gn is not None and math.isfinite(fn):
                 if gn_unmoved is None:
@@ -961,7 +935,8 @@ def dogleg(
                     gn_unmoved = unmoved(manifold, x, gn_x)
                 if gn_unmoved:
                     return result(it + 1, True, "step below the resolution of x")
-                if below_noise(model.gn_pred, fn, f_val):
+                assert model.gn_pred is not None  # set with the Gauss-Newton step that d_gn is
+                if below_noise(model.gn_pred, fn, f_val, f.dtype):
                     return result(it + 1, True, "predicted decrease below rounding noise")
             if rejections >= max_rejections:
                 return result(it + 1, False, "too many rejected steps in a row")

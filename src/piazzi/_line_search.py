@@ -4,7 +4,8 @@ Provides:
 
 - :func:`cubic_interp`: cubic Hermite minimiser used by :func:`wolfe_search`.
 - :func:`backtrack` and :func:`quadratic_step`: the backtracking loop of the Armijo searches, here and in
-  :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`, and its quadratic interpolation.
+  :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`, and its quadratic interpolation; :func:`ceres_step`, the
+  interpolation of Ceres Solver's Armijo search, which the projected search of :func:`piazzi.dogleg` uses.
 - :func:`armijo_search`: cheap Armijo backtracking (one forward pass per rejected trial).
 - :func:`wolfe_search`: strong Wolfe bracketing and zoom with cubic interpolation.
 - :func:`hager_zhang_search`: the Hager-Zhang search of CG_DESCENT, with approximate Wolfe conditions.
@@ -31,7 +32,7 @@ from collections.abc import Callable
 
 import torch
 
-from ._common import detach_tree, host_scalars, unmoved, within
+from ._common import detach_tree, host_scalars, rounding_noise, unmoved, within
 
 __all__: list[str] = []  # private module; nothing exported directly
 
@@ -126,6 +127,24 @@ def quadratic_step(t: float, f_t: float, f0: float, slope: float, shrink: tuple[
     return min(max(t_q, shrink[0] * t), shrink[1] * t)
 
 
+# Ceres Solver's Armijo line search (line_search_sufficient_function_decrease, max_line_search_step_contraction and
+# min_line_search_step_contraction), which the projected search of piazzi.dogleg follows.
+CERES_SUFFICIENT_DECREASE = 1e-4
+CERES_MAX_CONTRACTION = 1e-3
+CERES_MIN_CONTRACTION = 0.6
+
+
+def ceres_step(t: float, f0: float, slope: float, f_t: float) -> float:
+    """The step after ``t`` failed with loss ``f_t``, as Ceres's ``ArmijoLineSearch`` with quadratic interpolation.
+
+    :func:`quadratic_step` within ``[1e-3 t, 0.6 t]``, and half of ``t`` when ``f_t`` is not finite (Ceres's invalid
+    sample). ``f0`` and ``slope`` are the loss and its derivative along the path at ``0``.
+    """
+    if not math.isfinite(f_t):
+        return 0.5 * t
+    return quadratic_step(t, f_t, f0, slope, (CERES_MAX_CONTRACTION, CERES_MIN_CONTRACTION))
+
+
 def backtrack(
     t: float,
     f_t: float,
@@ -191,7 +210,7 @@ class NonmonotoneTracker:
     def __init__(self, line_search: str, gll_memory: int, zh_eta: float, x, f, aux):
         self.recent = deque([f.item()], maxlen=gll_memory) if line_search == "gll" else None
         self.average, self.weight, self.eta = f.item(), 1.0, zh_eta
-        self.noise = 8 * torch.finfo(f.dtype).eps
+        self.dtype = f.dtype
         self.lowest = f.item()
         self.point = x.clone(), f.clone(), detach_tree(aux, clone=True)
 
@@ -217,7 +236,7 @@ class NonmonotoneTracker:
             self.weight = old + 1.0
             self.average = (old / self.weight) * self.average + fn / self.weight
         self.lowest = min(self.lowest, fn)
-        if fn <= self.lowest + self.noise * abs(self.lowest):
+        if fn <= self.lowest + rounding_noise(self.lowest, self.dtype):
             self.point = x.clone(), f.clone(), detach_tree(aux, clone=True)
 
 

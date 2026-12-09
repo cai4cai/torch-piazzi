@@ -55,6 +55,29 @@ def parse_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tens
     return lb, ub
 
 
+def step_to_bound(
+    x: torch.Tensor, d: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor, *, skip_zero_gaps: bool = False
+) -> tuple[float, torch.Tensor]:
+    """The step ``t`` at which ``x + t d`` first reaches a bound, and the entries that reach theirs there.
+
+    Each entry with ``d != 0`` reaches the bound it moves towards at ``(bound - x) / d``; ``t`` is the smallest of these
+    (``inf`` if ``d`` is zero), not clamped: it is negative for an ``x`` outside the box that moves away from it. With
+    ``skip_zero_gaps``, an entry already on the bound that it moves towards does not count, as one that stays clipped
+    at every step of a projected search. The bounded solvers share it: the step that L-BFGS-B may take inside the box,
+    and the faces that ``trf``'s reflection and dogleg's rectangular and projected steps reach.
+
+    Returns:
+        tuple: ``(t, faces)``, ``faces`` a boolean tensor of the shape of ``x``.
+    """
+    limit = torch.where(d > 0, ub, lb)
+    reach = d != 0
+    if skip_zero_gaps:
+        reach = reach & (limit != x)
+    strides = torch.where(reach, (limit - x) / d, math.inf)
+    t = strides.min().item()
+    return t, strides == t
+
+
 def step_in_box(
     x: torch.Tensor, step: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor, scale: torch.Tensor | None = None
 ) -> torch.Tensor:

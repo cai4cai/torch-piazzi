@@ -25,16 +25,19 @@ from ._common import (
     Callback,
     IterationInfo,
     OptimizeResult,
+    below_noise,
     check_tolerances,
     check_x0,
     function_change_small,
     gradient_small,
     relative_step_small,
     retract,
+    rounding_noise,
     transfer,
     unmoved,
 )
 from ._dogleg import _Subspace
+from ._lbfgsb import step_to_bound
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
@@ -58,15 +61,6 @@ def _cl_scaling(x, g, lb, ub):
     lower = (g > 0) & torch.isfinite(lb)
     v[lower], dv[lower] = (x - lb)[lower], 1.0
     return v, dv
-
-
-def _step_size_to_bound(x, s, lb, ub):
-    """The positive ``t`` at which ``x + t s`` first reaches a bound, and which entries hit it (sign of ``s``)."""
-    nonzero = s != 0
-    steps = torch.full_like(x, math.inf)
-    steps[nonzero] = torch.maximum((lb - x)[nonzero] / s[nonzero], (ub - x)[nonzero] / s[nonzero])
-    min_step = steps.min().item()
-    return min_step, (steps == min_step) * torch.sign(s)
 
 
 def _in_bounds(x, lb, ub):
@@ -421,12 +415,6 @@ def trf(
     def host(t):
         return transfer(t, solve_device, solve_dtype)
 
-    def noise(f_val):
-        return 8 * torch.finfo(f.dtype).eps * abs(f_val)
-
-    def below_noise(pred, f_new, f_val):
-        return pred <= noise(f_val) and math.isfinite(f_new) and f_new <= f_val + noise(f_val)
-
     def solve(mc, ridge):
         return mc._solve(ridge, linear_solver, report_iterations=count_linear)
 
@@ -558,14 +546,15 @@ def trf(
             if manifold is not None or _in_bounds(x_h + p, lb_h, ub_h):
                 return p, p_h, -self.value(p_h)
             theta, d = self.theta, self.d
-            p_stride, hits = _step_size_to_bound(x_h, p, lb_h, ub_h)
+            p_stride, faces = step_to_bound(x_h, p, lb_h, ub_h)
+            hits = faces * torch.sign(p)
             r_h = p_h.clone()
             r_h[hits != 0] *= -1
             r = d * r_h
             p, p_h = p * p_stride, p_h * p_stride  # restrict the step so that it hits the bound
             x_on_bound = x_h + p
             _, to_tr = _intersect_trust_region(p_h, r_h, radius)
-            to_bound, _ = _step_size_to_bound(x_on_bound, r, lb_h, ub_h)
+            to_bound, _ = step_to_bound(x_on_bound, r, lb_h, ub_h)
             r_stride = min(to_bound, to_tr)
             if r_stride > 0:
                 r_stride_l = (1 - theta) * p_stride / r_stride
@@ -584,7 +573,7 @@ def trf(
             ag_h = -self.g_h
             ag = d * ag_h
             to_tr = radius / ag_h.norm().item()
-            to_bound, _ = _step_size_to_bound(x_h, ag, lb_h, ub_h)
+            to_bound, _ = step_to_bound(x_h, ag, lb_h, ub_h)
             ag_stride = theta * to_bound if to_bound < to_tr else to_tr
             a, b, _ = self.quad_1d(ag_h)
             ag_stride, ag_value = _minimize_quadratic_1d(a, b, 0.0, ag_stride)
@@ -655,7 +644,7 @@ def trf(
             moved
             and not repeated
             and finite
-            and (fn < f_val or (pred <= 0 and fn <= f_val) or (short and fn <= f_val + noise(f_val)))
+            and (fn < f_val or (pred <= 0 and fn <= f_val) or (short and fn <= f_val + rounding_noise(f_val, f.dtype)))
         )
         if manifold is not None and accept and mc_new is None:
             # A value-only trial on a manifold is checked against the system's loss before it is accepted. The system
@@ -664,16 +653,16 @@ def trf(
             f_new, aux_new, mc_new = eval_sys(x_new)
             fn = f_new.item()
             finite = math.isfinite(fn)
-            accept = finite and fn <= f_val + noise(f_val)
+            accept = finite and fn <= f_val + rounding_noise(f_val, f.dtype)
         actual = f_val - fn
         ratio = actual / pred if pred > 0 else (1.0 if pred == actual == 0 else 0.0)
         radius_before = radius
-        small = short and fn <= f_val + noise(f_val)
+        small = short and fn <= f_val + rounding_noise(f_val, f.dtype)
         # No measurable decrease from a trial step below step_tol: no step at that scale can improve the loss
         # (a singular minimiser, where the Gauss-Newton step is no distance estimate and the radius collapses).
         # Only a radius that has shrunk below its initial value counts as collapsed: an x0 on a bound starts
         # with a radius of about 1e-10, whose tiny first steps say nothing about the minimiser.
-        stalled = small and finite and pred <= noise(f_val) and radius_before < radius0
+        stalled = small and finite and pred <= rounding_noise(f_val, f.dtype) and radius_before < radius0
         if first_trial == "auto" and rejections == 0:
             full_first = accept
         # SciPy's radius rule, on every trial.
@@ -721,7 +710,7 @@ def trf(
                     gn_unmoved = unmoved(manifold, x, gn_x)
                 if gn_unmoved:
                     return result(it + 1, True, "step below the resolution of x")
-                if model.gn_pred is not None and below_noise(model.gn_pred, fn, f_val):
+                if model.gn_pred is not None and below_noise(model.gn_pred, fn, f_val, f.dtype):
                     return result(it + 1, True, "predicted decrease below rounding noise")
             if not radius > 0:
                 return result(it + 1, False, "trust region collapsed")
