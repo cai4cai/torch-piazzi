@@ -59,31 +59,36 @@ def test_from_normal_copies_and_flattens():
 @pytest.mark.parametrize(
     "solver",
     [
-        lambda s, x: piazzi.gauss_newton(s, x, method="lm"),
-        lambda s, x: piazzi.gauss_newton(s, x, method="gn"),
+        lambda s, x, **kw: piazzi.gauss_newton(s, x, method="lm", **kw),
+        lambda s, x, **kw: piazzi.gauss_newton(s, x, method="gn", **kw),
         piazzi.trf,
         piazzi.dogleg,
     ],
     ids=["lm", "gn", "trf", "dogleg"],
 )
 def test_a_system_reusing_its_output_buffers_gives_the_same_run(solver, dtype):
-    # Rosenbrock from (-1.2, 1) evaluates trial points while it keeps g and H of the current one.
+    # Rosenbrock from (-1.2, 1) evaluates trial points while it keeps the loss, aux, g and H of the current one.
     def rosenbrock(x):
         r = torch.stack([10 * (x[1] - x[0] ** 2), 1 - x[0]])
         one, zero = torch.ones_like(x[0]), torch.zeros_like(x[0])
         J = torch.stack([torch.stack([-20 * x[0], 10 * one]), torch.stack([-one, zero])])
-        return 0.5 * torch.dot(r, r), J.T @ r, J.T @ J
+        return 0.5 * torch.dot(r, r), J.T @ r, J.T @ J, {"r": r}
 
+    loss_buf, r_buf = torch.empty((), dtype=dtype), torch.empty(2, dtype=dtype)
     g_buf, H_buf = torch.empty(2, dtype=dtype), torch.empty(2, 2, dtype=dtype)
 
     def reusing(x):
-        loss, g, H = rosenbrock(x)
-        return loss, g_buf.copy_(g), H_buf.copy_(H)
+        loss, g, H, aux = rosenbrock(x)
+        return loss_buf.copy_(loss), g_buf.copy_(g), H_buf.copy_(H), {"r": r_buf.copy_(aux["r"])}
 
     x0 = torch.tensor([-1.2, 1.0], dtype=dtype)
-    a, b = solver(rosenbrock, x0), solver(reusing, x0)
-    assert torch.equal(a.x, b.x)
-    assert (a.n_iter, a.n_system, a.message) == (b.n_iter, b.n_system, b.message)
+    # In full, and stopped by max_iter=6 right after a rejected trial (of lm, trf and dogleg) has written its loss and
+    # aux into the buffers.
+    for options in ({}, {"max_iter": 6}):
+        a, b = solver(rosenbrock, x0, has_aux=True, **options), solver(reusing, x0, has_aux=True, **options)
+        assert torch.equal(a.x, b.x)
+        assert (a.n_iter, a.n_system, a.message) == (b.n_iter, b.n_system, b.message)
+        assert torch.equal(a.fun, b.fun) and torch.equal(a.aux["r"], b.aux["r"])
 
 
 @CSR_BETA
