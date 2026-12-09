@@ -20,7 +20,8 @@ import torch
 from problems import fun_2d_trivial, fun_broyden_tridiagonal, fun_rosenbrock, fun_trivial
 
 import piazzi
-from piazzi._trf import _cl_scaling, _default_radius, _make_strictly_feasible
+from piazzi._bounds import make_strictly_feasible
+from piazzi._trf import _cl_scaling, _default_radius
 
 INF = math.inf
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
@@ -147,7 +148,7 @@ def broyden_with_bounds(n=100, seed=123440):
     lb = torch.linspace(-2, -1.5, n, dtype=torch.float64) + noise()
     ub = torch.linspace(-0.8, 0.0, n, dtype=torch.float64) + noise()
     x0 = -torch.ones(n, dtype=torch.float64) + noise()
-    return _make_strictly_feasible(x0, lb, ub, rstep=1e-10), lb, ub
+    return make_strictly_feasible(x0, lb, ub, rstep=1e-10), lb, ub
 
 
 @pytest.mark.parametrize("which", ["lb", "ub", "both"])

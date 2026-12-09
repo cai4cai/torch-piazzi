@@ -20,7 +20,7 @@ from collections.abc import Callable
 
 import torch
 
-from ._bounds import step_to_bound
+from ._bounds import in_box, make_strictly_feasible, parse_strict_bounds, step_to_bound
 from ._common import (
     LINALG_ERROR,
     Callback,
@@ -63,10 +63,6 @@ def _cl_scaling(x, g, lb, ub):
     return v, dv
 
 
-def _in_bounds(x, lb, ub):
-    return bool(((x >= lb) & (x <= ub)).all())
-
-
 def _intersect_trust_region(x, s, radius):
     """The negative and positive ``t`` with ``|x + t s| = radius`` for ``x`` inside the ball."""
     a = torch.dot(s, s).item()
@@ -88,28 +84,6 @@ def _minimize_quadratic_1d(a, b, lo, hi, c=0.0):
     values = [t * (a * t + b) + c for t in candidates]
     i = min(range(len(candidates)), key=values.__getitem__)
     return candidates[i], values[i]
-
-
-def _make_strictly_feasible(x, lb, ub, rstep=0.0):
-    """Move entries at or beyond a bound (within ``rstep``, relative) just inside it.
-
-    With ``rstep = 0`` an entry moves to the adjacent floating-point number inside the bound; with
-    ``rstep > 0`` to ``rstep * max(1, |bound|)`` from it (SciPy's ``make_strictly_feasible``). Done on the
-    CPU in ``x``'s dtype (``torch.nextafter`` is not available everywhere).
-    """
-    dev = x.device
-    xc, lbc, ubc = x.cpu().clone(), lb.cpu(), ub.cpu()
-    below = torch.isfinite(lbc) & (xc - lbc <= rstep * lbc.abs().clamp(min=1))
-    above = torch.isfinite(ubc) & (ubc - xc <= rstep * ubc.abs().clamp(min=1))
-    if rstep == 0:
-        xc[below] = torch.nextafter(lbc, ubc)[below]
-        xc[above] = torch.nextafter(ubc, lbc)[above]
-    else:
-        xc[below] = (lbc + rstep * lbc.abs().clamp(min=1))[below]
-        xc[above] = (ubc - rstep * ubc.abs().clamp(min=1))[above]
-    bad = (xc < lbc) | (xc > ubc)  # the bounds are one ulp apart: take the middle
-    xc[bad] = 0.5 * (lbc[bad] + ubc[bad])
-    return xc.to(dev)
 
 
 def _scale_inverse(mc, damping, previous=None):
@@ -355,26 +329,11 @@ def trf(
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
     x, shape = check_x0(x0, manifold)
-    if bounds is None:
-        lb = torch.full_like(x, -math.inf)
-        ub = torch.full_like(x, math.inf)
-    else:
-        if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
-            raise ValueError("bounds must be a (lb, ub) pair")
-        parts = []
-        for b in bounds:
-            b = torch.as_tensor(b, dtype=x.dtype, device=x.device)
-            if b.dim() > 0 and b.shape != shape:  # like SciPy: a scalar, or exactly the shape of x0
-                raise ValueError(
-                    f"a bound must be a scalar or have the shape of x0, {tuple(shape)}; got {tuple(b.shape)}"
-                )
-            parts.append(b.expand(shape).reshape(-1).clone())
-        lb, ub = parts
-        if not bool((lb < ub).all()):
-            raise ValueError("each lower bound must be strictly less than the upper bound")
-        if not _in_bounds(x, lb, ub):
+    lb, ub = parse_strict_bounds(bounds, x, shape)
+    if bounds is not None:
+        if not in_box(x, lb, ub):
             raise ValueError("x0 is infeasible: it lies outside the bounds")
-        x = _make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
+        x = make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
     counts = {"sys": 0, "f": 0, "linear": 0}
 
     def count_linear(iterations):
@@ -543,7 +502,7 @@ def trf(
             """The best of the trust-region, reflected and Cauchy steps: ``(step, step_h, predicted decrease)``."""
             p_h = self.tr_step(radius)
             p = self.d * p_h
-            if manifold is not None or _in_bounds(x_h + p, lb_h, ub_h):
+            if manifold is not None or in_box(x_h + p, lb_h, ub_h):
                 return p, p_h, -self.value(p_h)
             theta, d = self.theta, self.d
             p_stride, faces = step_to_bound(x_h, p, lb_h, ub_h)
@@ -597,7 +556,7 @@ def trf(
     else:
         x_h = tangent_origin
         lb_h, ub_h = torch.full_like(x_h, -math.inf), torch.full_like(x_h, math.inf)
-    lb_cpu, ub_cpu = lb.cpu(), ub.cpu()  # _make_strictly_feasible works on the CPU, at every trial
+    lb_cpu, ub_cpu = lb.cpu(), ub.cpu()  # make_strictly_feasible works on the CPU, at every trial
     radius = initial_radius if initial_radius is not None else _default_radius(x_h, mc, lb_h, ub_h, damping)
     radius0 = radius
     new_model, rejections = True, 0
@@ -623,7 +582,7 @@ def trf(
         step_h_norm = step_h.norm().item()
         x_new = retract(manifold, x, transfer(step, x.device, x.dtype))
         if bounds is not None:
-            x_new = _make_strictly_feasible(x_new, lb_cpu, ub_cpu)
+            x_new = make_strictly_feasible(x_new, lb_cpu, ub_cpu)
         moved = not torch.equal(x_new, x)
         repeated = rejected is not None and torch.equal(x_new, rejected[0])
         if not moved:

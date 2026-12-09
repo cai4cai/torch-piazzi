@@ -1,9 +1,11 @@
 """Box constraints ``lb <= x <= ub``, shared by the bounded solvers.
 
-:func:`parse_bounds` reads the forms that bounds are given in, and the rest is the geometry of a box that
-:func:`piazzi.lbfgs` (L-BFGS-B), :func:`piazzi.dogleg` and :func:`piazzi.trf` share: :func:`step_to_bound`, the step
-along a direction to the first bound; :func:`step_in_box`, a step kept in the box (with ``x_scale``, exactly on a bound
-that the scaled step reaches); and :func:`projected_gradient_norm`, the stationarity measure on a box.
+Reading bounds: :func:`parse_bounds`, the forms that :func:`piazzi.lbfgs`, :func:`piazzi.dogleg` and the NLopt and
+CMA-ES wrappers take, and :func:`parse_strict_bounds`, the stricter ones of :func:`piazzi.trf`, whose interior
+iterates :func:`make_strictly_feasible` keeps inside the box. The geometry of a box that the bounded solvers share:
+:func:`in_box`; :func:`step_to_bound`, the step along a direction to the first bound; :func:`step_in_box`, a step kept
+in the box (with ``x_scale``, exactly on a bound that the scaled step reaches); and :func:`projected_gradient_norm`,
+the stationarity measure on a box.
 """
 
 from __future__ import annotations
@@ -12,7 +14,15 @@ import math
 
 import torch
 
-__all__ = ["parse_bounds", "projected_gradient_norm", "step_in_box", "step_to_bound"]
+__all__ = [
+    "in_box",
+    "make_strictly_feasible",
+    "parse_bounds",
+    "parse_strict_bounds",
+    "projected_gradient_norm",
+    "step_in_box",
+    "step_to_bound",
+]
 
 
 def parse_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tensor, torch.Tensor]:
@@ -98,3 +108,54 @@ def projected_gradient_norm(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, 
     pg[neg] = torch.maximum(x - ub, g)[neg]  # a step down the gradient stops at the upper bound
     pg[pos] = torch.minimum(x - lb, g)[pos]
     return pg.abs().max().item() if pg.numel() else 0.0
+
+
+def parse_strict_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tensor, torch.Tensor]:
+    """Flat ``(lb, ub)`` tensors like ``x`` for :func:`piazzi.trf`, as :func:`scipy.optimize.least_squares` takes them.
+
+    ``bounds`` is ``None`` (no bounds: ``-inf`` and ``inf``) or a ``(lb, ub)`` pair, each a scalar or a tensor of the
+    shape of ``x0``, and every lower bound must be strictly below its upper bound: the interior method keeps its
+    iterates strictly inside the box, so it has no room for a fixed coordinate. :func:`parse_bounds`, for the solvers
+    whose iterates may lie on a bound, takes more forms and lets ``lb == ub`` fix a coordinate.
+    """
+    if bounds is None:
+        return torch.full_like(x, -math.inf), torch.full_like(x, math.inf)
+    if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
+        raise ValueError("bounds must be a (lb, ub) pair")
+    parts = []
+    for b in bounds:
+        b = torch.as_tensor(b, dtype=x.dtype, device=x.device)
+        if b.dim() > 0 and b.shape != shape:  # like SciPy: a scalar, or exactly the shape of x0
+            raise ValueError(f"a bound must be a scalar or have the shape of x0, {tuple(shape)}; got {tuple(b.shape)}")
+        parts.append(b.expand(shape).reshape(-1).clone())
+    lb, ub = parts
+    if not bool((lb < ub).all()):
+        raise ValueError("each lower bound must be strictly less than the upper bound")
+    return lb, ub
+
+
+def in_box(x: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> bool:
+    """Whether every entry of ``x`` is within its bounds (a NaN is not)."""
+    return bool(((x >= lb) & (x <= ub)).all())
+
+
+def make_strictly_feasible(x, lb, ub, rstep=0.0):
+    """Move entries at or beyond a bound (within ``rstep``, relative) just inside it, for :func:`piazzi.trf`.
+
+    With ``rstep = 0`` an entry moves to the adjacent floating-point number inside the bound; with
+    ``rstep > 0`` to ``rstep * max(1, |bound|)`` from it (SciPy's ``make_strictly_feasible``). Done on the
+    CPU in ``x``'s dtype (``torch.nextafter`` is not available everywhere).
+    """
+    dev = x.device
+    xc, lbc, ubc = x.cpu().clone(), lb.cpu(), ub.cpu()
+    below = torch.isfinite(lbc) & (xc - lbc <= rstep * lbc.abs().clamp(min=1))
+    above = torch.isfinite(ubc) & (ubc - xc <= rstep * ubc.abs().clamp(min=1))
+    if rstep == 0:
+        xc[below] = torch.nextafter(lbc, ubc)[below]
+        xc[above] = torch.nextafter(ubc, lbc)[above]
+    else:
+        xc[below] = (lbc + rstep * lbc.abs().clamp(min=1))[below]
+        xc[above] = (ubc - rstep * ubc.abs().clamp(min=1))[above]
+    bad = (xc < lbc) | (xc > ubc)  # the bounds are one ulp apart: take the middle
+    xc[bad] = 0.5 * (lbc[bad] + ubc[bad])
+    return xc.to(dev)
