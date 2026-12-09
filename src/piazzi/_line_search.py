@@ -29,10 +29,15 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from ._common import detach_tree, host_scalars, rounding_noise, unmoved, within
+
+if TYPE_CHECKING:
+    from ._bounds import Box
 
 __all__: list[str] = []  # private module; nothing exported directly
 
@@ -183,6 +188,60 @@ def projected_armijo_search(
         1.0, f_first, lambda f, a: ceres_armijo(f, f0, a, slope), next_step, evaluate, max_evaluations - 1
     )
     return a, f_a
+
+
+@dataclass
+class ProjectedTrial:
+    """The last point that a projected search evaluated.
+
+    The point, its step in the coordinates of ``g``, whether a bound cut it, the model's predicted decrease, and its
+    loss, ``aux`` and model (``None`` for a value-only evaluation).
+    """
+
+    x: torch.Tensor
+    s: torch.Tensor
+    clipped: bool
+    pred: float
+    f: torch.Tensor
+    aux: Any
+    model: Any
+
+
+def projected_search(
+    trial: ProjectedTrial,
+    box: Box,
+    f0: float,
+    noise: float,
+    slope: float,
+    step_x: torch.Tensor,
+    to_bound: float,
+    faces: torch.Tensor | None,
+    predict: Callable[[torch.Tensor], float],
+    evaluate_point: Callable[[torch.Tensor], tuple[torch.Tensor, Any, Any]],
+    max_evaluations: int,
+) -> tuple[float, float]:
+    """:func:`projected_armijo_search` along ``a -> P(x + a s)``, from the first trial in ``trial``.
+
+    The projected search of :func:`piazzi.dogleg` and of Levenberg-Marquardt in :func:`piazzi.gauss_newton` with
+    bounds. Each point after the first is :meth:`Box.trial <piazzi._bounds.Box.trial>`, evaluated by
+    ``evaluate_point`` (a value-only evaluation where the solver has one), unless the model puts its change of the
+    loss (``predict`` of its step) within ``noise`` or rounding does not tell it apart from the last point or from
+    ``x``: the search then stops without evaluating. ``trial`` is updated to the last point evaluated.
+
+    Returns:
+        tuple: ``(a, f_a)``, the step and loss of the last trial evaluated.
+    """
+
+    def evaluate(a: float) -> float | None:
+        x_a, s_a, clipped_a = box.trial(a, step_x, faces if a == to_bound else None)
+        pred_a = predict(s_a)
+        if abs(pred_a) <= noise or torch.equal(x_a, trial.x) or torch.equal(x_a, box.x):
+            return None
+        trial.x, trial.s, trial.clipped, trial.pred = x_a, s_a, clipped_a, pred_a
+        trial.f, trial.aux, trial.model = evaluate_point(x_a)
+        return trial.f.item()
+
+    return projected_armijo_search(f0, slope, trial.f.item(), to_bound, evaluate, max_evaluations)
 
 
 def backtrack(

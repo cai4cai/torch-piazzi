@@ -14,10 +14,13 @@ import math
 
 import torch
 
+from ._common import transfer
 from ._local_quadratic_model import LocalQuadraticModel
+from ._manifolds import Manifold, coordinate_scale
 from ._sparse import entries, is_sparse
 
 __all__ = [
+    "Box",
     "in_box",
     "make_strictly_feasible",
     "parse_bounds",
@@ -242,3 +245,84 @@ def trial_in_box(
     if faces is not None:
         x_new = torch.where(faces, torch.where(step > 0, ub, lb), x_new)
     return x_new, clipped
+
+
+class Box:
+    """The bounds as a bounded solver sees them at one point ``x``: the shared state of a linearisation.
+
+    ``x`` and the bounds ``lb`` and ``ub`` (flat, on the side of ``x``) stay in the units of ``x``; the step, the gaps
+    to the bounds and the projected gradient are in the coordinates of ``g`` and ``H`` (divided by the scale of
+    ``x_scale``, a ``manifold`` for which :func:`~piazzi._manifolds.rescales_vectors` holds), on the solve side
+    (``device`` and ``dtype``). Used by :func:`piazzi.dogleg` and :func:`piazzi.gauss_newton`.
+
+    Attributes:
+        point (Tensor): ``x`` on the solve side, shaped ``(n,)``.
+        lower (Tensor): ``lb - x`` in the coordinates of ``g``, shaped ``(n,)``: the step to each lower bound.
+        upper (Tensor): ``ub - x``, likewise.
+        scale (Tensor or None): the scale of each coordinate, with ``x_scale``.
+        g_max (float): the max-norm of the projected gradient, ``P(x - g) - x``.
+        free (Tensor or None): the coordinates that are neither fixed nor on a bound with the gradient pointing out of
+            the box, or ``None`` when every one is.
+    """
+
+    def __init__(
+        self,
+        x: torch.Tensor,
+        limits: tuple[torch.Tensor, torch.Tensor],
+        g: torch.Tensor,
+        manifold: Manifold | None,
+        device: str | torch.device,
+        dtype: torch.dtype,
+    ):
+        self.x, (self.lb, self.ub) = x, limits
+        self.device, self.dtype = device, dtype
+        point, lower, upper = self.host(x), self.host(self.lb), self.host(self.ub)
+        self.scale = None if manifold is None else coordinate_scale(manifold, x, g)
+        if self.scale is None:
+            self.g_max = projected_gradient_norm(point, g, lower, upper)
+        else:
+            self.g_max = projected_gradient_norm(point / self.scale, g, lower / self.scale, upper / self.scale)
+        self._scale_x = None if self.scale is None else transfer(self.scale, x.device, x.dtype)
+        self.point = point
+        self.lower, self.upper = self.to_tangent(lower - point), self.to_tangent(upper - point)
+        active = (lower == upper) | ((point == lower) & (g > 0)) | ((point == upper) & (g < 0))
+        self.free = ~active if bool(active.any()) else None
+
+    def host(self, v: torch.Tensor) -> torch.Tensor:
+        """``v`` on the solve side."""
+        return transfer(v, self.device, self.dtype)
+
+    def to_tangent(self, v: torch.Tensor) -> torch.Tensor:
+        """A change of ``x``, on the solve side, in the coordinates of ``g`` (divided by the scale)."""
+        return v if self.scale is None else v / self.scale
+
+    def to_ambient(self, v: torch.Tensor) -> torch.Tensor:
+        """A step in the coordinates of ``g`` as a change of ``x``, on the solve side."""
+        return v if self.scale is None else v * self.scale
+
+    def cut(self, step: torch.Tensor) -> torch.Tensor:
+        """``step`` cut to the box, coordinate by coordinate: the feasible part of a distance estimate."""
+        return torch.minimum(torch.maximum(step, self.lower), self.upper)
+
+    def blocked(self, step: torch.Tensor) -> torch.Tensor:
+        """The coordinates on a bound that ``step`` points out of: the projection clips them at every step."""
+        return ((self.lower == 0) & (step < 0)) | ((self.upper == 0) & (step > 0))
+
+    def first_bound(self, step: torch.Tensor) -> tuple[float, torch.Tensor]:
+        """The step along ``step`` to the first bound it meets, not counting one it is already on, and its faces.
+
+        The faces are on the side of ``x``, for :meth:`trial`.
+        """
+        stride, faces = step_to_bound(torch.zeros_like(step), step, self.lower, self.upper, skip_zero_gaps=True)
+        return stride, faces.to(self.x.device)
+
+    def trial(
+        self, a: float, step_x: torch.Tensor, faces: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """The trial point ``P(x + a s)``, its step (coordinates of ``g``, solve side), and whether a bound cut it.
+
+        ``step_x`` is ``s`` on the side of ``x``; ``faces``, the coordinates that ``a`` takes exactly to a bound (from
+        :meth:`first_bound`).
+        """
+        x_a, clipped = trial_in_box(self.x, a * step_x, self.lb, self.ub, self._scale_x, faces)
+        return x_a, self.to_tangent(self.host(x_a) - self.point), clipped

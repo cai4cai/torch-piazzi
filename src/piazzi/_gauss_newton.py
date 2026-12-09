@@ -8,7 +8,7 @@ from typing import Literal
 
 import torch
 
-from ._bounds import parse_bounds, pinned_model, projected_gradient_norm, step_to_bound, trial_in_box
+from ._bounds import Box, parse_bounds, pinned_model
 from ._common import (
     LINALG_ERROR,
     Callback,
@@ -28,14 +28,15 @@ from ._common import (
 from ._line_search import (
     NONMONOTONE_SEARCHES,
     NonmonotoneTracker,
+    ProjectedTrial,
     backtrack,
     ceres_armijo,
     check_nonmonotone,
-    projected_armijo_search,
+    projected_search,
 )
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
-from ._manifolds import Manifold, coordinate_scale, rescales_vectors
+from ._manifolds import Manifold, rescales_vectors
 from ._progress import with_progress
 
 __all__ = ["gauss_newton", "levenberg_marquardt"]
@@ -518,9 +519,9 @@ def gauss_newton(
         d = gauss_newton_step(mc)
         if d is None:
             return False
-        if box is None:
+        if box_state is None:
             return unmoved(manifold, x, retract(manifold, x, transfer(d, x.device, x.dtype)))
-        return unmoved(manifold, x, project(1.0, transfer(feasible(d), x.device, x.dtype))[0])
+        return unmoved(manifold, x, box_state.trial(1.0, transfer(feasible(d), x.device, x.dtype))[0])
 
     def solve(mc, lam, current=False, tolerance=None, *, cap_step=True):
         return solve_damped(mc, damping_vector(mc, lam, current), tolerance, cap_step=cap_step)
@@ -529,43 +530,14 @@ def gauss_newton(
         d = mc._solve(damp, linear_solver, report_iterations=count_linear, tolerance=tolerance)
         return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12)) if cap_step else d
 
-    # With bounds, at each new model: x, and its gaps to the bounds in the coordinates of g and H, on the solve side;
-    # the scale of those coordinates with x_scale; the coordinates that are free (None: all of them); and the model
-    # that the solves use, ms, with the others pinned (mc itself when none is).
-    box: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-    coord_scale: torch.Tensor | None = None
+    # With bounds: the bounds as the current model sees them, the coordinates that are free (None: all of them), and
+    # the model that the solves use, ms, with the others pinned (mc itself when none is).
+    box_state: Box | None = None
     free: torch.Tensor | None = None
-
-    def host(v):
-        return transfer(v, solve_device, solve_dtype)
-
-    def to_tangent(v):
-        """A change of x, on the solve side, in the coordinates of ``g`` and ``H`` (divided by ``x_scale``)."""
-        return v if coord_scale is None else v / coord_scale
 
     def feasible(step):
         """``step`` cut to the box, coordinate by coordinate: the feasible part of a distance estimate."""
-        if box is None:
-            return step
-        return torch.minimum(torch.maximum(step, box[1]), box[2])
-
-    def project(
-        a: float, d_x: torch.Tensor, faces: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
-        """The trial point ``P(x + a d)``, its step (solve side, coordinates of ``g``), and whether a bound cut it.
-
-        ``d_x`` is ``d`` on the side of ``x``; ``faces``, the coordinates that ``a`` takes exactly to a bound.
-        """
-        assert limits is not None and box is not None  # set whenever bounded is
-        scale = None if coord_scale is None else transfer(coord_scale, x.device, x.dtype)
-        x_a, clipped = trial_in_box(x, a * d_x, *limits, scale, faces)
-        return x_a, to_tangent(host(x_a) - box[0]), clipped
-
-    def first_bound(d: torch.Tensor) -> tuple[float, torch.Tensor]:
-        """The step along ``d`` to the first bound it meets (not counting one it is already on), and its faces."""
-        assert box is not None
-        stride, faces = step_to_bound(torch.zeros_like(d), d, box[1], box[2], skip_zero_gaps=True)
-        return stride, faces.to(x.device)
+        return step if box_state is None else box_state.cut(step)
 
     def pinned_solve(do_solve):
         """``do_solve(ms)`` on the pinned model, again if the step points out of a bound that a coordinate is on.
@@ -579,33 +551,13 @@ def gauss_newton(
         d = do_solve(ms)
         if free is not None:
             d = torch.where(free, d, torch.zeros_like(d))  # exactly zero, as an iterative solver may leave rounding
-        if box is not None:
-            blocked = ((box[1] == 0) & (d < 0)) | ((box[2] == 0) & (d > 0))
+        if box_state is not None:
+            blocked = box_state.blocked(d)
             if bool(blocked.any()):
                 free = ~blocked if free is None else free & ~blocked
                 ms = pinned_model(mc, free)
                 d = torch.where(free, do_solve(ms), torch.zeros_like(d))
         return d
-
-    def projected_search(trial, f_first, d_x, slope, to_bound, faces):
-        """Levenberg-Marquardt's projected search (Ceres's), from the trial at ``a = 1`` in the dict ``trial``.
-
-        Every point after the first is only compared: a value evaluation. ``trial`` is updated to the last point
-        evaluated; returns its step ``a`` and loss.
-        """
-
-        def evaluate(a):
-            x_a, s_a, clipped_a = project(a, d_x, faces if a == to_bound else None)
-            pred_a = predicted_decrease(mc, s_a)
-            # Nothing left to measure: a change that the model puts below the rounding noise, or a point that rounding
-            # does not tell apart from the last one or from x.
-            if abs(pred_a) <= rounding_noise(f_val, f.dtype) or torch.equal(x_a, trial["x"]) or torch.equal(x_a, x):
-                return None
-            trial.update(x=x_a, s=s_a, clipped=clipped_a, pred=pred_a)
-            trial["f"], trial["aux"], trial["model"] = eval_trial(x_a)
-            return trial["f"].item()
-
-        return projected_armijo_search(f_val, slope, f_first, to_bound, evaluate, max_line_search_iter)
 
     tracker: NonmonotoneTracker | None = None
 
@@ -705,17 +657,11 @@ def gauss_newton(
             if limits is None:
                 g_max = gc.abs().max().item()
             else:
-                point, lower, upper = host(x), host(limits[0]), host(limits[1])
-                if manifold is not None:  # x_scale: the gaps and the gradient in the scaled coordinates
-                    coord_scale = coordinate_scale(manifold, x, gc)
-                    g_max = projected_gradient_norm(point / coord_scale, gc, lower / coord_scale, upper / coord_scale)
-                else:
-                    g_max = projected_gradient_norm(point, gc, lower, upper)
-                box = point, to_tangent(lower - point), to_tangent(upper - point)
-                # Fixed coordinates, and those on a bound with the gradient pointing out of the box, are pinned.
-                active = (lower == upper) | ((point == lower) & (gc > 0)) | ((point == upper) & (gc < 0))
-                if bool(active.any()):
-                    free = ~active
+                # The gaps to the bounds, the projected gradient and the active set: fixed coordinates, and those on a
+                # bound with the gradient pointing out of the box, are pinned (with x_scale, in the scaled coordinates).
+                box_state = Box(x, limits, gc, manifold, solve_device, solve_dtype)
+                g_max, free = box_state.g_max, box_state.free
+                if free is not None:
                     ms = pinned_model(mc, free)
             if g_max == 0:  # stationary, and H may be singular (e.g. J = 0)
                 return result(it, True, "projected gradient is zero" if bounded else "gradient is zero")
@@ -740,9 +686,10 @@ def gauss_newton(
                 gtd = torch.dot(gc, d).item()
             t = 1.0
             dx = transfer(d, x.device, x.dtype)
-            to_bound, faces = first_bound(d) if bounded else (math.inf, None)
-            if bounded:
-                x_new, full, _ = project(1.0, dx)  # full: the projected full step, which the noise floor judges
+            to_bound, faces = math.inf, None
+            if box_state is not None:
+                to_bound, faces = box_state.first_bound(d)
+                x_new, full, _ = box_state.trial(1.0, dx)  # full: the projected full step, which the noise floor judges
             else:
                 x_new, full = retract(manifold, x, dx), d
             distance = newton and gn_step_is_distance  # d estimates the distance to the minimiser
@@ -762,10 +709,11 @@ def gauss_newton(
                 dx: torch.Tensor = dx,
                 to_bound: float = to_bound,
                 faces: torch.Tensor | None = faces,
+                box: Box | None = box_state,
             ) -> float | None:
                 nonlocal x_new, f_new, aux_new, mc_new
-                if bounded:
-                    x_new = project(t_next, dx, faces if t_next == to_bound else None)[0]
+                if box is not None:
+                    x_new = box.trial(t_next, dx, faces if t_next == to_bound else None)[0]
                 else:
                     x_new = retract(manifold, x, t_next * dx)
                 if torch.equal(x_new, x):  # backtracked to a step that does not change x: failure
@@ -860,8 +808,9 @@ def gauss_newton(
         d_x = transfer(d, x.device, x.dtype)
         if bounded:
             slope = torch.dot(gc, d).item()
-            to_bound, faces = first_bound(d)
-            x_new, s, clipped = project(1.0, d_x)
+            assert box_state is not None  # set with each new model when bounded
+            to_bound, faces = box_state.first_bound(d)
+            x_new, s, clipped = box_state.trial(1.0, d_x)
         else:
             s, x_new = d, retract(manifold, x, d_x)
         pred = predicted_decrease(mc, s)
@@ -886,16 +835,23 @@ def gauss_newton(
             f_new, aux_new, mc_new = eval_trial(x_new)
         fn = f_new.item()
         if bounded and moved and max_line_search_iter > 0 and slope < 0:
-            trial = {"x": x_new, "s": s, "clipped": clipped, "pred": pred, "f": f_new, "aux": aux_new, "model": mc_new}
-            a, fn = projected_search(trial, fn, d_x, slope, to_bound, faces)
-            x_new, s, pred, f_new, aux_new, mc_new = (
-                trial["x"],
-                trial["s"],
-                trial["pred"],
-                trial["f"],
-                trial["aux"],
-                trial["model"],
+            assert box_state is not None  # set with each new model when bounded
+            # Ceres's projected Armijo search from the trial above (a = 1): every further point is a value evaluation.
+            trial = ProjectedTrial(x_new, s, clipped, pred, f_new, aux_new, mc_new)
+            a, fn = projected_search(
+                trial,
+                box_state,
+                f_val,
+                rounding_noise(f_val, f.dtype),
+                slope,
+                d_x,
+                to_bound,
+                faces,
+                lambda s_, mc=mc: predicted_decrease(mc, s_),
+                eval_trial,
+                max_line_search_iter,
             )
+            x_new, s, pred, f_new, aux_new, mc_new = trial.x, trial.s, trial.pred, trial.f, trial.aux, trial.model
         rho = (f_val - fn) / max(pred, 1e-20)
         if bounded:
             # A strict decrease of the trial's loss (with the line search, Ceres's sufficient decrease too) and a
