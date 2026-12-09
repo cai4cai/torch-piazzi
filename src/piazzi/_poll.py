@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import torch
 
+from ._common import rounding_noise
+
 __all__ = ["noise", "poll_points", "poll_step"]
 
 
@@ -58,4 +60,4 @@ def poll_points(
 
 def noise(value: torch.Tensor) -> float:
     """The rounding noise of an objective value, ``8 * eps * abs(value)``, as for piazzi's own solvers."""
-    return 8 * float(torch.finfo(value.dtype).eps) * abs(float(value))
+    return rounding_noise(float(value), value.dtype)

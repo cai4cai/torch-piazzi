@@ -1,6 +1,7 @@
 """The scaled manifold behind ``x_scale=``, and ``x_scale=`` itself (#61)."""
 
 import importlib.util
+import math
 
 import pytest
 import torch
@@ -192,7 +193,12 @@ def test_callbacks_and_the_objective_see_x_in_its_own_units():
     ("call", "match"),
     [
         (lambda: piazzi.least_squares(lambda x: x, torch.ones(2), method="trf", x_scale=2.0), "trf"),
-        (lambda: piazzi.lbfgs(lambda x: x.sum(), torch.ones(2), x_scale=2.0, bounds=(0.0, 3.0)), "bounds"),
+        (
+            lambda: piazzi.lbfgs(
+                lambda x: x.sum(), torch.eye(4), manifold=piazzi.SE3(), x_scale=2.0, bounds=(0.0, 1.0)
+            ),
+            "bounds do not combine with a manifold",
+        ),
         (lambda: piazzi.minimize(lambda x: x.sum(), torch.ones(2), torch.optim.Adam, x_scale=-1.0), "positive"),
         (lambda: piazzi.lbfgs(lambda x: x.sum(), torch.ones(2), x_scale=[1.0, 2.0, 3.0]), "3 entries"),
         (lambda: piazzi.lbfgs(lambda x: x.sum(), torch.ones(2), x_scale=-1.0), "positive"),
@@ -412,7 +418,6 @@ def test_jac_scale_with_least_squares_system_and_a_given_jacobian():
     ("kwargs", "match"),
     [
         ({"method": "trf"}, "not supported by method='trf'"),
-        ({"method": "dogleg", "region": "box", "bounds": (torch.zeros(2), torch.ones(2))}, "region='box'"),
         ({"method": "lm", "damping": "marquardt"}, "does not combine with damping='marquardt'"),
         ({"method": "gn", "damping": "marquardt"}, "does not combine with damping='marquardt'"),
         ({"method": "dogleg", "damping": "marquardt"}, "does not combine with damping='marquardt'"),
@@ -455,3 +460,122 @@ def test_gtol_is_measured_in_the_scaled_coordinates():
 
     assert piazzi.minimize(fun, x0, "lbfgs", options={"gtol": 1e-2}).n_iter == 0  # |g| = 1e-3 < gtol
     assert piazzi.minimize(fun, x0, "lbfgs", x_scale=100.0, options={"gtol": 1e-2}).n_iter >= 1  # |g_y| = 0.1
+
+
+# x_scale with bounds (#114): the iterate stays in x, where the bounds are; the step, the gradient, the gaps to the
+# bounds and the projected gradient are in the scaled coordinates.
+
+ROSEN_BOUNDS = (torch.tensor([-math.inf, -math.inf], dtype=D), torch.tensor([math.inf, 0.5], dtype=D))
+BOUNDED = {
+    "dogleg": {"method": "dogleg"},
+    "dogleg-subspace": {"method": "dogleg", "dogleg_type": "subspace"},
+    "dogleg-no-line-search": {"method": "dogleg", "max_line_search_iter": 0},
+    "dogleg-box": {"method": "dogleg", "region": "box"},
+    "lbfgs-armijo": {"line_search": "armijo"},
+    "lbfgs-strong-wolfe": {"line_search": "strong_wolfe"},
+    "lbfgs-hager-zhang": {"line_search": "hager_zhang"},
+}
+
+
+def rosenbrock_residuals(x):
+    return torch.stack([10 * (x[1] - x[0] ** 2), 1 - x[0]])
+
+
+def bounded_run(solver, fun, x0, bounds, **kwargs):
+    options = BOUNDED[solver]
+    if solver.startswith("lbfgs"):
+        return piazzi.lbfgs(lambda x: fun(x).square().sum(), x0, bounds=bounds, **options, **kwargs)
+    return piazzi.least_squares(fun, x0, bounds=bounds, **options, **kwargs)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("solver", list(BOUNDED))
+def test_x_scale_with_bounds_takes_the_steps_of_the_rescaled_problem(solver, dtype):
+    """With powers of two, x = s * y is exact: the run with x_scale=s and the run on y with the bounds divided by s are
+    the same, step for step, down to the counts. The minimiser, (0.70856, 0.5), is on the bound."""
+    s = torch.tensor([4.0, 0.25], dtype=dtype)
+    x0 = torch.tensor([-1.2, 0.4], dtype=dtype)
+    lb, ub = (b.to(dtype) for b in ROSEN_BOUNDS)
+    scaled = bounded_run(solver, rosenbrock_residuals, x0, (lb, ub), x_scale=s)
+    rescaled = bounded_run(solver, lambda y: rosenbrock_residuals(s * y), x0 / s, (lb / s, ub / s))
+    assert scaled.converged, scaled.message
+    assert torch.equal(scaled.x, s * rescaled.x)
+    counts = ("n_iter", "n_fun_grad", "n_fun", "n_system")
+    assert [getattr(scaled, c) for c in counts] == [getattr(rescaled, c) for c in counts]
+    assert scaled.x[1].item() == 0.5  # on the bound exactly
+
+
+@pytest.mark.parametrize("solver", list(BOUNDED))
+def test_x_scale_with_bounds_keeps_iterates_in_the_box(solver):
+    """A scale that is not a power of two: x + scale * step can round across a bound, and is clamped in x."""
+    seen = []
+    res = bounded_run(
+        solver,
+        rosenbrock_residuals,
+        torch.tensor([-1.2, 0.4], dtype=D),
+        ROSEN_BOUNDS,
+        x_scale=torch.tensor([0.3, 7.0], dtype=D),
+        callback=lambda info: seen.append(info.x.clone()),
+    )
+    assert res.converged, res.message
+    assert res.x[1].item() == 0.5
+    assert res.x[0].item() == pytest.approx(0.70856, abs=1e-4)
+    assert all(bool((x[1] <= 0.5).all()) for x in seen)
+
+
+@pytest.mark.parametrize("region", ["ellipsoid", "box"])
+def test_jac_scale_with_bounds_makes_the_run_independent_of_the_units(region):
+    """As without bounds: with x = unit * p and the bounds in the same units, the run takes the same steps."""
+    runs = []
+    for unit in (torch.ones(2, dtype=D), torch.tensor([1e4, 1e-3], dtype=D)):
+        start = torch.tensor([1.0, 1.0], dtype=D) / unit
+        bounds = (torch.tensor([0.0, 0.0], dtype=D) / unit, torch.tensor([10.0, 1.5], dtype=D) / unit)
+        res = piazzi.least_squares(
+            lambda p, u=unit: exponential(p, u), start, method="dogleg", region=region, bounds=bounds, x_scale="jac"
+        )
+        assert res.converged, res.message
+        runs.append((res.x * unit, res.n_iter, res.n_system, res.n_fun))
+    assert runs[0][1:] == runs[1][1:]
+    assert torch.allclose(runs[0][0], runs[1][0], rtol=1e-6)
+
+
+def test_bounds_with_a_manifold_other_than_x_scale_are_refused():
+    with pytest.raises(ValueError, match="bounds do not combine with a manifold"):
+        piazzi.least_squares(
+            lambda T: (T - torch.eye(4, dtype=D)).reshape(-1),
+            torch.eye(4, dtype=D),
+            method="dogleg",
+            manifold=piazzi.SE3(),
+            bounds=(-1.0, 1.0),
+        )
+
+
+@pytest.mark.parametrize("start", [(1.0, 1.0), (4.0, 0.2), (0.5, 9.0)])
+def test_jac_scale_with_inactive_bounds_takes_the_unbounded_steps(start):
+    """With infinite bounds and no line search, the bounded ellipsoid takes the unbounded steps, and so must the
+    Jacobian scale: it only grows, from the point that each step starts from, which the bounded path records without
+    retracting through the manifold."""
+    x0 = torch.tensor(start, dtype=D)
+    options = {"method": "dogleg", "x_scale": "jac", "max_line_search_iter": 0}
+    free = piazzi.least_squares(exponential, x0, **options)
+    bounded = piazzi.least_squares(exponential, x0, bounds=(-math.inf, math.inf), **options)
+    assert free.converged and bounded.converged
+    assert torch.equal(free.x, bounded.x)
+    assert (free.n_iter, free.n_system, free.n_fun) == (bounded.n_iter, bounded.n_system, bounded.n_fun)
+
+
+@pytest.mark.parametrize("solver", list(BOUNDED))
+def test_bounds_with_plain_euclidean_vectors_take_the_steps_without_a_manifold(solver):
+    """manifold=piazzi.Euclidean() is plain vectors: bounds take it, as they take x_scale, and nothing changes."""
+    x0 = torch.tensor([-1.2, 0.4], dtype=D)
+    plain = bounded_run(solver, rosenbrock_residuals, x0, ROSEN_BOUNDS)
+    euclidean = bounded_run(solver, rosenbrock_residuals, x0, ROSEN_BOUNDS, manifold=piazzi.Euclidean())
+    assert plain.converged, plain.message
+    assert torch.equal(plain.x, euclidean.x)
+    counts = ("n_iter", "n_fun_grad", "n_fun", "n_system")
+    assert [getattr(plain, c) for c in counts] == [getattr(euclidean, c) for c in counts]
+
+
+def test_line_search_arguments_point_dogleg_to_its_own_search():
+    with pytest.raises(ValueError, match=r"need method='gn'.*max_line_search_iter"):
+        piazzi.least_squares(rosenbrock_residuals, torch.zeros(2, dtype=D), method="dogleg", line_search="gll")

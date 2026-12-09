@@ -16,52 +16,7 @@ import math
 
 import torch
 
-__all__ = ["bounded_direction", "parse_bounds", "projected_gradient_norm"]
-
-
-def parse_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tensor, torch.Tensor]:
-    """Flat ``(lb, ub)`` tensors like ``x`` from the ways ``minimize`` takes bounds, as in SciPy's wrappers.
-
-    A ``(lb, ub)`` pair of floats or tensors of the shape of ``x0``; an ``(n, 2)`` tensor of ``(min, max)`` rows;
-    or an object with ``lb`` and ``ub`` attributes (such as :class:`scipy.optimize.Bounds`, which need not be
-    imported). ``-inf`` / ``inf`` mean no bound. A lower bound above its upper bound is an error.
-    """
-    if hasattr(bounds, "lb") and hasattr(bounds, "ub"):
-        pair = (bounds.lb, bounds.ub)
-    elif isinstance(bounds, torch.Tensor):
-        if bounds.shape != (x.numel(), 2):
-            raise ValueError(f"a tensor of bounds must have shape (n, 2) = {(x.numel(), 2)}, got {tuple(bounds.shape)}")
-        pair = (bounds[:, 0].reshape(shape), bounds[:, 1].reshape(shape))
-    elif isinstance(bounds, (tuple, list)) and len(bounds) == 2:
-        pair = tuple(bounds)
-    else:
-        raise ValueError("bounds must be a (lb, ub) pair, an (n, 2) tensor or an object with lb and ub")
-    if any(isinstance(b, (tuple, list)) for b in pair):
-        # SciPy's per-variable [(min, max), ...] cannot be told apart from a (lb, ub) pair of lists when n = 2, and
-        # would silently pin the variables: refuse every sequence (tensors, arrays and numbers are fine).
-        raise ValueError(
-            "bounds given as lists or tuples are ambiguous (a (lb, ub) pair, or SciPy's per-variable (min, max) "
-            "pairs): pass (lb, ub) as tensors, or an (n, 2) tensor of (min, max) rows"
-        )
-    parts = []
-    for b, none in zip(pair, (-math.inf, math.inf), strict=True):
-        b = torch.as_tensor(none if b is None else b, dtype=x.dtype, device=x.device)  # None: no bound
-        if b.dim() > 0 and b.shape != shape:
-            raise ValueError(f"a bound must be a scalar or have the shape of x0, {tuple(shape)}; got {tuple(b.shape)}")
-        parts.append(b.expand(shape).reshape(-1).clone())
-    lb, ub = parts
-    if not bool((lb <= ub).all()):
-        raise ValueError("infeasible bound: a lower bound exceeds the upper bound")
-    return lb, ub
-
-
-def projected_gradient_norm(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> float:
-    """Max-norm of the projected gradient ``P(x - g) - x`` (the optimality measure of L-BFGS-B)."""
-    pg = g.clone()
-    neg, pos = g < 0, g > 0
-    pg[neg] = torch.maximum(x - ub, g)[neg]  # a step down the gradient stops at the upper bound
-    pg[pos] = torch.minimum(x - lb, g)[pos]
-    return pg.abs().max().item() if pg.numel() else 0.0
+__all__ = ["bounded_direction"]
 
 
 def _compact(S: list[torch.Tensor], Y: list[torch.Tensor], theta: float):

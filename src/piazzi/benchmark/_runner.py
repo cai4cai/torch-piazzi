@@ -54,6 +54,9 @@ class Solver:
         native_trf = self.backend == "native" and self.method == "trf"
         if native_trf and problem.manifold is not None and problem.bounds is not None:
             return "TRF does not support bounds with a manifold"  # it keeps x on a manifold, or within bounds
+        native_dogleg = self.backend == "native" and self.method == "dogleg"
+        if native_dogleg and problem.manifold is not None and problem.bounds is not None:
+            return "dogleg does not support bounds with a manifold"  # its bounds clip x itself, not a tangent step
         if self.backend == "nlopt" and problem.manifold is not None and problem.bounds is not None:
             return "NLopt does not support bounds with a manifold"  # a fixed chart has no box
         if self.backend == "cma" and problem.manifold is not None and problem.bounds is not None:
@@ -68,7 +71,7 @@ class Solver:
 SOLVERS = {
     "lm": Solver("lm", "residual"),
     "gn": Solver("gn", "residual"),
-    "dogleg": Solver("dogleg", "residual"),
+    "dogleg": Solver("dogleg", "residual", bounded=True),
     "trf": Solver("trf", "residual", bounded=True),
     "lm-qr": Solver("lm", "residual", options={"linear_solver": "qr"}),
     "lm-lsmr": Solver("lm", "residual", dependencies=("torchsparsegradutils",), options={"linear_solver": "lsmr"}),
@@ -182,6 +185,7 @@ MGH_NLOPT_SOLVERS = nlopt_solvers("nlopt-", MGH_NLOPT_BUDGET, NLOPT_TOLERANCES)
 MGH_CMA_SOLVERS = cma_solvers("-", CMA_BUDGET)  # opt-in, on both kinds of problem
 MGH_BOUNDED_SOLVERS = {
     "trf": (SOLVERS["trf"], MGH_RESIDUAL_BUDGET),
+    "dogleg": MGH_SOLVERS["dogleg"],  # the ellipsoid with Ceres's projected line search
     "dogleg-box": (Solver("dogleg", "residual", bounded=True, options={"region": "box"}), MGH_RESIDUAL_BUDGET),
     "lbfgs": MGH_SOLVERS["lbfgs"],  # L-BFGS-B: the projected L-BFGS of piazzi.lbfgs with bounds
 }

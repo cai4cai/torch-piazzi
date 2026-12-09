@@ -124,7 +124,7 @@ def minimize(
             Supported by every method that takes the keyword: the native ``"lbfgs"``, ``"bfgs"``
             and ``"hzcg"``, the pytorch-minimize methods and :class:`torch.optim.Optimizer` methods
             (the last two by an exact change of variables, or in the chart with a manifold).
-            It does not combine with ``bounds``. Default: ``None``
+            With ``bounds`` (``"lbfgs"``), as in :func:`piazzi.lbfgs`. Default: ``None``
         bounds (tuple or Tensor, optional): as in :func:`piazzi.lbfgs`: ``(lb, ub)``, an ``(n, 2)`` tensor or a
             :class:`scipy.optimize.Bounds`, to
             minimise subject to ``lb <= x <= ub``. Only ``method="lbfgs"`` supports it (L-BFGS-B, see

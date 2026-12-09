@@ -254,7 +254,7 @@ def _is_jac(x_scale: XScale | None) -> bool:
     return isinstance(x_scale, str) and x_scale == "jac"
 
 
-def _check_x_scale(x_scale: XScale | None, method: str, region: str | None, damping: str | None = None) -> None:
+def _check_x_scale(x_scale: XScale | None, method: str, damping: str | None = None) -> None:
     """Refuse an ``x_scale`` that the method cannot use, before it becomes a scaled manifold."""
     if x_scale is None:
         return
@@ -262,9 +262,6 @@ def _check_x_scale(x_scale: XScale | None, method: str, region: str | None, damp
         raise ValueError("x_scale='jac' does not combine with damping='marquardt': both scale by diag(H)")
     if method == "trf":
         raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
-    if method == "dogleg" and region == "box":
-        # The box is the trust region intersected with the bounds, both in x: a scaled box is not implemented (#52).
-        raise ValueError("x_scale is not supported by method='dogleg' with region='box'")
 
 
 def _dispatch(
@@ -272,13 +269,17 @@ def _dispatch(
 ) -> OptimizeResult:
     """Run the solver that ``method`` names, for :func:`least_squares` and :func:`least_squares_system`."""
     if method in ("trf", "dogleg") and any(k in kwargs for k in ("line_search", "gll_memory", "zh_eta")):
-        raise ValueError(f"line_search, gll_memory and zh_eta need method='gn': method={method!r} has no line search")
+        # They choose among gn's searches; dogleg's projected search (with bounds) is set by max_line_search_iter.
+        raise ValueError(
+            f"line_search, gll_memory and zh_eta need method='gn': method={method!r} does not take them"
+            + (" (its projected line search with bounds is set by max_line_search_iter)" if method == "dogleg" else "")
+        )
     if method == "trf":
         return trf(system, x0, bounds=bounds, has_aux=has_aux, manifold=manifold, **kwargs)
     if method == "dogleg":
         return dogleg(system, x0, has_aux=has_aux, manifold=manifold, bounds=bounds, **kwargs)
     if bounds is not None:
-        raise ValueError(f"bounds need method='trf' or method='dogleg' with region='box', got method={method!r}")
+        raise ValueError(f"bounds need method='trf' or method='dogleg', got method={method!r}")
     return gauss_newton(system, x0, method=method, has_aux=has_aux, manifold=manifold, **kwargs)
 
 
@@ -322,9 +323,9 @@ def least_squares_system(
             :func:`piazzi.least_squares`. ``system`` stays in the variables ``x``: ``g``, ``H`` and ``J`` are
             rescaled for the solver, which makes new tensors (another copy of ``J`` or ``H``). ``x_scale="jac"`` is
             SciPy's scaling by the column norms of ``J``, as in :func:`piazzi.least_squares`, taken from the
-            model's ``J`` or ``diag(H)`` (a matrix-free model needs ``diag=``). Not supported by ``method="trf"`` or
-            ``region="box"``. Default: ``None``
-        bounds (tuple, optional): ``(lb, ub)`` for ``method="trf"`` or ``method="dogleg", region="box"``.
+            model's ``J`` or ``diag(H)`` (a matrix-free model needs ``diag=``). Not supported by ``method="trf"``;
+            with ``bounds`` (``method="dogleg"``), as in :func:`piazzi.least_squares`. Default: ``None``
+        bounds (tuple, optional): ``(lb, ub)`` for ``method="trf"`` or ``method="dogleg"``.
             See :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
         value_fun (Callable, optional): ``value_fun(x) -> loss``, the loss alone, which the solvers use for the
             trial points that they only need to compare (a rejected trial of Levenberg-Marquardt, a line-search
@@ -357,7 +358,7 @@ def least_squares_system(
         gn True
         dogleg True
     """
-    _check_x_scale(x_scale, method, kwargs.get("region"), kwargs.get("damping"))
+    _check_x_scale(x_scale, method, kwargs.get("damping"))
     if _is_jac(x_scale):
         scaled = JacobianScaled(Euclidean() if manifold is None else manifold)
         system = _jacobian_scale_system(system, scaled, has_aux)
@@ -436,9 +437,11 @@ def least_squares(
             with the Jacobian or ``diag(H)`` (``"lm"``, ``"gn"``, ``"dogleg"``, a matrix-free model needs
             ``diag=``) and does not combine with ``damping="marquardt"``, which scales by the same
             ``diag(H)``. Not supported by ``method="trf"``, which scales its variables by itself (see
-            ``damping``), or by ``region="box"``. Default: ``None``
+            ``damping``). With ``bounds`` (``method="dogleg"``), ``x`` stays in its own units, where the bounds
+            are, and the run takes the steps of the problem in ``y`` with the bounds divided by ``x_scale``.
+            Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``
-            (``-inf`` / ``inf`` for none), for ``method="trf"`` or ``method="dogleg", region="box"``;
+            (``-inf`` / ``inf`` for none), for ``method="trf"`` or ``method="dogleg"`` (either ``region``);
             see :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
         jac (Callable, optional): ``jac(x) -> J``, the Jacobian of ``fun`` at ``x`` of shape ``(m, n)``, in place of
             autodiff, as in :func:`scipy.optimize.least_squares` (with a ``manifold``, in tangent coordinates, see
@@ -483,7 +486,7 @@ def least_squares(
         >>> res.x
         tensor([2.5026, 1.3005])
     """
-    _check_x_scale(x_scale, method, kwargs.get("region"), kwargs.get("damping"))
+    _check_x_scale(x_scale, method, kwargs.get("damping"))
     if jacobian_mode == "products":
         chosen = kwargs.get("linear_solver")
         # "qr" and "lsmr" are named here rather than resolved: resolving "lsmr" imports an optional dependency

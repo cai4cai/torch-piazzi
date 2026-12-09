@@ -1,4 +1,5 @@
-"""Bound-constrained tests ported from Ceres Solver, run on :func:`piazzi.trf` and on bounded :func:`piazzi.lbfgs`.
+"""Bound-constrained tests ported from Ceres Solver, run on :func:`piazzi.trf`, :func:`piazzi.dogleg` and bounded
+:func:`piazzi.lbfgs`.
 
 Sources (ceres-solver, master; the licence is in ``piazzi/benchmark/_mgh.py``):
 
@@ -13,7 +14,10 @@ Sources (ceres-solver, master; the licence is in ``piazzi/benchmark/_mgh.py``):
 Differences from Ceres:
 
 - Ceres projects a starting point outside the bounds onto them. :func:`piazzi.lbfgs` does too, but
-  :func:`piazzi.trf` raises (as SciPy's does), so the starting points are projected here.
+  :func:`piazzi.trf` and :func:`piazzi.dogleg` raise (as SciPy's do), so the starting points are projected here.
+- Ceres runs these with its default Levenberg-Marquardt strategy; the ``dogleg-*`` solvers run its dog-leg strategy
+  in the ellipsoid, with the projected line search that Ceres adds for bounds (traditional and subspace, identity
+  and Jacobi scaling, ``damping="marquardt"``).
 - Ceres's line-search minimiser (its L-BFGS) rejects bounds (``line_search_preprocessor_test.cc``,
   ``ParameterBlockHasBounds``); piazzi's bounded L-BFGS is L-BFGS-B, so that test is not ported.
 - The residual of the objective in :func:`piazzi.lbfgs` is ``0.5 * |r|^2``, as in Ceres (the problems' optima
@@ -30,7 +34,12 @@ import torch
 import piazzi
 import piazzi.benchmark
 
-SOLVERS = ["trf-exact", "trf-subspace", "lbfgs"]
+SOLVERS = ["trf-exact", "trf-subspace", "dogleg-traditional", "dogleg-subspace", "dogleg-marquardt", "lbfgs"]
+DOGLEG = {
+    "dogleg-traditional": {},
+    "dogleg-subspace": {"dogleg_type": "subspace"},
+    "dogleg-marquardt": {"damping": "marquardt"},
+}
 
 
 def solve(solver, fun, x0, bounds):
@@ -45,6 +54,10 @@ def solve(solver, fun, x0, bounds):
             xtol=1e-9,  # relative: an absolute step_tol is out of reach at |x| ~ 1e6 (Brown badly scaled)
             max_step=1e7,
         )
+    if solver in DOGLEG:
+        return piazzi.least_squares(
+            fun, x0, method="dogleg", bounds=bounds, max_iter=1000, step_tol=1e-10, **DOGLEG[solver]
+        )
     tr_solver = solver.split("-")[1]
     return piazzi.least_squares(
         fun, x0, method="trf", bounds=bounds, tr_solver=tr_solver, max_iter=1000, step_tol=1e-10
@@ -55,9 +68,17 @@ def solve(solver, fun, x0, bounds):
 GULF = "Gulf from a far start: the cost is flat there (exp(-large)) and the solver stops above the optimum"
 WOOD = "Wood: L-BFGS-B with an Armijo search ends in another local minimum (SciPy's, with a Wolfe search, does not)"
 POWELL = "Powell badly scaled from a start on the bounds: SciPy's L-BFGS-B also stops far from the optimum"
+DOGLEG_WOOD = "Wood: dogleg ends in another constrained local minimum (its projected gradient vanishes), as box mode"
+GULF_FLAT = (
+    "Gulf with Jacobi scaling: the first step reaches the flat corner x1 = 1e-16, x2 = 0, where the loss is constant"
+    " (the projected gradient is zero)"
+)
 XFAIL = {
     ("trf-exact", "mgh.pb11", 2): GULF,
     ("trf-subspace", "mgh.pb11", 2): GULF,
+    **{(solver, "mgh.pb11", 2): GULF for solver in DOGLEG},
+    **{(s, "mgh.pb14", trial): DOGLEG_WOOD for s in ("dogleg-traditional", "dogleg-subspace") for trial in (0, 1, 2)},
+    ("dogleg-marquardt", "mgh.pb11", 0): GULF_FLAT,
     ("lbfgs", "mgh.pb11", 1): GULF,
     ("lbfgs", "mgh.pb11", 2): GULF,
     ("lbfgs", "mgh.pb3", 0): POWELL,
@@ -97,8 +118,8 @@ def test_gradient_tolerance_convergence_updates_step(solver):
     res = solve(solver, lambda x: 10.0 - torch.exp(x), x0, bounds)
     expected_cost = 0.5 * (10.0 - math.exp(3.0)) ** 2
     assert res.converged, res.message
-    # L-BFGS-B reaches the bound exactly; trf stays strictly inside it, within a few ulps.
-    assert res.x.item() == pytest.approx(3.0, abs=1e-12 if solver == "lbfgs" else 1e-9)
+    # L-BFGS-B and dogleg reach the bound exactly; trf stays strictly inside it, within a few ulps.
+    assert res.x.item() == pytest.approx(3.0, abs=1e-9 if solver.startswith("trf") else 1e-12)
     assert res.fun.item() == pytest.approx(expected_cost, rel=1e-9)
     assert res.x.item() >= 3.0
 

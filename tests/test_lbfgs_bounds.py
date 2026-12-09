@@ -18,7 +18,8 @@ import torch
 from problems import rosen
 
 import piazzi
-from piazzi._lbfgsb import _cauchy_point, _compact, bounded_direction, projected_gradient_norm
+from piazzi._bounds import projected_gradient_norm
+from piazzi._lbfgsb import _cauchy_point, _compact, bounded_direction
 
 INF = math.inf
 LINE_SEARCHES = ["armijo", "strong_wolfe", "hager_zhang"]
@@ -255,8 +256,8 @@ def test_float32():
 
 def test_bounds_are_rejected_where_they_cannot_work():
     x0 = t(0.5, 0.5)
-    with pytest.raises(ValueError, match="manifold"):
-        piazzi.lbfgs(power2, x0, bounds=(0.0, 1.0), manifold=piazzi.Euclidean())
+    with pytest.raises(ValueError, match="manifold"):  # a curved one: plain vectors (Euclidean) are fine
+        piazzi.lbfgs(lambda R: R.sum(), torch.eye(3, dtype=torch.float64), bounds=(-1.0, 1.0), manifold=piazzi.SO3())
     with pytest.raises(ValueError, match="lbfgs"):
         piazzi.minimize(power2, x0, method=torch.optim.LBFGS, bounds=(0.0, 1.0))
     with pytest.raises(ValueError, match="shape"):

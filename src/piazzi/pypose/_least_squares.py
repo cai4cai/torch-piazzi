@@ -11,7 +11,7 @@ import torch
 from torch import nn
 
 from .._charts import ScaledVariables
-from .._common import Callback, IterationInfo, OptimizeResult, detach_tree, split_aux
+from .._common import Callback, IterationInfo, OptimizeResult, detach_tree, rounding_noise, split_aux
 from .._manifolds import SE3, SO3, Euclidean, Manifold, XScale
 
 __all__ = ["least_squares"]
@@ -366,7 +366,7 @@ def least_squares(
         cost = float(cost_t)
         x_new = current()
         n_iter = it + 1
-        noise = 8 * eps * cost_old
+        noise = rounding_noise(cost_old, x0.dtype)
         step = tangent_step(x_new, x_old) if math.isfinite(cost) else math.inf
         # Relative to the scale of x (a tangent step on a LieTensor is already scale free).
         scale = 1.0 if is_lie else max(float(x_old.abs().max()), float(x_new.abs().max()))

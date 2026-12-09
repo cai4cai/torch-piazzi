@@ -13,16 +13,18 @@ from ._common import (
     Callback,
     IterationInfo,
     OptimizeResult,
+    below_noise,
     check_tolerances,
     check_x0,
     function_change_small,
     gradient_small,
     relative_step_small,
     retract,
+    rounding_noise,
     transfer,
     unmoved,
 )
-from ._line_search import NONMONOTONE_SEARCHES, NonmonotoneTracker, check_nonmonotone
+from ._line_search import NONMONOTONE_SEARCHES, NonmonotoneTracker, backtrack, check_nonmonotone
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
@@ -352,10 +354,6 @@ def gauss_newton(
         counts["f"] += 1
         return loss.detach(), None, None
 
-    def noise(f_val):
-        """Rounding noise of a loss value ``f_val`` in the objective's dtype."""
-        return 8 * torch.finfo(f.dtype).eps * abs(f_val)
-
     def short(step_vec, x_at):
         """Whether a step is below ``step_tol`` (max-norm) or ``xtol`` (relative, 2-norm) from ``x_at``."""
         if step_vec.abs().max().item() < step_tol:
@@ -367,12 +365,7 @@ def gauss_newton(
     def at_noise_floor(f_new, f_val, step):
         # A step below step_tol whose value went up by no more than rounding noise: we are at a
         # minimiser to working precision, so the step counts as accepted (and converged).
-        return step < step_tol and f_new <= f_val + noise(f_val)
-
-    def below_noise(pred, f_new, f_val):
-        # The model promises less than rounding noise and the value did not measurably go up:
-        # a failed step here means we are at a minimiser to working precision.
-        return pred <= noise(f_val) and math.isfinite(f_new) and f_new <= f_val + noise(f_val)
+        return step < step_tol and f_new <= f_val + rounding_noise(f_val, f.dtype)
 
     def armijo_ok(fn, f_val, t, gtd, d):
         # A non-finite trial value (NaN, or -inf, which would pass `<=`) is never accepted. The
@@ -598,27 +591,36 @@ def gauss_newton(
             f_new, aux_new, mc_new = eval_sys(x_new)
             fn = f_new.item()
             full_unmoved = distance and math.isfinite(fn) and unmoved(manifold, x, x_new)
-            n_bt = 0
 
-            while not armijo_ok(fn, f_val, t, gtd, d) and n_bt < max_backtracks:
-                t *= 0.5
-                x_new = retract(manifold, x, t * dx)
+            def evaluate(t_next, x=x, dx=dx):
+                nonlocal x_new, f_new, aux_new, mc_new
+                x_new = retract(manifold, x, t_next * dx)
                 if torch.equal(x_new, x):  # backtracked to a step that does not change x: failure
-                    break
+                    return None
                 mc_new = None  # the model of the trial that failed is let go before the next one is evaluated
                 f_new, aux_new, mc_new = eval_trial(x_new)
-                fn = f_new.item()
-                n_bt += 1
-            if torch.equal(x_new, x) or not armijo_ok(fn, f_val, t, gtd, d):
+                return f_new.item()
+
+            t, fn, ok = backtrack(
+                t,
+                fn,
+                lambda f, t_, f_val=f_val, gtd=gtd, d=d: armijo_ok(f, f_val, t_, gtd, d),
+                lambda t_, _: 0.5 * t_,
+                evaluate,
+                max_backtracks,
+            )
+            if torch.equal(x_new, x) or not ok:
                 if full_unmoved:
                     notify(it, f_start, False)
                     return result(it + 1, True, "step below the resolution of x")
                 # Only a Gauss-Newton step says, by a predicted decrease below the noise, that the minimiser is
                 # reached: the gradient step of the fallback does not (a small gradient is not a small distance).
-                at_noise = newton and below_noise(-gtd, fn, f_val)
+                at_noise = newton and below_noise(-gtd, fn, f_val, f.dtype)
                 if at_noise and inexact_linear:
                     strict_step = gauss_newton_step(mc)
-                    at_noise = strict_step is not None and below_noise(-torch.dot(gc, strict_step).item(), fn, f_val)
+                    at_noise = strict_step is not None and below_noise(
+                        -torch.dot(gc, strict_step).item(), fn, f_val, f.dtype
+                    )
                 notify(it, f_start, False)
                 if at_noise:
                     return result(it + 1, True, "predicted decrease below rounding noise")
@@ -749,13 +751,13 @@ def gauss_newton(
                     if gn_checked:
                         notify(it, f_start, False)
                         return result(it + 1, True, "step below the resolution of x")
-            if below_noise(pred_first, fn, f_val):
+            if below_noise(pred_first, fn, f_val, f.dtype):
                 # The damped first trial's prediction may be small only because lam is large:
                 # the undamped Gauss-Newton step's prediction must be below the noise too.
                 if gn_pred is None:  # without a Gauss-Newton descent step, no evidence (inf)
                     d_gn = gauss_newton_step(mc)
                     gn_pred = math.inf if d_gn is None else predicted_decrease(mc, d_gn)
-                if below_noise(gn_pred, fn, f_val):
+                if below_noise(gn_pred, fn, f_val, f.dtype):
                     notify(it, f_start, False)
                     return result(it + 1, True, "predicted decrease below rounding noise")
             stop = notify(it, f_start, False)

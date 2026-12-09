@@ -12,9 +12,9 @@ import nlopt
 import numpy as np
 import torch
 
+from .._bounds import parse_bounds
 from .._charts import FixedAnchor, ScaledVariables, chart_for
 from .._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, split_aux
-from .._lbfgsb import parse_bounds
 from .._manifolds import Manifold, XScale
 from .._numpy import n2t, t2n
 from .._poll import noise, poll_points, poll_step

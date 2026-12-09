@@ -21,7 +21,7 @@ import torch
 from problems import fun_2d_trivial, fun_broyden_tridiagonal, fun_rosenbrock, fun_trivial
 
 import piazzi
-from piazzi._lbfgsb import projected_gradient_norm
+from piazzi._bounds import projected_gradient_norm
 
 INF = math.inf
 
@@ -38,9 +38,12 @@ def optimality(fun, x, lb, ub):
     return projected_gradient_norm(x, g, lb, ub)
 
 
-def run(fun, x0, bounds=None, **kwargs):
+REGIONS = ["box", "ellipsoid"]
+
+
+def run(region, fun, x0, bounds=None, **kwargs):
     kwargs.setdefault("max_iter", 500)
-    return piazzi.least_squares(fun, x0, method="dogleg", region="box", bounds=bounds, **kwargs)
+    return piazzi.least_squares(fun, x0, method="dogleg", region=region, bounds=bounds, **kwargs)
 
 
 def feasible(x, bounds):
@@ -50,50 +53,56 @@ def feasible(x, bounds):
 # Argument checks.
 
 
-def test_inconsistent():
+@pytest.mark.parametrize("region", REGIONS)
+def test_inconsistent(region):
     """SciPy: BoundsMixin.test_inconsistent."""
     with pytest.raises(ValueError, match="infeasible bound"):
-        run(fun_trivial, t(2.0), (10.0, 0.0))
+        run(region, fun_trivial, t(2.0), (10.0, 0.0))
 
 
-def test_infeasible():
+@pytest.mark.parametrize("region", REGIONS)
+def test_infeasible(region):
     """SciPy: BoundsMixin.test_infeasible."""
     with pytest.raises(ValueError, match="outside bounds"):
-        run(fun_trivial, t(2.0), (3.0, 4.0))
+        run(region, fun_trivial, t(2.0), (3.0, 4.0))
 
 
-def test_wrong_number():
+@pytest.mark.parametrize("region", REGIONS)
+def test_wrong_number(region):
     """SciPy: BoundsMixin.test_wrong_number."""
     with pytest.raises(ValueError, match="pair"):
-        run(fun_trivial, t(2.0), (1.0, 2.0, 3.0))
+        run(region, fun_trivial, t(2.0), (1.0, 2.0, 3.0))
 
 
-def test_inconsistent_shape():
+@pytest.mark.parametrize("region", REGIONS)
+def test_inconsistent_shape(region):
     """SciPy: BoundsMixin.test_inconsistent_shape. A bound is a scalar or has the shape of x0: no broadcasting."""
     with pytest.raises(ValueError, match="shape"):
-        run(fun_trivial, t(2.0), (1.0, t(2.0, 3.0)))
+        run(region, fun_trivial, t(2.0), (1.0, t(2.0, 3.0)))
     with pytest.raises(ValueError, match="shape"):
-        run(fun_rosenbrock, t(1.0, 2.0), (t(0.0), t(3.0, 4.0)))
+        run(region, fun_rosenbrock, t(1.0, 2.0), (t(0.0), t(3.0, 4.0)))
 
 
 # Solutions in and on the bounds.
 
 
-def test_in_bounds():
+@pytest.mark.parametrize("region", REGIONS)
+def test_in_bounds(region):
     """SciPy: BoundsMixin.test_in_bounds (the solution is inside, then exactly on the lower bound)."""
-    res = run(fun_trivial, t(2.0), (-1.0, 3.0))
+    res = run(region, fun_trivial, t(2.0), (-1.0, 3.0))
     assert res.converged, res.message
     assert torch.allclose(res.x, t(0.0), atol=1e-4) and -1 <= res.x.item() <= 3
-    res = run(fun_trivial, t(2.0), (0.5, 3.0))
+    res = run(region, fun_trivial, t(2.0), (0.5, 3.0))
     assert res.converged, res.message
     assert res.x.item() == 0.5
 
 
-def test_bounds_shape():
+@pytest.mark.parametrize("region", REGIONS)
+def test_bounds_shape(region):
     """SciPy: BoundsMixin.test_bounds_shape."""
     x0 = t(1.0, 1.0)
-    run_ = lambda b: run(fun_2d_trivial, x0, b).x  # noqa: E731
-    assert torch.allclose(run(fun_2d_trivial, x0).x, t(0.0, 0.0), atol=1e-6)
+    run_ = lambda b: run(region, fun_2d_trivial, x0, b).x  # noqa: E731
+    assert torch.allclose(run(region, fun_2d_trivial, x0).x, t(0.0, 0.0), atol=1e-6)
     assert torch.equal(run_((0.5, t(2.0, 2.0))), t(0.5, 0.5))
     assert torch.equal(run_((t(0.3, 0.2), 3.0)), t(0.3, 0.2))
     assert torch.allclose(run_((t(-1.0, 0.5), t(1.0, 3.0))), t(0.0, 0.5), atol=1e-5)
@@ -110,12 +119,13 @@ def test_bounds_shape():
         ([-1.2, 1.0], [-50.0, 0.0], [0.5, 100.0]),
     ],
 )
-def test_rosenbrock_bounds(x0, lb, ub):
+@pytest.mark.parametrize("region", REGIONS)
+def test_rosenbrock_bounds(x0, lb, ub, region):
     """SciPy: test_rosenbrock_bounds, for method='dogbox'."""
     bounds = (torch.as_tensor(lb, dtype=torch.float64), torch.as_tensor(ub, dtype=torch.float64))
     bounds = tuple(b.expand(2).clone() if b.dim() == 0 else b for b in bounds)
     # SciPy's xtol is 1e-8: piazzi's step_tol (absolute, 1e-5 by default) is tightened to match.
-    res = run(fun_rosenbrock, t(*x0), bounds, gtol=1e-8, step_tol=1e-10)
+    res = run(region, fun_rosenbrock, t(*x0), bounds, gtol=1e-8, step_tol=1e-10)
     assert res.converged, res.message
     assert optimality(fun_rosenbrock, res.x, *bounds) < 1e-5, res
     assert feasible(res.x, bounds)
@@ -131,13 +141,14 @@ def broyden_with_bounds(n=100, seed=123440):
     return torch.minimum(torch.maximum(x0, lb), ub), lb, ub
 
 
+@pytest.mark.parametrize("region", REGIONS)
 @pytest.mark.parametrize("which", ["lb", "ub", "both"])
-def test_with_bounds(which):
+def test_with_bounds(which, region):
     """SciPy: SparseMixin.test_with_bounds (BroydenTridiagonal with a lower, an upper, or both bounds)."""
     x0, lb, ub = broyden_with_bounds()
     inf = torch.full_like(x0, INF)
     bounds = {"lb": (lb, inf), "ub": (-inf, ub), "both": (lb, ub)}[which]
-    res = run(fun_broyden_tridiagonal, x0, bounds, gtol=1e-10, step_tol=1e-12)
+    res = run(region, fun_broyden_tridiagonal, x0, bounds, gtol=1e-10, step_tol=1e-12)
     assert res.converged, res.message
     assert optimality(fun_broyden_tridiagonal, res.x, *bounds) < 1e-8, res.message
     assert feasible(res.x, bounds)

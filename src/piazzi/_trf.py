@@ -20,17 +20,20 @@ from collections.abc import Callable
 
 import torch
 
+from ._bounds import in_box, make_strictly_feasible, parse_strict_bounds, step_to_bound
 from ._common import (
     LINALG_ERROR,
     Callback,
     IterationInfo,
     OptimizeResult,
+    below_noise,
     check_tolerances,
     check_x0,
     function_change_small,
     gradient_small,
     relative_step_small,
     retract,
+    rounding_noise,
     transfer,
     unmoved,
 )
@@ -60,19 +63,6 @@ def _cl_scaling(x, g, lb, ub):
     return v, dv
 
 
-def _step_size_to_bound(x, s, lb, ub):
-    """The positive ``t`` at which ``x + t s`` first reaches a bound, and which entries hit it (sign of ``s``)."""
-    nonzero = s != 0
-    steps = torch.full_like(x, math.inf)
-    steps[nonzero] = torch.maximum((lb - x)[nonzero] / s[nonzero], (ub - x)[nonzero] / s[nonzero])
-    min_step = steps.min().item()
-    return min_step, (steps == min_step) * torch.sign(s)
-
-
-def _in_bounds(x, lb, ub):
-    return bool(((x >= lb) & (x <= ub)).all())
-
-
 def _intersect_trust_region(x, s, radius):
     """The negative and positive ``t`` with ``|x + t s| = radius`` for ``x`` inside the ball."""
     a = torch.dot(s, s).item()
@@ -94,28 +84,6 @@ def _minimize_quadratic_1d(a, b, lo, hi, c=0.0):
     values = [t * (a * t + b) + c for t in candidates]
     i = min(range(len(candidates)), key=values.__getitem__)
     return candidates[i], values[i]
-
-
-def _make_strictly_feasible(x, lb, ub, rstep=0.0):
-    """Move entries at or beyond a bound (within ``rstep``, relative) just inside it.
-
-    With ``rstep = 0`` an entry moves to the adjacent floating-point number inside the bound; with
-    ``rstep > 0`` to ``rstep * max(1, |bound|)`` from it (SciPy's ``make_strictly_feasible``). Done on the
-    CPU in ``x``'s dtype (``torch.nextafter`` is not available everywhere).
-    """
-    dev = x.device
-    xc, lbc, ubc = x.cpu().clone(), lb.cpu(), ub.cpu()
-    below = torch.isfinite(lbc) & (xc - lbc <= rstep * lbc.abs().clamp(min=1))
-    above = torch.isfinite(ubc) & (ubc - xc <= rstep * ubc.abs().clamp(min=1))
-    if rstep == 0:
-        xc[below] = torch.nextafter(lbc, ubc)[below]
-        xc[above] = torch.nextafter(ubc, lbc)[above]
-    else:
-        xc[below] = (lbc + rstep * lbc.abs().clamp(min=1))[below]
-        xc[above] = (ubc - rstep * ubc.abs().clamp(min=1))[above]
-    bad = (xc < lbc) | (xc > ubc)  # the bounds are one ulp apart: take the middle
-    xc[bad] = 0.5 * (lbc[bad] + ubc[bad])
-    return xc.to(dev)
 
 
 def _scale_inverse(mc, damping, previous=None):
@@ -361,26 +329,11 @@ def trf(
     callback = with_progress(callback, verbose)
     linear_solver = resolve_linear_solver(linear_solver)
     x, shape = check_x0(x0, manifold)
-    if bounds is None:
-        lb = torch.full_like(x, -math.inf)
-        ub = torch.full_like(x, math.inf)
-    else:
-        if not (isinstance(bounds, (tuple, list)) and len(bounds) == 2):
-            raise ValueError("bounds must be a (lb, ub) pair")
-        parts = []
-        for b in bounds:
-            b = torch.as_tensor(b, dtype=x.dtype, device=x.device)
-            if b.dim() > 0 and b.shape != shape:  # like SciPy: a scalar, or exactly the shape of x0
-                raise ValueError(
-                    f"a bound must be a scalar or have the shape of x0, {tuple(shape)}; got {tuple(b.shape)}"
-                )
-            parts.append(b.expand(shape).reshape(-1).clone())
-        lb, ub = parts
-        if not bool((lb < ub).all()):
-            raise ValueError("each lower bound must be strictly less than the upper bound")
-        if not _in_bounds(x, lb, ub):
+    lb, ub = parse_strict_bounds(bounds, x, shape)
+    if bounds is not None:
+        if not in_box(x, lb, ub):
             raise ValueError("x0 is infeasible: it lies outside the bounds")
-        x = _make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
+        x = make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
     counts = {"sys": 0, "f": 0, "linear": 0}
 
     def count_linear(iterations):
@@ -420,12 +373,6 @@ def trf(
 
     def host(t):
         return transfer(t, solve_device, solve_dtype)
-
-    def noise(f_val):
-        return 8 * torch.finfo(f.dtype).eps * abs(f_val)
-
-    def below_noise(pred, f_new, f_val):
-        return pred <= noise(f_val) and math.isfinite(f_new) and f_new <= f_val + noise(f_val)
 
     def solve(mc, ridge):
         return mc._solve(ridge, linear_solver, report_iterations=count_linear)
@@ -555,17 +502,18 @@ def trf(
             """The best of the trust-region, reflected and Cauchy steps: ``(step, step_h, predicted decrease)``."""
             p_h = self.tr_step(radius)
             p = self.d * p_h
-            if manifold is not None or _in_bounds(x_h + p, lb_h, ub_h):
+            if manifold is not None or in_box(x_h + p, lb_h, ub_h):
                 return p, p_h, -self.value(p_h)
             theta, d = self.theta, self.d
-            p_stride, hits = _step_size_to_bound(x_h, p, lb_h, ub_h)
+            p_stride, faces = step_to_bound(x_h, p, lb_h, ub_h)
+            hits = faces * torch.sign(p)
             r_h = p_h.clone()
             r_h[hits != 0] *= -1
             r = d * r_h
             p, p_h = p * p_stride, p_h * p_stride  # restrict the step so that it hits the bound
             x_on_bound = x_h + p
             _, to_tr = _intersect_trust_region(p_h, r_h, radius)
-            to_bound, _ = _step_size_to_bound(x_on_bound, r, lb_h, ub_h)
+            to_bound, _ = step_to_bound(x_on_bound, r, lb_h, ub_h)
             r_stride = min(to_bound, to_tr)
             if r_stride > 0:
                 r_stride_l = (1 - theta) * p_stride / r_stride
@@ -584,7 +532,7 @@ def trf(
             ag_h = -self.g_h
             ag = d * ag_h
             to_tr = radius / ag_h.norm().item()
-            to_bound, _ = _step_size_to_bound(x_h, ag, lb_h, ub_h)
+            to_bound, _ = step_to_bound(x_h, ag, lb_h, ub_h)
             ag_stride = theta * to_bound if to_bound < to_tr else to_tr
             a, b, _ = self.quad_1d(ag_h)
             ag_stride, ag_value = _minimize_quadratic_1d(a, b, 0.0, ag_stride)
@@ -608,7 +556,7 @@ def trf(
     else:
         x_h = tangent_origin
         lb_h, ub_h = torch.full_like(x_h, -math.inf), torch.full_like(x_h, math.inf)
-    lb_cpu, ub_cpu = lb.cpu(), ub.cpu()  # _make_strictly_feasible works on the CPU, at every trial
+    lb_cpu, ub_cpu = lb.cpu(), ub.cpu()  # make_strictly_feasible works on the CPU, at every trial
     radius = initial_radius if initial_radius is not None else _default_radius(x_h, mc, lb_h, ub_h, damping)
     radius0 = radius
     new_model, rejections = True, 0
@@ -634,7 +582,7 @@ def trf(
         step_h_norm = step_h.norm().item()
         x_new = retract(manifold, x, transfer(step, x.device, x.dtype))
         if bounds is not None:
-            x_new = _make_strictly_feasible(x_new, lb_cpu, ub_cpu)
+            x_new = make_strictly_feasible(x_new, lb_cpu, ub_cpu)
         moved = not torch.equal(x_new, x)
         repeated = rejected is not None and torch.equal(x_new, rejected[0])
         if not moved:
@@ -655,7 +603,7 @@ def trf(
             moved
             and not repeated
             and finite
-            and (fn < f_val or (pred <= 0 and fn <= f_val) or (short and fn <= f_val + noise(f_val)))
+            and (fn < f_val or (pred <= 0 and fn <= f_val) or (short and fn <= f_val + rounding_noise(f_val, f.dtype)))
         )
         if manifold is not None and accept and mc_new is None:
             # A value-only trial on a manifold is checked against the system's loss before it is accepted. The system
@@ -664,16 +612,16 @@ def trf(
             f_new, aux_new, mc_new = eval_sys(x_new)
             fn = f_new.item()
             finite = math.isfinite(fn)
-            accept = finite and fn <= f_val + noise(f_val)
+            accept = finite and fn <= f_val + rounding_noise(f_val, f.dtype)
         actual = f_val - fn
         ratio = actual / pred if pred > 0 else (1.0 if pred == actual == 0 else 0.0)
         radius_before = radius
-        small = short and fn <= f_val + noise(f_val)
+        small = short and fn <= f_val + rounding_noise(f_val, f.dtype)
         # No measurable decrease from a trial step below step_tol: no step at that scale can improve the loss
         # (a singular minimiser, where the Gauss-Newton step is no distance estimate and the radius collapses).
         # Only a radius that has shrunk below its initial value counts as collapsed: an x0 on a bound starts
         # with a radius of about 1e-10, whose tiny first steps say nothing about the minimiser.
-        stalled = small and finite and pred <= noise(f_val) and radius_before < radius0
+        stalled = small and finite and pred <= rounding_noise(f_val, f.dtype) and radius_before < radius0
         if first_trial == "auto" and rejections == 0:
             full_first = accept
         # SciPy's radius rule, on every trial.
@@ -721,7 +669,7 @@ def trf(
                     gn_unmoved = unmoved(manifold, x, gn_x)
                 if gn_unmoved:
                     return result(it + 1, True, "step below the resolution of x")
-                if model.gn_pred is not None and below_noise(model.gn_pred, fn, f_val):
+                if model.gn_pred is not None and below_noise(model.gn_pred, fn, f_val, f.dtype):
                     return result(it + 1, True, "predicted decrease below rounding noise")
             if not radius > 0:
                 return result(it + 1, False, "trust region collapsed")

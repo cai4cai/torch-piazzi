@@ -20,7 +20,8 @@ import torch
 from problems import fun_2d_trivial, fun_broyden_tridiagonal, fun_rosenbrock, fun_trivial
 
 import piazzi
-from piazzi._trf import _cl_scaling, _default_radius, _make_strictly_feasible
+from piazzi._bounds import make_strictly_feasible
+from piazzi._trf import _cl_scaling, _default_radius
 
 INF = math.inf
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
@@ -84,8 +85,18 @@ def test_bounds_need_trf_and_no_manifold():
     for method in ("lm", "gn"):
         with pytest.raises(ValueError, match="trf"):
             piazzi.least_squares(fun_trivial, t(2.0), method=method, bounds=(-3.0, 3.0))
-    with pytest.raises(ValueError, match="region='box'"):
-        piazzi.least_squares(fun_trivial, t(2.0), method="dogleg", bounds=(-3.0, 3.0))
+    # dogleg takes bounds in either region (#114), with plain vectors but not with a curved manifold.
+    assert piazzi.least_squares(fun_trivial, t(2.0), method="dogleg", bounds=(-3.0, 3.0)).converged
+    euclidean = piazzi.Euclidean()
+    assert piazzi.least_squares(fun_trivial, t(2.0), method="dogleg", bounds=(-3.0, 3.0), manifold=euclidean).converged
+    with pytest.raises(ValueError, match="manifold"):
+        piazzi.least_squares(
+            lambda R: (R - torch.eye(3, dtype=torch.float64)).reshape(-1),
+            torch.eye(3, dtype=torch.float64),
+            method="dogleg",
+            bounds=(-3.0, 3.0),
+            manifold=piazzi.SO3(),
+        )
     with pytest.raises(ValueError, match="manifold"):
         run(fun_trivial, t(2.0), (-3.0, 3.0), manifold=piazzi.Euclidean())
     with pytest.raises(ValueError, match="tr_solver"):
@@ -145,7 +156,7 @@ def broyden_with_bounds(n=100, seed=123440):
     lb = torch.linspace(-2, -1.5, n, dtype=torch.float64) + noise()
     ub = torch.linspace(-0.8, 0.0, n, dtype=torch.float64) + noise()
     x0 = -torch.ones(n, dtype=torch.float64) + noise()
-    return _make_strictly_feasible(x0, lb, ub, rstep=1e-10), lb, ub
+    return make_strictly_feasible(x0, lb, ub, rstep=1e-10), lb, ub
 
 
 @pytest.mark.parametrize("which", ["lb", "ub", "both"])
