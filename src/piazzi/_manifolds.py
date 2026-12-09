@@ -788,7 +788,7 @@ class Scaled(Manifold):
             raise ValueError(
                 f"x_scale must be a number or an array of numbers, got {scale!r}; "
                 "x_scale='jac' is supported by least_squares and least_squares_system with method 'lm', 'gn' or "
-                "'dogleg' (not region='box'); damping='marquardt' is the nearest thing elsewhere"
+                "'dogleg' (without bounds); damping='marquardt' is the nearest thing elsewhere"
             )
         if isinstance(scale, torch.Tensor):
             scale = scale.detach().clone()  # the solver keeps it for the whole run: no aliasing of the caller's tensor

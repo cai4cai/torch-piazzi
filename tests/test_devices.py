@@ -123,14 +123,15 @@ def test_tolerances(device, dtype, placement, method, kwargs, message):
 
 @device_dtype
 @placement
-def test_box_dogleg_keeps_active_bounds_exact(device, dtype, placement):
+@pytest.mark.parametrize("region", ["box", "ellipsoid"])
+def test_dogleg_keeps_active_bounds_exact(device, dtype, placement, region):
     x0 = tensor([0.0, 0.0], device, dtype)
     target = tensor([2.0, 1.0], device, dtype)
     result = piazzi.least_squares(
         lambda x: x - target,
         x0,
         method="dogleg",
-        region="box",
+        region=region,
         bounds=(-2.0, 1.0),
         **solve_options(placement, device, dtype),
     )

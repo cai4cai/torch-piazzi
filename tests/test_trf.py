@@ -84,8 +84,10 @@ def test_bounds_need_trf_and_no_manifold():
     for method in ("lm", "gn"):
         with pytest.raises(ValueError, match="trf"):
             piazzi.least_squares(fun_trivial, t(2.0), method=method, bounds=(-3.0, 3.0))
-    with pytest.raises(ValueError, match="region='box'"):
-        piazzi.least_squares(fun_trivial, t(2.0), method="dogleg", bounds=(-3.0, 3.0))
+    # dogleg takes bounds in either region (#114), but not with a manifold.
+    assert piazzi.least_squares(fun_trivial, t(2.0), method="dogleg", bounds=(-3.0, 3.0)).converged
+    with pytest.raises(ValueError, match="manifold"):
+        piazzi.least_squares(fun_trivial, t(2.0), method="dogleg", bounds=(-3.0, 3.0), manifold=piazzi.Euclidean())
     with pytest.raises(ValueError, match="manifold"):
         run(fun_trivial, t(2.0), (-3.0, 3.0), manifold=piazzi.Euclidean())
     with pytest.raises(ValueError, match="tr_solver"):

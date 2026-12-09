@@ -117,7 +117,7 @@ solver names with `list-solvers --nist-settings`.
 
 Use `run --mgh-settings --out mgh.json` to run the MGH regression benchmark:
 its seven solvers on all 35 problems from their three starts, and `trf`,
-`dogleg-box` (dogleg with `region="box"`) and `lbfgs` (L-BFGS-B) on the ten
+`dogleg` (with Ceres's projected line search), `dogleg-box` (dogleg with `region="box"`) and `lbfgs` (L-BFGS-B) on the ten
 problems with Gay's bounds, named `mgh.pb4:bounded` and so on in the report. This preset
 uses 1,000 iterations for the residual solvers, 5,000 for the scalar
 minimisers and strong Wolfe line search for L-BFGS. List these solvers with
@@ -291,7 +291,7 @@ problems, which the others cannot. All solvers are selected at first, and the
 report splits the cases by which of the selected solvers ran them, with a
 performance profile, a data profile and a summary for each group. For the MGH
 archive, that is the seven solvers of the unbounded problems on their 105 cases,
-and `trf`, `lbfgs` and `dogleg-box` on the 30 bounded ones. Untick solvers or
+and `trf`, `dogleg`, `lbfgs` and `dogleg-box` on the 30 bounded ones. Untick solvers or
 filter the problems to compare others. A per-kind measure (`n_fun_grad`, `n_fun`,
 `n_system`) compares only the solvers that count that kind: the least-squares
 solvers count `n_fun` and `n_system`, the minimisers `n_fun_grad` and `n_fun`.
