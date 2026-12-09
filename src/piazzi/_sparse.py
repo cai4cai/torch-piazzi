@@ -128,9 +128,10 @@ def _rebuilt(H: torch.Tensor) -> torch.Tensor:
 def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | MetalCSRTensor:
     """``H`` in the form that is fastest for ``H @ v`` (use it with :func:`matvec`), converted once per ``cache``.
 
-    A sparse COO matrix becomes CSR: PyTorch's COO kernel for a sparse-dense product is about 20 times slower than
-    its CSR kernel on a bundle adjustment-sized ``H`` on x86 Linux (see the changelog), and the conversion is cheap
-    next to one COO product. The copy is kept in ``cache`` (a model's ``_cache``), so that every product with the
+    A sparse COO matrix becomes CSR: PyTorch's COO kernel for a sparse-dense product is 30 to 40 times slower than
+    its CSR kernel on a bundle adjustment-sized ``H`` on x86 Linux CPUs, about as fast on CUDA, and slightly faster than
+    CSR on a CPU build without MKL such as macOS arm64 (measurements in the changelog). The conversion is cheap next to
+    one COO product. The copy is kept in ``cache`` (a model's ``_cache``), so that every product with the
     same model reuses it; the COO matrix stays for what CSR does worse (``diagonal``). The two kernels sum each row
     in a different order, so a product may differ in the last bits.
 
