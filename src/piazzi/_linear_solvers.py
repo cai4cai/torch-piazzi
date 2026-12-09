@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import torch
 
-from ._sparse import Operator, diagonal, entries, is_sparse
+from ._sparse import MetalCSRTensor, Operator, diagonal, entries, is_sparse, product_matrix
 
 if TYPE_CHECKING:
     from torchsparsegradutils.utils.linear_cg import CGInfo
@@ -383,8 +383,13 @@ def cg_solver(
         def matmul(v):
             if v.dim() == 1:
                 return model.matvec(v) + damping * v
-            # (n, k): one product for each column (k is 1 for CG), or one matrix product with an explicit H
-            hv = model.H @ v if not model._matrix_free else torch.stack([model.matvec(c) for c in v.unbind(1)], 1)
+            # (n, k): one product for each column (k is 1 for CG) where the matrix is not a torch tensor, or one matrix
+            # product with an explicit H (a sparse one through its cached CSR copy)
+            if model._matrix_free:
+                hv = torch.stack([model.matvec(c) for c in v.unbind(1)], 1)
+            else:
+                H = product_matrix(model.H, model._cache)
+                hv = torch.stack([H @ c for c in v.unbind(1)], 1) if isinstance(H, MetalCSRTensor) else H @ v
             return hv + damping[:, None] * v
 
         step, invalid = _run_cg(linear_cg, matmul, -g, tol, max_iter, precond, report_iterations, tolerance)

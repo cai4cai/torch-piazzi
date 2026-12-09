@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import warnings
+from typing import Any
+
 import torch
 
+from . import _mps_csr
 from ._common import transfer
+from ._mps_csr import MetalCSRTensor
 
 __all__ = [
     "Operator",
@@ -14,6 +19,7 @@ __all__ = [
     "entries",
     "is_sparse",
     "matvec",
+    "product_matrix",
     "scale_columns",
     "scale_rows",
 ]
@@ -102,8 +108,57 @@ def column_sq_norms(A: torch.Tensor) -> torch.Tensor:
     return torch.zeros(A.shape[1], dtype=A.dtype, device=A.device).index_add_(0, cols, values * values)
 
 
-def matvec(H: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """``H @ v`` for a dense or sparse ``H`` and a vector ``v``."""
+def _rebuilt(H: torch.Tensor) -> torch.Tensor:
+    """``H`` as a coalesced COO matrix with contiguous indices and values: ``H`` itself when it is, else a rebuilt copy.
+
+    ``to_sparse_csr`` reads the indices of a COO matrix flagged as coalesced as if they were contiguous (PyTorch 2.15;
+    fixed after it: https://github.com/pytorch/pytorch/issues/202122, so drop this function once the floor has the fix).
+    The ``to_sparse_coo()`` of a dense MPS tensor has indices of strides ``(1, 2)``, and an entry of 10.09 came out
+    as 1.20. Calling ``coalesce`` does not help, as the flag is set. The matrix is rebuilt from contiguous copies of
+    its parts, which ``coalesce`` then sorts and sums. A matrix that is already fine is not copied.
+    """
+    indices, values = H._indices(), H._values()
+    if H.is_coalesced() and indices.is_contiguous() and values.is_contiguous():
+        return H
+    return torch.sparse_coo_tensor(
+        indices.contiguous(), values.contiguous(), H.shape, check_invariants=False
+    ).coalesce()
+
+
+def product_matrix(H: torch.Tensor, cache: dict[str, Any]) -> torch.Tensor | MetalCSRTensor:
+    """``H`` in the form that is fastest for ``H @ v`` (use it with :func:`matvec`), converted once per ``cache``.
+
+    A sparse COO matrix becomes CSR: PyTorch's COO kernel for a sparse-dense product is 30 to 40 times slower than
+    its CSR kernel on a bundle adjustment-sized ``H`` on x86 Linux CPUs, about as fast on CUDA, and slightly faster than
+    CSR on a CPU build without MKL such as macOS arm64 (measurements in the changelog). The conversion is cheap next to
+    one COO product. The copy is kept in ``cache`` (a model's ``_cache``), so that every product with the
+    same model reuses it; the COO matrix stays for what CSR does worse (``diagonal``). The two kernels sum each row
+    in a different order, so a product may differ in the last bits.
+
+    MPS has no CSR products, so a float32 COO matrix there becomes a ``MetalCSRTensor`` (``_mps_csr.py``), multiplied
+    by a Metal kernel (about four times faster than the COO product). Where the kernel cannot be compiled, as in a torch
+    without ``torch.mps.compile_shader``, or for another dtype, the COO matrix is kept, on MPS and only there. A dense
+    ``H`` or another sparse layout is returned as it is.
+    """
+    if not is_sparse(H) or H.layout != torch.sparse_coo:
+        return H
+    if H.device.type == "mps":
+        if "csr" not in cache:
+            cache["csr"] = MetalCSRTensor(_rebuilt(H)) if _mps_csr.usable(H) else None
+        return H if cache["csr"] is None else cache["csr"]
+    if "csr" not in cache:
+        with warnings.catch_warnings():
+            # PyTorch 2.15 warns on every creation of a CSR tensor that "Sparse CSR tensor support is in beta state".
+            # Drop this filter, and its row in docs/contributing.md, once a PyTorch release no longer warns.
+            warnings.filterwarnings("ignore", r"Sparse CSR tensor support is in beta state", UserWarning)
+            cache["csr"] = _rebuilt(H).to_sparse_csr()
+    return cache["csr"]
+
+
+def matvec(H: torch.Tensor | MetalCSRTensor, v: torch.Tensor) -> torch.Tensor:
+    """``H @ v`` for a dense or sparse ``H`` (or a :func:`product_matrix`) and a vector ``v``."""
+    if isinstance(H, MetalCSRTensor):
+        return H @ v
     return (H @ v[:, None])[:, 0] if is_sparse(H) else H @ v
 
 

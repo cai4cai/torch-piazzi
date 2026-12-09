@@ -10,7 +10,17 @@ import torch
 
 from ._common import detach_tree, transfer
 from ._linear_solvers import LinearSolver, cg_solver, dense_solver
-from ._sparse import Operator, all_finite, column_sq_norms, diagonal, is_sparse, matvec, scale_columns, scale_rows
+from ._sparse import (
+    Operator,
+    all_finite,
+    column_sq_norms,
+    diagonal,
+    is_sparse,
+    matvec,
+    product_matrix,
+    scale_columns,
+    scale_rows,
+)
 
 __all__ = ["LocalQuadraticModel"]
 
@@ -383,7 +393,7 @@ class LocalQuadraticModel:
         if self._H is None:
             assert self.J is not None
             return torch.adjoint(self.J).matmul(self.J.matmul(v))
-        return matvec(self._H, v)
+        return matvec(product_matrix(self._H, self._cache), v)
 
     @property
     def _is_sparse(self) -> bool:
