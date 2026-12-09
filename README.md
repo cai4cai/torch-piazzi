@@ -73,7 +73,7 @@ The notebooks in [`notebooks/`](https://github.com/cai4cai/torch-piazzi/tree/mai
 
 ## Related work
 
-Ceres Solver, Theseus, PyPose, `torch.optim.LBFGS`, nlesc-dirac/pytorch, pytorch-minimize, DeepInverse and `scipy.optimize` solve related problems; the [related work page](https://cai4cai.github.io/torch-piazzi/related-work.html) compares them.
+Ceres Solver, Theseus, PyPose, `torch.optim.LBFGS`, nlesc-dirac/pytorch, pytorch-minimize, DeepInverse, ProxTorch and `scipy.optimize` solve related problems; the [related work page](https://cai4cai.github.io/torch-piazzi/related-work.html) compares them.
 
 ## Development
 
