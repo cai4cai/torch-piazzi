@@ -14,14 +14,20 @@ import math
 
 import torch
 
+from ._local_quadratic_model import LocalQuadraticModel
+from ._sparse import entries, is_sparse
+
 __all__ = [
     "in_box",
     "make_strictly_feasible",
     "parse_bounds",
     "parse_strict_bounds",
+    "pin_coordinates",
+    "pinned_model",
     "projected_gradient_norm",
     "step_in_box",
     "step_to_bound",
+    "trial_in_box",
 ]
 
 
@@ -159,3 +165,80 @@ def make_strictly_feasible(x, lb, ub, rstep=0.0):
     bad = (xc < lbc) | (xc > ubc)  # the bounds are one ulp apart: take the middle
     xc[bad] = 0.5 * (lbc[bad] + ubc[bad])
     return xc.to(dev)
+
+
+def pin_coordinates(
+    H: torch.Tensor, g: torch.Tensor, free: torch.Tensor, diag: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``H``, ``g`` and ``diag(H)`` with the coordinates that are not free pinned: a zero step along them, at full size.
+
+    Their rows and columns of ``H`` are zero but for a diagonal entry, and their entries of ``g`` are zero, so every
+    step leaves them where they are. Removing them instead would change the layout that a structured linear solver
+    relies on (the eliminated blocks of :func:`piazzi.schur_solver`). The diagonal entry is the largest free one, so
+    that the floors and means relative to ``diag(H)`` are those of the free coordinates. A sparse ``H`` stays sparse.
+    ``diag`` is ``diag(H)``, as the model caches it; the pinned diagonal is made from it, without a pass over ``H``.
+    """
+    pinned = ~free
+    free_diag = diag[free].abs()
+    pin = free_diag.max().item() if free_diag.numel() else 1.0
+    pin = pin if pin > 0 else 1.0
+    g = torch.where(pinned, torch.zeros_like(g), g)
+    pinned_diag = torch.where(pinned, torch.full_like(diag, pin), diag)
+    if not is_sparse(H):
+        keep = (free[:, None] & free[None, :]).to(H.dtype)
+        return H * keep + torch.diag(pinned.to(H.dtype) * pin), g, pinned_diag
+    rows, cols, values = entries(H)
+    keep = free[rows] & free[cols]
+    where = pinned.nonzero().reshape(-1)
+    indices = torch.cat((torch.stack((rows[keep], cols[keep])), torch.stack((where, where))), dim=1)
+    values = torch.cat((values[keep], values.new_full((where.numel(),), pin)))
+    return torch.sparse_coo_tensor(indices, values, H.shape, check_invariants=False).coalesce(), g, pinned_diag
+
+
+def pinned_model(mc: LocalQuadraticModel, free: torch.Tensor) -> LocalQuadraticModel:
+    """``mc`` with the coordinates that are not ``free`` pinned: a zero step along them in every solve.
+
+    With ``H`` (dense or sparse), as :func:`pin_coordinates` does it; for a matrix-free model, through its products:
+    ``v -> m * H (m * v) + pin * (1 - m) * v`` with ``m`` the mask of the free coordinates, and the pinned diagonal if
+    the model has one. The pin is the largest free diagonal entry (1 without a diagonal). ``loss`` and ``aux`` are
+    those of ``mc``.
+    """
+    if not mc._matrix_free:
+        H, g, diag = pin_coordinates(mc.H, mc.g, free, mc.diag())
+        pinned = LocalQuadraticModel(mc.loss, g, H, mc.aux)
+        pinned._cache["diag"] = diag  # what diag() would compute, by another pass over H
+        return pinned
+    mask = free.to(mc.g.dtype)
+    diag = mc.diag() if mc.has_diag else None
+    free_diag = None if diag is None else diag[free].abs()
+    pin = free_diag.max().item() if free_diag is not None and free_diag.numel() else 1.0
+    pin = pin if pin > 0 else 1.0
+    g = mc.g * mask
+
+    def matvec(v):
+        return mask * mc.matvec(mask * v) + pin * (1 - mask) * v
+
+    pinned_diag = None if diag is None else torch.where(free, diag, torch.full_like(diag, pin))
+    return LocalQuadraticModel.from_operator(mc.loss, g, matvec, diag=pinned_diag, aux=mc.aux)
+
+
+def trial_in_box(
+    x: torch.Tensor,
+    step: torch.Tensor,
+    lb: torch.Tensor,
+    ub: torch.Tensor,
+    scale: torch.Tensor | None = None,
+    faces: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, bool]:
+    """The trial point ``P(x + scale * step)`` of a projected search, and whether a bound cut it.
+
+    :func:`step_in_box` keeps the point in the box; ``faces``, the coordinates that the step takes exactly to the
+    bound it moves towards (from :func:`step_to_bound`), are put on that bound, so that rounding does not leave them a
+    hair inside, where they would not count as active at the next point.
+    """
+    unclamped = x + (step if scale is None else scale * step)
+    x_new = step_in_box(x, step, lb, ub, scale)
+    clipped = not torch.equal(x_new, unclamped)
+    if faces is not None:
+        x_new = torch.where(faces, torch.where(step > 0, ub, lb), x_new)
+    return x_new, clipped

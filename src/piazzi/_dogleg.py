@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
-from ._bounds import parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
+from ._bounds import parse_bounds, pin_coordinates, projected_gradient_norm, step_to_bound, trial_in_box
 from ._common import (
     Callback,
     IterationInfo,
@@ -28,12 +28,12 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._line_search import CERES_SUFFICIENT_DECREASE, backtrack, ceres_step
+from ._line_search import ceres_armijo, ceres_step, projected_armijo_search
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, coordinate_scale, rescales_vectors
 from ._progress import with_progress
-from ._sparse import all_finite, entries, is_sparse, matvec
+from ._sparse import all_finite, matvec
 
 __all__ = ["dogleg"]
 
@@ -45,34 +45,6 @@ MU_FACTOR = 10.0
 MAX_DISTANCE_MU = 1e-3
 # Expand a rectangular region only if the step used nearly all of its radius.
 BOX_RADIUS_HIT = 0.9
-
-
-def _pin(
-    H: torch.Tensor, g: torch.Tensor, free: torch.Tensor, diag: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``H``, ``g`` and ``diag(H)`` with the coordinates that are not free pinned: a zero step along them, at full size.
-
-    Their rows and columns of ``H`` are zero but for a diagonal entry, and their entries of ``g`` are zero, so every
-    step leaves them where they are. Removing them instead would change the layout that a structured linear solver
-    relies on (the eliminated blocks of :func:`piazzi.schur_solver`). The diagonal entry is the largest free one, so
-    that the floors and means relative to ``diag(H)`` are those of the free coordinates. A sparse ``H`` stays sparse.
-    ``diag`` is ``diag(H)``, as the model caches it; the pinned diagonal is made from it, without a pass over ``H``.
-    """
-    pinned = ~free
-    free_diag = diag[free].abs()
-    pin = free_diag.max().item() if free_diag.numel() else 1.0
-    pin = pin if pin > 0 else 1.0
-    g = torch.where(pinned, torch.zeros_like(g), g)
-    pinned_diag = torch.where(pinned, torch.full_like(diag, pin), diag)
-    if not is_sparse(H):
-        keep = (free[:, None] & free[None, :]).to(H.dtype)
-        return H * keep + torch.diag(pinned.to(H.dtype) * pin), g, pinned_diag
-    rows, cols, values = entries(H)
-    keep = free[rows] & free[cols]
-    where = pinned.nonzero().reshape(-1)
-    indices = torch.cat((torch.stack((rows[keep], cols[keep])), torch.stack((where, where))), dim=1)
-    values = torch.cat((values[keep], values.new_full((where.numel(),), pin)))
-    return torch.sparse_coo_tensor(indices, values, H.shape, check_invariants=False).coalesce(), g, pinned_diag
 
 
 def _bound_stride(start, direction, lower, upper):
@@ -536,13 +508,8 @@ def dogleg(
         where they would not be pinned at the next iteration.
         """
         assert limits is not None and box_state is not None  # the bounded ellipsoid has both
-        lb, ub = limits
         scale = None if coord_scale is None else transfer(coord_scale, x.device, x.dtype)
-        unclamped = x + a * (path_x if scale is None else scale * path_x)
-        x_a = step_in_box(x, a * path_x, lb, ub, scale)
-        clipped = not torch.equal(x_a, unclamped)
-        if faces is not None:
-            x_a = torch.where(faces, torch.where(path_x > 0, ub, lb), x_a)
+        x_a, clipped = trial_in_box(x, a * path_x, *limits, scale, faces)
         return x_a, to_tangent(host(x_a) - box_state[0]), clipped
 
     def first_bound(path):
@@ -564,13 +531,6 @@ def dogleg(
         point evaluated; returns its step ``a`` and loss.
         """
 
-        def next_step(a: float, fa: float) -> float:
-            # After a trial that a bound cut, the step that stops at the first bound along s: its point is not
-            # projected, so it keeps the direction of the dog-leg step, and the next iteration pins the bound if the
-            # gradient points out of the box there. Ceres backtracks along the projected path alone, which from near
-            # a bound creeps towards it: a tiny unprojected step at every iteration (MGH 18 with bounds).
-            return to_bound if 0 < to_bound < a else ceres_step(a, f_val, slope, fa)
-
         def evaluate(a: float) -> float | None:
             x_a, s_a, clipped_a = project(a, path_x, faces if a == to_bound else None)
             pred_a = predicted_decrease(mc.g, mc.matvec, s_a)
@@ -582,11 +542,7 @@ def dogleg(
             trial.f, trial.aux, trial.model = eval_trial(x_a)
             return trial.f.item()
 
-        # Ceres's max_num_line_search_step_size_iterations counts every evaluation, the trial at a = 1 included.
-        a, fa, _ = backtrack(
-            1.0, f_first, lambda f, a: armijo(f, a, slope), next_step, evaluate, max_line_search_iter - 1
-        )
-        return a, fa
+        return projected_armijo_search(f_val, slope, f_first, to_bound, evaluate, max_line_search_iter)
 
     def to_tangent(v):
         """A step of ``x``, on the solve side, in the coordinates of ``g`` and ``H`` (divided by ``x_scale``)."""
@@ -598,7 +554,7 @@ def dogleg(
 
     def armijo(f_new, a, slope):
         """Ceres's sufficient decrease along the projected path, and a strict decrease, which rounding can hide."""
-        return math.isfinite(f_new) and f_new < f_val and f_new <= f_val + CERES_SUFFICIENT_DECREASE * a * slope
+        return ceres_armijo(f_new, f_val, a, slope)
 
     def predicted_decrease(gc, product, d):
         return -(torch.dot(gc, d) + 0.5 * torch.dot(d, product(d))).item()
@@ -645,7 +601,7 @@ def dogleg(
             self.mc = mc  # the unpinned model: its products are those of hess_scaled
             product = mc.matvec  # through the cached CSR copy of H
             if free is not None:  # box mode: the active and fixed coordinates do not move
-                Hc, gc, pinned_diag = _pin(Hc, gc, free, mc.diag())
+                Hc, gc, pinned_diag = pin_coordinates(Hc, gc, free, mc.diag())
                 mc = LocalQuadraticModel(mc.loss, gc, Hc, mc.aux)
                 # The pinned H is used for two products only: not worth a CSR copy of its own for each linearisation.
                 product = lambda v: matvec(Hc, v)  # noqa: E731

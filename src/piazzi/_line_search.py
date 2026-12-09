@@ -145,6 +145,46 @@ def ceres_step(t: float, f0: float, slope: float, f_t: float) -> float:
     return quadratic_step(t, f_t, f0, slope, (CERES_MAX_CONTRACTION, CERES_MIN_CONTRACTION))
 
 
+def ceres_armijo(f: float, f0: float, t: float, slope: float) -> bool:
+    """Ceres's sufficient decrease at step ``t`` along a path from a loss ``f0`` with ``slope``, and a strict decrease.
+
+    ``f <= f0 + 1e-4 t slope`` and ``f < f0``, which rounding can hide when ``t slope`` is below an ulp of ``f0``; a
+    non-finite ``f`` never passes.
+    """
+    return math.isfinite(f) and f < f0 and f <= f0 + CERES_SUFFICIENT_DECREASE * t * slope
+
+
+def projected_armijo_search(
+    f0: float,
+    slope: float,
+    f_first: float,
+    to_bound: float,
+    evaluate: Callable[[float], float | None],
+    max_evaluations: int,
+) -> tuple[float, float]:
+    """Ceres's projected Armijo line search along ``a -> P(x + a s)``, from a first trial at ``a = 1``.
+
+    The projected search of :func:`piazzi.dogleg` and :func:`piazzi.gauss_newton` with bounds. The test is
+    :func:`ceres_armijo` with the slope ``g^T s`` of the unprojected step, as in Ceres; the next step is
+    :func:`ceres_step`, except after a trial that a bound cut (``a > to_bound``, the step to the first bound along
+    ``s``): then it is ``to_bound``, whose point is not projected, so that it keeps the direction of ``s`` and the next
+    point can pin that bound. Ceres backtracks along the projected path alone, which from near a bound creeps towards
+    it in tiny steps (MGH 18 with bounds). ``evaluate(a)`` returns the loss at ``a``, or ``None`` to stop without
+    evaluating; ``max_evaluations`` counts the first trial (Ceres's ``max_num_line_search_step_size_iterations``).
+
+    Returns:
+        tuple: ``(a, f_a)``, the step and loss of the last trial evaluated.
+    """
+
+    def next_step(a: float, f_a: float) -> float:
+        return to_bound if 0 < to_bound < a else ceres_step(a, f0, slope, f_a)
+
+    a, f_a, _ = backtrack(
+        1.0, f_first, lambda f, a: ceres_armijo(f, f0, a, slope), next_step, evaluate, max_evaluations - 1
+    )
+    return a, f_a
+
+
 def backtrack(
     t: float,
     f_t: float,
