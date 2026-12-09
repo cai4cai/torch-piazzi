@@ -14,6 +14,7 @@ import torch
 from problems import rosen
 
 import piazzi
+from piazzi._common import host_scalars, stacked_scalars
 
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
 AVAILABLE = {"cpu": True, "cuda": torch.cuda.is_available(), "mps": torch.backends.mps.is_available()}
@@ -344,6 +345,24 @@ def test_lbfgs(device, dtype, line_search):
     assert res.converged, res.message
     assert_result(res, device, dtype, torch.ones(2, dtype=torch.float64))
     assert all(info.x.device.type == device and info.fun.device.type == device for info in seen)
+
+
+@pytest.mark.parametrize("solver", ["lbfgs", "hzcg"])
+@pytest.mark.parametrize("line_search", ["strong_wolfe", "hager_zhang"])
+@device_dtype
+def test_a_loss_of_shape_one(device, dtype, solver, line_search):
+    # A loss of shape (1,) works with autograd and .item(); the line searches read it with the slope, 0-d.
+    res = getattr(piazzi, solver)(
+        lambda x: ((x - 1.0) ** 2).sum().reshape(1), tensor([0.0, 0.0, 0.0], device, dtype), line_search=line_search
+    )
+    assert res.converged, res.message
+    assert_result(res, device, dtype, torch.ones(3, dtype=torch.float64))
+
+
+def test_host_scalars_stacked_read_takes_any_single_value_shape():
+    # The read of an accelerator, which CI (CPU only) would not otherwise run.
+    values = (torch.tensor([1.5]), torch.tensor(2.5), torch.tensor([[3.5]], dtype=torch.float64))
+    assert stacked_scalars(values) == host_scalars(*values) == [1.5, 2.5, 3.5]
 
 
 @pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
