@@ -23,6 +23,7 @@ A problem is named `"<family>.<problem>"`:
 | `mgh` | the 35 Moré-Garbow-Hillstrom problems, numbered as in the paper (`"mgh.pb2"` to `"mgh.pb35"`, and `"mgh.pb1"`), with the variable sizes as parameters | none |
 | `nist.strd` | the 27 NIST StRD nonlinear regression problems, by NIST's names (`"nist.strd.Thurber"`), with certified values | downloaded |
 | `bal` | bundle adjustment on SE(3) cameras from Bundle Adjustment in the Large, named by family and number of cameras (`"bal.ladybug_49"`, `"bal.dubrovnik_16"`) | downloaded |
+| `svr` | slice-to-volume registration of fetal MRI after NiftyMIC: `"svr.registration"`, the poses of three stacks of thick slices of a synthetic phantom, one SE(3) twist per slice | none |
 | `scipy` | problems from SciPy's test suite: `"scipy.rosen"`, `"scipy.bvp"`, `"scipy.broyden_tridiagonal"`, `"scipy.entropy"`, and small ones (`"scipy.trivial"`, `"scipy.trivial_2d"`, `"scipy.rosen_cropped"`, `"scipy.square"`) | none |
 
 A name can have **aliases**: other names for the same problem. `list_problems()` returns each canonical name with its aliases, and `list_problems("mgh")` the problems of a family, found by their canonical name or an alias.
@@ -52,6 +53,16 @@ The bundle adjustment problems are eight of [Bundle Adjustment in the Large](htt
 
 A bundle adjustment has no certified minimum, so `optimal_cost` is `None`; `metadata["best_known_cost"]` is the lowest cost `0.5 * ‖r‖²` known without a robust loss, from long runs of piazzi's Levenberg-Marquardt with the Schur solver, or a lower end of a run of the regression benchmark (dogleg on `"bal.ladybug_138"`). For `"bal.dubrovnik_16"` it agrees with the final cost that Ceres Solver prints for the same file in its [FAQ](http://ceres-solver.org/solving_faqs.html), 1.803391e+04, from the same initial cost, 4.185660e+06.
 
+The slice-to-volume registration problem is the motion-correction step of fetal brain MRI as NiftyMIC does it (Ebner et al., NeuroImage 206, 116324, 2020), on a synthetic phantom, written in PyTorch without NiftyMIC. Three orthogonal stacks of contiguous slices, 3 mm thick, sample a volume of 1 mm voxels through NiftyMIC's Gaussian point spread function (in-plane FWHM 1.2 times the pixel size, through-plane FWHM the slice thickness), and each slice has moved by a random rigid motion of up to 4° and 1.5 mm. The parameters are one twist of {func}`piazzi.se3_exp` per slice, from its planned pose in its own frame, so that a rotation is about the slice's centre. Without noise the minimum is zero at the true motion, which is `x_star`; `get_problem("svr.registration", noise=0.05)` adds Gaussian noise, and the optimum is then not known. The defaults, `size=32` and `n_slices=6`, give 18 slices of 32 × 32 pixels (108 parameters, 18,432 residuals); `n_slices`, `thickness`, `max_rotation`, `max_translation` and `seed` are parameters too. The slices are independent given the volume, so the problem is solved in three ways: as one problem, with `fun`; as one problem with block-diagonal normal equations, with `blocks` and {func}`piazzi.least_squares_system`; or as a batch of 18 small fits, with `metadata["slice_residual"]`, `metadata["slice_args"]` and {func}`piazzi.least_squares_batched`:
+
+```python
+pb = piazzi.benchmark.get_problem("svr.registration")
+f = pb.metadata["slice_residual"]  # f(twist, planned_pose, observed_slice) -> residuals of one slice
+res = piazzi.least_squares_batched(f, pb.x0.reshape(-1, 6), jac=torch.func.jacfwd(f), args=pb.metadata["slice_args"])
+```
+
+`metadata` also holds the volume, the planned poses, the observed slices and the true motion.
+
 ## What a problem holds
 
 | Attribute | Contents |
@@ -62,7 +73,7 @@ A bundle adjustment has no certified minimum, so `optimal_cost` is `None`; `meta
 | `starts`, `x0` | the starting points, the first being `x0`: the Moré-Garbow-Hillstrom problems have `x0`, `10 * x0` and `100 * x0` (projected onto the bounds), the NIST problems their start 1 and start 2 |
 | `bounds` | lower and upper bounds, or `None` |
 | `x_star`, `optimal_cost` | the known minimiser (the certified parameters of NIST) and the minimum of `0.5 * ‖r‖²`, where known |
-| `manifold`, `blocks` | for bundle adjustment, the manifold of the parameters and the {class}`piazzi.ResidualBlocks` with the sparse normal equations |
+| `manifold`, `blocks` | for bundle adjustment, the manifold of the parameters, and for bundle adjustment and slice-to-volume registration the {class}`piazzi.ResidualBlocks` with the sparse normal equations |
 | `metadata` | what else the family says: the NIST difficulty level and data, the sizes of a bundle adjustment, the parameters of the problem |
 
 ## Running and scoring
