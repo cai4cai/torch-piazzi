@@ -269,7 +269,11 @@ def _dispatch(
 ) -> OptimizeResult:
     """Run the solver that ``method`` names, for :func:`least_squares` and :func:`least_squares_system`."""
     if method in ("trf", "dogleg") and any(k in kwargs for k in ("line_search", "gll_memory", "zh_eta")):
-        raise ValueError(f"line_search, gll_memory and zh_eta need method='gn': method={method!r} has no line search")
+        # They choose among gn's searches; dogleg's projected search (with bounds) is set by max_line_search_iter.
+        raise ValueError(
+            f"line_search, gll_memory and zh_eta need method='gn': method={method!r} does not take them"
+            + (" (its projected line search with bounds is set by max_line_search_iter)" if method == "dogleg" else "")
+        )
     if method == "trf":
         return trf(system, x0, bounds=bounds, has_aux=has_aux, manifold=manifold, **kwargs)
     if method == "dogleg":

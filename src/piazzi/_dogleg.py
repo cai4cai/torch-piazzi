@@ -250,11 +250,13 @@ def dogleg(
     Minimises a loss given its gradient ``g`` and a curvature model ``H`` (usually
     ``J^T J``) at each point, like :func:`piazzi.gauss_newton`, but globalises with a trust
     region instead of damping or a line search. The run is monotone: a step is accepted only if the
-    loss is finite and falls, so the result is the best point evaluated. Each iteration solves the normal equations
-    once, for the Gauss-Newton step, and computes the Cauchy step (the minimiser of the model
+    loss is finite and falls, so the result is the best point evaluated. Each linearisation solves the normal equations
+    once, for the Gauss-Newton step (twice with bounds in the ellipsoid when a coordinate on a bound must be pinned, see
+    below), and computes the Cauchy step (the minimiser of the model
     along the steepest-descent direction). The trial step follows the path origin, Cauchy
     point, Gauss-Newton point as far as the trust region allows. A rejected trial costs no
-    further linear solve: the radius is halved and the same path is truncated again, which
+    further linear solve: the radius shrinks (it is halved, except with bounds in the ellipsoid, see below) and the
+    same path is truncated again, which
     is the method's advantage over Levenberg-Marquardt when the linear solve is expensive.
 
     The trust region is the ellipsoid ``|D s| <= radius``, with ``D = I``, or
@@ -338,11 +340,11 @@ def dogleg(
     step projected onto the bounds, a trial cut by a bound does not trigger ``predicted decrease below rounding
     noise``, and a rejection can end the run with ``feasible dogleg step below working precision``.
 
-    Bounds, in either region, do not combine with a ``manifold``, except the rescaling that ``x_scale`` makes of plain
-    vectors (:func:`piazzi.least_squares`): ``x`` then stays in its own units, where the bounds are, and the step, the
-    gaps to the bounds and the projected gradient are in the scaled coordinates, so the run takes the steps of the
-    rescaled problem with the bounds divided by the scale (``x_scale="jac"`` included). A coordinate whose scaled
-    step reaches a bound lands on it exactly.
+    Bounds, in either region, do not combine with a ``manifold``, except plain vectors (:class:`piazzi.Euclidean`) and
+    the rescaling that ``x_scale`` makes of them (:func:`piazzi.least_squares`): ``x`` then stays in its own units,
+    where the bounds are, and the step, the gaps to the bounds and the projected gradient are in the scaled
+    coordinates, so the run takes the steps of the rescaled problem with the bounds divided by the scale
+    (``x_scale="jac"`` included). A coordinate whose scaled step reaches a bound lands on it exactly.
 
     ``gtol``, ``ftol`` and ``xtol`` (all off by default) add the stopping rules of the same names, with the
     messages ``gradient below gtol``, ``function change below ftol`` and, as for ``step_tol``,
@@ -464,8 +466,10 @@ def dogleg(
     if box and (dogleg_type != "traditional" or damping != "identity" or curved):
         raise ValueError("region='box' requires traditional dogleg, identity damping and Euclidean coordinates")
     if bounds is not None and curved:
-        raise ValueError("bounds do not combine with a manifold other than the rescaling of x_scale")
-    if not (isinstance(max_line_search_iter, int) and max_line_search_iter >= 0):
+        raise ValueError("bounds do not combine with a manifold other than plain vectors (Euclidean, or x_scale)")
+    if isinstance(max_line_search_iter, bool) or not (
+        isinstance(max_line_search_iter, int) and max_line_search_iter >= 0
+    ):
         raise ValueError(f"max_line_search_iter must be a nonnegative integer, got {max_line_search_iter!r}")
     if dogleg_type not in ("traditional", "subspace"):
         raise ValueError(f"dogleg_type must be 'traditional' or 'subspace', got {dogleg_type!r}")

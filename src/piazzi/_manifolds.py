@@ -761,11 +761,13 @@ XScale = float | torch.Tensor | Sequence[float]
 
 
 def rescales_vectors(manifold: Manifold | None) -> bool:
-    """Whether ``manifold`` is what ``x_scale`` makes of plain vectors: ``plus(x, s) = x + scale * s``, coordinatewise.
+    """Whether ``manifold`` is plain vectors, or what ``x_scale`` makes of them: ``plus(x, s) = x + scale * s``.
 
     The bounded solvers take such a manifold: their iterates stay in ``x``, where the bounds are, and only the step and
     the gradient are in the scaled coordinates.
     """
+    if type(manifold) is Euclidean:  # plain vectors, with a scale of 1
+        return True
     return isinstance(manifold, (Scaled, JacobianScaled)) and type(manifold.manifold) is Euclidean
 
 
@@ -778,7 +780,9 @@ def coordinate_scale(manifold: Manifold, x: torch.Tensor, like: torch.Tensor) ->
     """
     n = x.numel()
     probe = x.detach().reshape(-1)  # on the side of x: the scale is cast there, then moved (MPS has no float64)
-    if isinstance(manifold, JacobianScaled):
+    if type(manifold) is Euclidean:
+        scale = torch.ones_like(probe)
+    elif isinstance(manifold, JacobianScaled):
         scale = manifold._scale_at(x, probe)
     else:
         assert isinstance(manifold, Scaled)  # rescales_vectors holds

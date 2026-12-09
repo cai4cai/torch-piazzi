@@ -562,3 +562,20 @@ def test_jac_scale_with_inactive_bounds_takes_the_unbounded_steps(start):
     assert free.converged and bounded.converged
     assert torch.equal(free.x, bounded.x)
     assert (free.n_iter, free.n_system, free.n_fun) == (bounded.n_iter, bounded.n_system, bounded.n_fun)
+
+
+@pytest.mark.parametrize("solver", list(BOUNDED))
+def test_bounds_with_plain_euclidean_vectors_take_the_steps_without_a_manifold(solver):
+    """manifold=piazzi.Euclidean() is plain vectors: bounds take it, as they take x_scale, and nothing changes."""
+    x0 = torch.tensor([-1.2, 0.4], dtype=D)
+    plain = bounded_run(solver, rosenbrock_residuals, x0, ROSEN_BOUNDS)
+    euclidean = bounded_run(solver, rosenbrock_residuals, x0, ROSEN_BOUNDS, manifold=piazzi.Euclidean())
+    assert plain.converged, plain.message
+    assert torch.equal(plain.x, euclidean.x)
+    counts = ("n_iter", "n_fun_grad", "n_fun", "n_system")
+    assert [getattr(plain, c) for c in counts] == [getattr(euclidean, c) for c in counts]
+
+
+def test_line_search_arguments_point_dogleg_to_its_own_search():
+    with pytest.raises(ValueError, match=r"need method='gn'.*max_line_search_iter"):
+        piazzi.least_squares(rosenbrock_residuals, torch.zeros(2, dtype=D), method="dogleg", line_search="gll")

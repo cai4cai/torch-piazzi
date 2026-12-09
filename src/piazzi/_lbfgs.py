@@ -197,8 +197,8 @@ def quasi_newton(
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0, manifold)
-    if bounds is not None and manifold is not None:
-        raise ValueError("bounds do not combine with a manifold")
+    if bounds is not None and not (manifold is None or rescales_vectors(manifold)):
+        raise ValueError("bounds do not combine with a manifold other than plain vectors (Euclidean)")
     manifold = scaled_manifold(manifold, x_scale)
     bounded = bounds is not None
     lb = ub = lb_h = ub_h = torch.empty(0)  # unused without bounds
@@ -212,7 +212,7 @@ def quasi_newton(
         x = torch.minimum(torch.maximum(x, lb), ub)  # an x0 outside the box is projected onto it
         lb_h, ub_h = transfer(lb, "cpu", torch.float64), transfer(ub, "cpu", torch.float64)
         if manifold is not None:
-            assert rescales_vectors(manifold)  # bounds with any other manifold were refused above
+            assert rescales_vectors(manifold)  # plain vectors, maybe scaled: any other manifold was refused above
             scale = coordinate_scale(manifold, x, x.reshape(-1))
             scale_h = transfer(scale, "cpu", torch.float64)
     counts = {"fg": 0, "f": 0}
@@ -677,7 +677,8 @@ def lbfgs(
             attributes such as :class:`scipy.optimize.Bounds`, as in the SciPy wrappers. Every ``lb``
             must not exceed the matching ``ub``; an ``x0`` outside the box is projected onto it. The
             strong Wolfe and Hager-Zhang searches extrapolate up to the largest step that stays inside
-            the box. Does not combine with ``manifold`` (``x_scale`` does). Default: ``None``
+            the box. Does not combine with a ``manifold`` other than :class:`piazzi.Euclidean` (``x_scale`` does).
+            Default: ``None``
         value_fun (Callable, optional): a cheaper ``value_fun(x) -> loss`` for the Armijo
             backtracking evaluations, run under :class:`torch.no_grad`. The gradient at an
             accepted backtracked point then needs one more call to ``fun``. With the default,

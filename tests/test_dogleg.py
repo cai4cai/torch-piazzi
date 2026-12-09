@@ -112,6 +112,7 @@ def test_box_dogleg_stops_on_an_accepted_short_feasible_step_without_an_extra_tr
         ({"region": "unknown"}, "region must be"),
         ({"bounds": (-1.0, 1.0), "manifold": piazzi.Subset(2, [0])}, "bounds do not combine with a manifold"),
         ({"bounds": (-1.0, 1.0), "max_line_search_iter": -1}, "max_line_search_iter must be"),
+        ({"bounds": (-1.0, 1.0), "max_line_search_iter": True}, "max_line_search_iter must be"),
         ({"region": "box", "bounds": (1.0, 2.0)}, "outside bounds"),
         ({"bounds": (1.0, 2.0)}, "outside bounds"),
         ({"region": "box", "dogleg_type": "subspace"}, "requires traditional"),
