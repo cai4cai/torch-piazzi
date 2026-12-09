@@ -3,6 +3,8 @@
 Provides:
 
 - :func:`cubic_interp`: cubic Hermite minimiser used by :func:`wolfe_search`.
+- :func:`backtrack` and :func:`quadratic_step`: the backtracking loop of the Armijo searches, here and in
+  :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`, and its quadratic interpolation.
 - :func:`armijo_search`: cheap Armijo backtracking (one forward pass per rejected trial).
 - :func:`wolfe_search`: strong Wolfe bracketing and zoom with cubic interpolation.
 - :func:`hager_zhang_search`: the Hager-Zhang search of CG_DESCENT, with approximate Wolfe conditions.
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Callable
 
 import torch
 
@@ -109,6 +112,56 @@ def _lower_end(f0: float, f1: float) -> int:
 def _armijo_ok(fn: float, bound: float) -> bool:
     """``True`` iff ``fn`` is finite and satisfies ``fn <= bound``."""
     return math.isfinite(fn) and fn <= bound
+
+
+def quadratic_step(t: float, f_t: float, f0: float, slope: float, shrink: tuple[float, float] = (0.1, 0.5)) -> float:
+    """The step after ``t`` failed: the minimiser of the quadratic through ``(0, f0)`` with ``slope`` and ``(t, f_t)``.
+
+    Kept within ``[shrink[0] t, shrink[1] t]``, and half of ``t`` (within the same range) when the quadratic has no
+    minimum or ``f_t`` is NaN. :func:`armijo_search` keeps to ``[0.1 t, 0.5 t]``; the projected search of
+    :func:`piazzi.dogleg` to Ceres's ``[1e-3 t, 0.6 t]``.
+    """
+    denom = 2.0 * (f_t - f0 - slope * t)
+    t_q = -slope * t * t / denom if denom > 0 else 0.5 * t
+    return min(max(t_q, shrink[0] * t), shrink[1] * t)
+
+
+def backtrack(
+    t: float,
+    f_t: float,
+    sufficient: Callable[[float, float], bool],
+    next_step: Callable[[float, float], float],
+    evaluate: Callable[[float], float | None],
+    max_backtracks: int,
+) -> tuple[float, float, bool]:
+    """Backtrack from a first trial at step ``t`` with loss ``f_t`` until ``sufficient(f, t)`` holds.
+
+    The loop shared by the Armijo searches: :func:`armijo_search`, the Armijo backtracking of
+    :func:`piazzi.gauss_newton` and the projected search of :func:`piazzi.dogleg`. Each of them evaluates the first
+    trial itself, and keeps the points, auxiliary outputs and evaluation counts in its own ``evaluate``.
+
+    Args:
+        t (float): the step of the first trial.
+        f_t (float): its loss.
+        sufficient (Callable): ``sufficient(f, t)``, the acceptance test of a trial.
+        next_step (Callable): ``next_step(t, f_t)``, the step to try after ``t`` failed.
+        evaluate (Callable): ``evaluate(t)``, the loss at step ``t``, or ``None`` to end the search without
+            evaluating (a point that rounding does not tell apart from one already seen, for example). The trial
+            that failed remains the last one.
+        max_backtracks (int): most evaluations after the first.
+
+    Returns:
+        tuple: ``(t, f_t, ok)``, the last trial evaluated and whether it passed ``sufficient``.
+    """
+    n = 0
+    while not sufficient(f_t, t) and n < max_backtracks:
+        t_next = next_step(t, f_t)
+        f_next = evaluate(t_next)
+        if f_next is None:
+            break
+        t, f_t = t_next, f_next
+        n += 1
+    return t, f_t, sufficient(f_t, t)
 
 
 NONMONOTONE_SEARCHES = ("gll", "zh_average")
@@ -219,24 +272,30 @@ def armijo_search(
     """
     x_new = retract(manifold, x, t * d)
     f_new, aux_new, pending = eval_trial(x_new)
-    f_new_value = first_value = f_new.item()
+    first_value = f_new.item()
     x_first = x_new if math.isfinite(first_value) else None
-    n_bt = 0
     reference = f_val if f_ref is None else f_ref
-    while not _armijo_ok(f_new_value, reference + c1 * t * gtd) and n_bt < max_backtracks:
+
+    def evaluate(t_next):
+        nonlocal x_new, f_new, aux_new, pending
         reject(pending)
         pending = None  # free the rejected trial's graph before the next forward pass
-        denom = 2.0 * (f_new_value - f_val - gtd * t)
-        t_q = -gtd * t * t / denom if denom > 0 else 0.5 * t
-        t = min(max(t_q, 0.1 * t), 0.5 * t)
-        x_new = retract(manifold, x, t * d)
+        x_new = retract(manifold, x, t_next * d)
         if value_fun is None:
             f_new, aux_new, pending = eval_trial(x_new)
         else:
             f_new, pending = eval_value(x_new), None
-        f_new_value = f_new.item()
-        n_bt += 1
-    if not _armijo_ok(f_new_value, reference + c1 * t * gtd):  # no sufficient decrease found
+        return f_new.item()
+
+    t, _, ok = backtrack(
+        t,
+        first_value,
+        lambda f, t_: _armijo_ok(f, reference + c1 * t_ * gtd),
+        lambda t_, f: quadratic_step(t_, f, f_val, gtd),
+        evaluate,
+        max_backtracks,
+    )
+    if not ok:  # no sufficient decrease found
         first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
         reject(pending)
         return x_new, f_new, aux_new, None, t, x_first, first_unmoved, False

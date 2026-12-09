@@ -22,7 +22,7 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._line_search import NONMONOTONE_SEARCHES, NonmonotoneTracker, check_nonmonotone
+from ._line_search import NONMONOTONE_SEARCHES, NonmonotoneTracker, backtrack, check_nonmonotone
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
@@ -598,18 +598,25 @@ def gauss_newton(
             f_new, aux_new, mc_new = eval_sys(x_new)
             fn = f_new.item()
             full_unmoved = distance and math.isfinite(fn) and unmoved(manifold, x, x_new)
-            n_bt = 0
 
-            while not armijo_ok(fn, f_val, t, gtd, d) and n_bt < max_backtracks:
-                t *= 0.5
-                x_new = retract(manifold, x, t * dx)
+            def evaluate(t_next, x=x, dx=dx):
+                nonlocal x_new, f_new, aux_new, mc_new
+                x_new = retract(manifold, x, t_next * dx)
                 if torch.equal(x_new, x):  # backtracked to a step that does not change x: failure
-                    break
+                    return None
                 mc_new = None  # the model of the trial that failed is let go before the next one is evaluated
                 f_new, aux_new, mc_new = eval_trial(x_new)
-                fn = f_new.item()
-                n_bt += 1
-            if torch.equal(x_new, x) or not armijo_ok(fn, f_val, t, gtd, d):
+                return f_new.item()
+
+            t, fn, ok = backtrack(
+                t,
+                fn,
+                lambda f, t_, f_val=f_val, gtd=gtd, d=d: armijo_ok(f, f_val, t_, gtd, d),
+                lambda t_, _: 0.5 * t_,
+                evaluate,
+                max_backtracks,
+            )
+            if torch.equal(x_new, x) or not ok:
                 if full_unmoved:
                     notify(it, f_start, False)
                     return result(it + 1, True, "step below the resolution of x")
