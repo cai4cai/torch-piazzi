@@ -18,7 +18,8 @@ import torch
 from problems import rosen
 
 import piazzi
-from piazzi._lbfgsb import _cauchy_point, _compact, bounded_direction, projected_gradient_norm
+from piazzi._bounds import projected_gradient_norm
+from piazzi._lbfgsb import _cauchy_point, _compact, bounded_direction
 
 INF = math.inf
 LINE_SEARCHES = ["armijo", "strong_wolfe", "hager_zhang"]

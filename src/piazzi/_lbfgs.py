@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import torch
 
+from ._bounds import parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
 from ._common import (
     RESOLUTION_ULPS,
     Callback,
@@ -25,7 +26,7 @@ from ._common import (
     transfer,
     within,
 )
-from ._lbfgsb import bounded_direction, parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
+from ._lbfgsb import bounded_direction
 from ._line_search import (
     NonmonotoneTracker,
     armijo_search,

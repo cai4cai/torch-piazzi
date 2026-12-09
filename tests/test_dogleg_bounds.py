@@ -13,7 +13,7 @@ import torch
 from problems import fun_rosenbrock
 
 import piazzi
-from piazzi._lbfgsb import projected_gradient_norm
+from piazzi._bounds import projected_gradient_norm
 from piazzi.benchmark import get_problem
 
 VARIANTS = {

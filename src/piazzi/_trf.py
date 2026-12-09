@@ -20,6 +20,7 @@ from collections.abc import Callable
 
 import torch
 
+from ._bounds import step_to_bound
 from ._common import (
     LINALG_ERROR,
     Callback,
@@ -37,7 +38,6 @@ from ._common import (
     unmoved,
 )
 from ._dogleg import _Subspace
-from ._lbfgsb import step_to_bound
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold

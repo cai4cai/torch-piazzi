@@ -21,7 +21,7 @@ import torch
 from problems import fun_2d_trivial, fun_broyden_tridiagonal, fun_rosenbrock, fun_trivial
 
 import piazzi
-from piazzi._lbfgsb import projected_gradient_norm
+from piazzi._bounds import projected_gradient_norm
 
 INF = math.inf
 

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
+from ._bounds import parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
 from ._common import (
     Callback,
     IterationInfo,
@@ -27,7 +28,6 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._lbfgsb import parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
 from ._line_search import CERES_SUFFICIENT_DECREASE, backtrack, ceres_step
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
