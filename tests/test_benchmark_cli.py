@@ -33,7 +33,7 @@ def test_smoke_report_records_native_counts_and_renders_html(tmp_path):
 
 def test_report_includes_bounded_variants_and_skips_incompatible_solvers(tmp_path):
     output = tmp_path / "bound.json"
-    args = ["run", "--smoke", "--problem", "mgh.pb4", "--bounded", "--solver", "lm"]
+    args = ["run", "--smoke", "--problem", "mgh.pb4", "--bounded", "--solver", "bfgs"]  # BFGS takes no bounds
     assert main([*args, "--out", str(output)]) == 0
     unbounded, bounded = json.loads(output.read_text())["runs"]
     assert not unbounded["parameters"]["bounded"]
@@ -238,13 +238,20 @@ def test_the_report_records_and_shows_the_command(tmp_path):
     assert "<code>python -m piazzi.benchmark run --smoke" in render_report(report)
 
 
-@pytest.mark.parametrize("solver", ["trf", "dogleg", "dogleg-box", "lbfgs"])
+@pytest.mark.parametrize("solver", ["trf", "lm", "gn", "dogleg", "dogleg-box", "lbfgs"])
 def test_the_mgh_preset_runs_the_bounded_solvers_of_the_regression_test(tmp_path, solver):
     output = tmp_path / "mgh.json"
     assert main(["run", "--mgh-settings", "--problem", "mgh.pb4", "--start", "1", "--out", str(output)]) == 0
     runs = json.loads(output.read_text())["runs"]
     bounded = {row["solver"]: row for row in runs if row["parameters"]["bounded"]}
-    assert sorted(bounded) == ["dogleg", "dogleg-box", "lbfgs", "trf"]  # the bounded solvers of the regression test
+    assert sorted(bounded) == [
+        "dogleg",
+        "dogleg-box",
+        "gn",
+        "lbfgs",
+        "lm",
+        "trf",
+    ]  # the bounded solvers of the regression test
     assert {row["solver"] for row in runs if not row["parameters"]["bounded"]} == set(_runner.MGH_SOLVERS)
     expected = run_mgh(solver, "mgh.pb4:bounded", 1)
     row = bounded[solver]
