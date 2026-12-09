@@ -7,11 +7,11 @@ from typing import Any
 
 import torch
 
-from . import _bal, _mgh, _nist, _scipy
+from . import _bal, _mgh, _nist, _scipy, _svr
 from ._problem import BenchmarkProblem, Builder
 
 # Canonical name -> function that builds the problem. A family adds its problems here.
-_BUILDERS: dict[str, Builder] = {**_scipy.BUILDERS, **_mgh.BUILDERS, **_nist.BUILDERS, **_bal.BUILDERS}
+_BUILDERS: dict[str, Builder] = {**_scipy.BUILDERS, **_mgh.BUILDERS, **_nist.BUILDERS, **_bal.BUILDERS, **_svr.BUILDERS}
 
 # Alias -> (canonical name, the parameters that the alias stands for). An alias is another name for the same problem,
 # never a second problem: one that fixes parameters does not accept any, so that it cannot turn into another problem.

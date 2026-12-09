@@ -26,6 +26,10 @@ the canonical names with their aliases.
    * - ``bal``
      - Bundle adjustment on a manifold, from Bundle Adjustment in the Large: ``"bal.ladybug_49"``. The data file is
        downloaded on first use.
+   * - ``svr``
+     - Slice-to-volume registration of fetal MRI after NiftyMIC: ``"svr.registration"``, the rigid motion of each
+       slice of three stacks of a synthetic phantom, as one problem, with block-diagonal ``blocks``, or as a batch for
+       :func:`piazzi.least_squares_batched`.
    * - ``scipy``
      - Problems from SciPy's test suite: ``"scipy.rosen"`` (the n-dimensional Rosenbrock function of
        :func:`scipy.optimize.rosen`, with ``n``, from the three starts of Moré, Garbow and Hillstrom, then SciPy's start
