@@ -81,16 +81,26 @@ def test_hzcg(device, dtype, line_search):
 
 @device_dtype
 @pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
-def test_lbfgs_with_bounds(device, dtype, line_search):
-    """L-BFGS-B: the direction is computed on the CPU in float64 and moved back; the solution is on a bound."""
+@pytest.mark.parametrize("scaled", [False, True])
+def test_lbfgs_with_bounds(device, dtype, line_search, scaled):
+    """L-BFGS-B: the direction is computed on the CPU in float64 and moved back; the solution is on a bound. With
+    x_scale, the scale on the device of x is moved to the CPU too."""
     target = tensor([5.0, -0.5, 0.3], device, dtype)
     bounds = (tensor([0.0, -1.0, -1.0], device, dtype), tensor([1.0, 1.0, 1.0], device, dtype))
     x0 = tensor([0.5, 0.5, 0.5], device, dtype)
+    x_scale = tensor([0.3, 7.0, 1.0], device, dtype) if scaled else None
     with torch.device(device):
-        res = piazzi.lbfgs(lambda x: ((x - target) ** 2).sum(), x0, bounds=bounds, line_search=line_search)
+        res = piazzi.lbfgs(
+            lambda x: ((x - target) ** 2).sum(), x0, bounds=bounds, line_search=line_search, x_scale=x_scale
+        )
     assert res.converged, res.message
+    assert res.x[0].item() == 1.0
     assert res.x.device.type == target.device.type and res.x.dtype == dtype
-    assert torch.allclose(res.x.cpu().double(), torch.tensor([1.0, -0.5, 0.3], dtype=torch.float64), atol=1e-5)
+    # The loss at the solution is 16, from the coordinate on its bound: in float32, its rounding noise (8 eps 16)
+    # hides an error of the free coordinates below sqrt(that), 4e-3. The scale makes this quadratic ill-conditioned,
+    # and the scaled run stops at that floor (7e-4 here) where the unscaled one happens to land closer.
+    tol = 3e-3 if scaled and dtype == torch.float32 else 1e-5
+    assert torch.allclose(res.x.cpu().double(), torch.tensor([1.0, -0.5, 0.3], dtype=torch.float64), atol=tol)
 
 
 @device_dtype
@@ -124,15 +134,19 @@ def test_tolerances(device, dtype, placement, method, kwargs, message):
 @device_dtype
 @placement
 @pytest.mark.parametrize("region", ["box", "ellipsoid"])
-def test_dogleg_keeps_active_bounds_exact(device, dtype, placement, region):
+@pytest.mark.parametrize("x_scale", [None, "vector", "jac"])
+def test_dogleg_keeps_active_bounds_exact(device, dtype, placement, region, x_scale):
+    """With x_scale too: a scale on the device of x, which the solve side reads without a float64 tensor on MPS."""
     x0 = tensor([0.0, 0.0], device, dtype)
     target = tensor([2.0, 1.0], device, dtype)
+    scale = tensor([0.3, 7.0], device, dtype) if x_scale == "vector" else x_scale
     result = piazzi.least_squares(
         lambda x: x - target,
         x0,
         method="dogleg",
         region=region,
         bounds=(-2.0, 1.0),
+        x_scale=scale,
         **solve_options(placement, device, dtype),
     )
     assert result.converged, result.message

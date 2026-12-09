@@ -167,11 +167,6 @@ def test_reaches_a_projected_gradient_of_zero_on_a_bound():
     assert projected_gradient_norm(res.x, g, torch.tensor([3.0], dtype=torch.float64), torch.tensor([math.inf])) == 0
 
 
-def test_x_scale_is_refused_with_bounds():
-    with pytest.raises(ValueError, match="x_scale is not supported by method='dogleg' with bounds"):
-        piazzi.least_squares(fun_rosenbrock, torch.zeros(2), method="dogleg", bounds=(-1.0, 1.0), x_scale=2.0)
-
-
 def test_stops_at_the_first_bound_after_a_trial_that_a_bound_cut():
     """MGH 3 (Powell badly scaled) with Gay's bounds, from the first start: backtracking along the projected path
     alone (Ceres's search) ended with converged=True at 3.9 correct digits of the cost, short of the 4 that count as

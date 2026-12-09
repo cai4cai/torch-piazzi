@@ -24,10 +24,10 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._lbfgsb import parse_bounds, projected_gradient_norm
+from ._lbfgsb import parse_bounds, projected_gradient_norm, step_in_box
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
-from ._manifolds import Manifold
+from ._manifolds import Manifold, coordinate_scale, rescales_vectors
 from ._progress import with_progress
 from ._sparse import all_finite, entries, is_sparse, matvec
 
@@ -337,8 +337,13 @@ def dogleg(
     trial is accepted only if its loss strictly decreases (up to the rounding noise for the system evaluated after
     ``value_fun``), the stationarity test uses the projected gradient, the distance estimate is the Gauss-Newton
     step projected onto the bounds, a trial cut by a bound does not trigger ``predicted decrease below rounding
-    noise``, and a rejection can end the run with ``feasible dogleg step below working precision``. Bounds do not
-    combine with a ``manifold``.
+    noise``, and a rejection can end the run with ``feasible dogleg step below working precision``.
+
+    Bounds, in either region, do not combine with a ``manifold``, except the rescaling that ``x_scale`` makes of plain
+    vectors (:func:`piazzi.least_squares`): ``x`` then stays in its own units, where the bounds are, and the step, the
+    gaps to the bounds and the projected gradient are in the scaled coordinates, so the run takes the steps of the
+    rescaled problem with the bounds divided by the scale (``x_scale="jac"`` included). A coordinate whose scaled
+    step reaches a bound lands on it exactly.
 
     ``gtol``, ``ftol`` and ``xtol`` (all off by default) add the stopping rules of the same names, with the
     messages ``gradient below gtol``, ``function change below ftol`` and, as for ``step_tol``,
@@ -376,11 +381,11 @@ def dogleg(
             Gauss-Newton points) or ``"subspace"`` (the minimiser of the model in their span).
             Default: ``"traditional"``
         region (str, optional): ``"ellipsoid"`` or ``"box"``. A box requires traditional
-            dogleg, identity damping and Euclidean coordinates. Default: ``"ellipsoid"``
+            dogleg, identity damping and Euclidean coordinates (``x_scale`` allowed). Default: ``"ellipsoid"``
         bounds (tuple or Tensor, optional): a ``(lb, ub)`` pair of scalars or tensors of the shape of ``x0``, or
             ``(n, 2)`` tensor of pairs. Use ``-inf`` and ``inf`` for missing sides. ``x0`` must be feasible; equal
             endpoints fix a coordinate. In the ellipsoid, the step is projected onto them with a line search (see
-            above); not with a ``manifold``. Default: ``None``
+            above); not with a ``manifold`` other than that of ``x_scale``. Default: ``None``
         has_aux (bool, optional): whether ``system`` also returns an auxiliary output (any
             tree of tensors), returned detached in ``result.aux`` and ``info.aux``.
             Default: ``False``
@@ -455,10 +460,12 @@ def dogleg(
     if region not in ("ellipsoid", "box"):
         raise ValueError(f"region must be 'ellipsoid' or 'box', got {region!r}")
     box = region == "box"
-    if box and (dogleg_type != "traditional" or damping != "identity" or manifold is not None):
+    # A manifold that only rescales plain vectors (x_scale) keeps x, where the bounds are: it scales the step alone.
+    curved = manifold is not None and not rescales_vectors(manifold)
+    if box and (dogleg_type != "traditional" or damping != "identity" or curved):
         raise ValueError("region='box' requires traditional dogleg, identity damping and Euclidean coordinates")
-    if bounds is not None and manifold is not None:
-        raise ValueError("bounds do not combine with a manifold")
+    if bounds is not None and curved:
+        raise ValueError("bounds do not combine with a manifold other than the rescaling of x_scale")
     if not (isinstance(max_line_search_iter, int) and max_line_search_iter >= 0):
         raise ValueError(f"max_line_search_iter must be a nonnegative integer, got {max_line_search_iter!r}")
     if dogleg_type not in ("traditional", "subspace"):
@@ -533,12 +540,13 @@ def dogleg(
         """
         assert limits is not None and box_state is not None  # the bounded ellipsoid has both
         lb, ub = limits
-        unclamped = x + a * path_x
-        x_a = unclamped.clamp(lb, ub)
+        scale = None if coord_scale is None else transfer(coord_scale, x.device, x.dtype)
+        unclamped = x + a * (path_x if scale is None else scale * path_x)
+        x_a = step_in_box(x, a * path_x, lb, ub, scale)
         clipped = not torch.equal(x_a, unclamped)
         if faces is not None:
             x_a = torch.where(faces, torch.where(path_x > 0, ub, lb), x_a)
-        return x_a, host(x_a) - box_state[0], clipped
+        return x_a, to_tangent(host(x_a) - box_state[0]), clipped
 
     def first_bound(path):
         """The step along ``path`` to the first bound that it meets, and the coordinates that reach it there.
@@ -551,6 +559,14 @@ def dogleg(
         strides = torch.where((path != 0) & (gap != 0), gap / path, math.inf)
         stride = strides.min().item()
         return stride, (strides == stride).to(x.device)
+
+    def to_tangent(v):
+        """A step of ``x``, on the solve side, in the coordinates of ``g`` and ``H`` (divided by ``x_scale``)."""
+        return v if coord_scale is None else v / coord_scale
+
+    def to_ambient(v):
+        """A step in the coordinates of ``g`` and ``H`` as a change of ``x``, on the solve side."""
+        return v if coord_scale is None else v * coord_scale
 
     def armijo(f_new, a, slope):
         """Ceres's sufficient decrease along the projected path, and a strict decrease, which rounding can hide."""
@@ -696,6 +712,9 @@ def dogleg(
     new_model, rejections = True, 0
     model: Model | None = None
     box_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    # With bounds and x_scale, the scale of each coordinate of the current model, on the solve side: the bounds are on
+    # x, and its gaps to them, the step and the projected gradient are measured in the scaled coordinates.
+    coord_scale: torch.Tensor | None = None
     gn_unmoved: bool | None = None
     # Whether the first trial from a linearisation evaluates the full system: a bet that it is accepted.
     full_first = first_trial != "value"
@@ -715,8 +734,12 @@ def dogleg(
                 assert limits is not None  # set whenever bounded is
                 lb, ub = limits
                 point, lower, upper = host(x), host(lb), host(ub)
-                box_state = point, lower - point, upper - point
-                g_max = projected_gradient_norm(point, gc, lower, upper)
+                if manifold is not None:  # x_scale: the gaps and the gradient in the scaled coordinates
+                    coord_scale = coordinate_scale(manifold, x, gc)
+                    g_max = projected_gradient_norm(point / coord_scale, gc, lower / coord_scale, upper / coord_scale)
+                else:
+                    g_max = projected_gradient_norm(point, gc, lower, upper)
+                box_state = point, to_tangent(lower - point), to_tangent(upper - point)
                 active = (lower == upper) | ((point == lower) & (gc > 0)) | ((point == upper) & (gc < 0))
                 if bool(active.any()):
                     free = ~active
@@ -750,7 +773,7 @@ def dogleg(
             if not slope < 0:  # an indefinite H can predict a decrease uphill; the line search needs to go down
                 path, step_norm = model.steepest_step(radius)
                 slope = torch.dot(mc.g, path).item()
-            path_x = transfer(path, x.device, x.dtype)
+            path_x = transfer(path, x.device, x.dtype)  # in the scaled coordinates with x_scale
             to_bound, faces = first_bound(path)
             x_new, s, clipped = project(1.0, path_x)
         else:
@@ -758,11 +781,11 @@ def dogleg(
             lb, ub = limits
             point, lower_step, upper_step = box_state
             s, step_norm = model.box_step(radius, lower_step, upper_step)
-            x_new = (x + transfer(s, x.device, x.dtype)).clamp(lb, ub)
+            x_new = (x + transfer(to_ambient(s), x.device, x.dtype)).clamp(lb, ub)
             # Subtracting and adding back can round off the endpoint; retain exact active bounds.
             x_new = torch.where((s == lower_step).to(x.device), lb, x_new)
             x_new = torch.where((s == upper_step).to(x.device), ub, x_new)
-            s = host(x_new) - point
+            s = to_tangent(host(x_new) - point)
         pred = predicted_decrease(mc.g, mc.matvec, s)
         moved = not torch.equal(x_new, x)
         if not moved:  # nothing to evaluate: a step that does not change x is never accepted
@@ -889,7 +912,7 @@ def dogleg(
                 assert limits is not None
                 full_step = model.box_distance_step(box_state)
                 if full_step is not None:
-                    full_point = (x + transfer(full_step, x.device, x.dtype)).clamp(*limits)
+                    full_point = (x + transfer(to_ambient(full_step), x.device, x.dtype)).clamp(*limits)
                     full_pred = predicted_decrease(mc.g, mc.matvec, full_step)
                     if unmoved(manifold, x, full_point) or below_noise(abs(full_pred), fn, f_val):
                         return result(it + 1, True, "feasible dogleg step below working precision")

@@ -24,7 +24,7 @@ from ._common import (
     transfer,
     within,
 )
-from ._lbfgsb import bounded_direction, parse_bounds, projected_gradient_norm
+from ._lbfgsb import bounded_direction, parse_bounds, projected_gradient_norm, step_in_box
 from ._line_search import (
     NonmonotoneTracker,
     armijo_search,
@@ -32,7 +32,7 @@ from ._line_search import (
     hager_zhang_search,
     wolfe_search,
 )
-from ._manifolds import Manifold, XScale, scaled_manifold
+from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold
 from ._progress import with_progress
 
 LineSearch = Literal["armijo", "gll", "zh_average", "strong_wolfe", "hager_zhang"]
@@ -206,17 +206,24 @@ def quasi_newton(
     check_tolerances(ftol, gtol, xtol)
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0, manifold)
-    if x_scale is not None and bounds is not None:
-        raise ValueError("x_scale does not combine with bounds")
+    if bounds is not None and manifold is not None:
+        raise ValueError("bounds do not combine with a manifold")
     manifold = scaled_manifold(manifold, x_scale)
     bounded = bounds is not None
     lb = ub = lb_h = ub_h = torch.empty(0)  # unused without bounds
+    # With x_scale, the scale of each coordinate (on the device of x, and on the CPU in float64): x stays in its own
+    # coordinates, where the bounds are, and the direction, the gradient and the curvature pairs are in the scaled
+    # ones. The L-BFGS-B direction and the projected gradient see x and the bounds divided by the scale: x == lb is
+    # x / scale == lb / scale, so the active set is the same.
+    scale = scale_h = None
     if bounded:
-        if manifold is not None:
-            raise ValueError("bounds do not combine with a manifold")
         lb, ub = parse_bounds(bounds, x, shape)
         x = torch.minimum(torch.maximum(x, lb), ub)  # an x0 outside the box is projected onto it
         lb_h, ub_h = transfer(lb, "cpu", torch.float64), transfer(ub, "cpu", torch.float64)
+        if manifold is not None:
+            assert rescales_vectors(manifold)  # bounds with any other manifold were refused above
+            scale = coordinate_scale(manifold, x, x.reshape(-1))
+            scale_h = transfer(scale, "cpu", torch.float64)
     counts = {"fg": 0, "f": 0}
 
     def leaf(xv):
@@ -313,22 +320,32 @@ def quasi_newton(
 
     def retract_ls(manifold_, xv, dv):
         # Inside the box, as a step of at most 1 along the L-BFGS-B direction is, up to rounding.
-        return torch.minimum(torch.maximum(xv + dv, lb), ub) if bounded else retract(manifold_, xv, dv)
+        if not bounded:
+            return retract(manifold_, xv, dv)
+        return step_in_box(xv, dv, lb, ub, scale)
 
     def box_direction(memory):
         """The L-BFGS-B direction from ``x`` (on the CPU in float64), back on the device of ``x``."""
         assert isinstance(mem, LimitedMemory)  # bounds need the stored pairs; bfgs has no bounds
         s_h, y_h = mem.host_pairs() if memory else ([], [])
-        d_h = bounded_direction(
-            transfer(x, "cpu", torch.float64), transfer(g, "cpu", torch.float64), lb_h, ub_h, s_h, y_h
-        )
+        x_h = transfer(x, "cpu", torch.float64)
+        if scale_h is None:
+            d_h = bounded_direction(x_h, transfer(g, "cpu", torch.float64), lb_h, ub_h, s_h, y_h)
+        else:
+            g_h = transfer(g, "cpu", torch.float64)
+            d_h = bounded_direction(x_h / scale_h, g_h, lb_h / scale_h, ub_h / scale_h, s_h, y_h)
         return transfer(d_h, x.device, x.dtype)
 
     fails, stalled, x_stalled = 0, None, None
     eps = torch.finfo(g.dtype).eps
     for it in range(max_iter):
         f_val = f.item()
-        g_max = projected_gradient_norm(x, g, lb, ub) if bounded else g.abs().max().item()
+        if not bounded:
+            g_max = g.abs().max().item()
+        elif scale is None:
+            g_max = projected_gradient_norm(x, g, lb, ub)
+        else:
+            g_max = projected_gradient_norm(x / scale, g, lb / scale, ub / scale)
         if g_max == 0:  # stationary: nothing to do, and no direction to search
             return mk_result(it, True, "gradient is zero")
         if gradient_small(gtol, g_max):
@@ -351,7 +368,7 @@ def quasi_newton(
         # The extrapolating searches need the cap: they may not step past max_step or (after the first
         # iteration in L-BFGS-B) past the box along d.
         if bounded and it > 0 and not backtracking:
-            t_cap = min(t_cap, feasible_step(x, d, lb, ub))
+            t_cap = min(t_cap, feasible_step(x, d if scale is None else scale * d, lb, ub))
         pred, step0 = -t * gtd, t * d_max
         step0_small = step0 < step_tol or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, t * d)))
 
@@ -461,7 +478,7 @@ def quasi_newton(
             notify(it, f_start, True)
             return mk_result(it + 1, False, "gradient is not finite")
         # The tangent step (x - x_prev without a manifold); in the box, the step taken after keeping x inside it.
-        s_vec = x - x_prev if bounded else t * d
+        s_vec = (x - x_prev if scale is None else (x - x_prev) / scale) if bounded else t * d
         y_vec = g_new - g
         # Keep only pairs with positive curvature, relative to the scale of s and y. Armijo does
         # not guarantee it, nor does a strong Wolfe search that ended on Armijo alone (budget
@@ -659,15 +676,17 @@ def lbfgs(
             :class:`piazzi.SE3`; for a :class:`piazzi.Product`, one entry per tangent coordinate of all the
             blocks, in order), positive and finite. The result, the callbacks and ``fun`` see ``x`` itself, but
             ``gtol`` (and ``step_tol`` and ``max_step``) are measured in the scaled coordinates ``y``: the gradient
-            with respect to ``y`` is ``x_scale`` times that with respect to ``x``. Does not combine with
-            ``bounds``. Default: ``None``
+            with respect to ``y`` is ``x_scale`` times that with respect to ``x``. With ``bounds``, ``x`` stays
+            in its own units, where the bounds are: L-BFGS-B works on ``x / x_scale`` and the bounds divided by
+            ``x_scale`` (the projected gradient for ``gtol`` too), and a coordinate whose scaled step reaches a
+            bound lands on it exactly. Default: ``None``
         bounds (tuple or Tensor, optional): the box ``lb <= x <= ub`` to minimise in, with L-BFGS-B (see above):
             a ``(lb, ub)`` pair, each a float or a tensor of the shape of ``x0`` (``-inf`` / ``inf`` for
             none), an ``(n, 2)`` tensor of ``(min, max)`` rows, or an object with ``lb`` and ``ub``
             attributes such as :class:`scipy.optimize.Bounds`, as in the SciPy wrappers. Every ``lb``
             must not exceed the matching ``ub``; an ``x0`` outside the box is projected onto it. The
             strong Wolfe and Hager-Zhang searches extrapolate up to the largest step that stays inside
-            the box. Does not combine with ``manifold``. Default: ``None``
+            the box. Does not combine with ``manifold`` (``x_scale`` does). Default: ``None``
         value_fun (Callable, optional): a cheaper ``value_fun(x) -> loss`` for the Armijo
             backtracking evaluations, run under :class:`torch.no_grad`. The gradient at an
             accepted backtracked point then needs one more call to ``fun``. With the default,

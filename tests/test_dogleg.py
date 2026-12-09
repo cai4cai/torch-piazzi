@@ -234,21 +234,6 @@ def test_box_dogleg_keeps_a_system_evaluation_within_rounding_of_value_fun():
     assert res.fun.item() <= 0.5 * (1 + 8 * torch.finfo(dtype).eps)
 
 
-@pytest.mark.parametrize("entry", ["least_squares", "least_squares_system"])
-def test_box_dogleg_refuses_x_scale(entry):
-    x0 = torch.zeros(2, dtype=torch.float64)
-    fun = lambda x: x - 1.0  # noqa: E731
-    run = {
-        "least_squares": lambda: piazzi.least_squares(fun, x0, x_scale=2.0, **options),
-        "least_squares_system": lambda: piazzi.least_squares_system(
-            piazzi.residual_model(fun), x0, x_scale=2.0, **options
-        ),
-    }[entry]
-    options = {"method": "dogleg", "region": "box", "bounds": (-1.0, 2.0)}
-    with pytest.raises(ValueError, match="x_scale is not supported by method='dogleg' with region='box'"):
-        run()
-
-
 def run_counts(first_trial):
     infos = []
     res = piazzi.least_squares(

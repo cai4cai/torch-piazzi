@@ -63,6 +63,8 @@ from typing import cast
 
 import torch
 
+from ._common import transfer
+
 __all__ = [
     "SE3",
     "SO3",
@@ -758,6 +760,33 @@ XScale = float | torch.Tensor | Sequence[float]
 """The type of ``x_scale``: a float, or one entry per variable (per tangent coordinate with a manifold)."""
 
 
+def rescales_vectors(manifold: Manifold | None) -> bool:
+    """Whether ``manifold`` is what ``x_scale`` makes of plain vectors: ``plus(x, s) = x + scale * s``, coordinatewise.
+
+    The bounded solvers take such a manifold: their iterates stay in ``x``, where the bounds are, and only the step and
+    the gradient are in the scaled coordinates.
+    """
+    return isinstance(manifold, (Scaled, JacobianScaled)) and type(manifold.manifold) is Euclidean
+
+
+def coordinate_scale(manifold: Manifold, x: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """The scale of each coordinate at ``x`` of a manifold for which :func:`rescales_vectors` holds, shaped ``(n,)``.
+
+    In the dtype and on the device of ``like``. For ``x_scale="jac"``, the scale of the model at ``x``, which the system
+    has been evaluated at; ``x`` becomes the point that the next steps start from, as with :meth:`JacobianScaled.plus`,
+    so that the scale of their trial points is at least that of ``x``. Call it from the solver's current point.
+    """
+    n = x.numel()
+    probe = x.detach().reshape(-1)  # on the side of x: the scale is cast there, then moved (MPS has no float64)
+    if isinstance(manifold, JacobianScaled):
+        scale = manifold._scale_at(x, probe)
+    else:
+        assert isinstance(manifold, Scaled)  # rescales_vectors holds
+        scale = manifold._scale_for(x, probe)
+    scale = scale.expand(n) if scale.ndim == 0 else scale.reshape(n)
+    return transfer(scale, like.device, like.dtype).clone()
+
+
 def scaled_manifold(manifold: Manifold | None, x_scale: XScale | None) -> Manifold | None:
     """The manifold for ``x_scale=``: ``manifold`` (or plain vectors) with scaled tangent coordinates."""
     return manifold if x_scale is None else Scaled(Euclidean() if manifold is None else manifold, x_scale)
@@ -788,7 +817,7 @@ class Scaled(Manifold):
             raise ValueError(
                 f"x_scale must be a number or an array of numbers, got {scale!r}; "
                 "x_scale='jac' is supported by least_squares and least_squares_system with method 'lm', 'gn' or "
-                "'dogleg' (without bounds); damping='marquardt' is the nearest thing elsewhere"
+                "'dogleg'; damping='marquardt' is the nearest thing elsewhere"
             )
         if isinstance(scale, torch.Tensor):
             scale = scale.detach().clone()  # the solver keeps it for the whole run: no aliasing of the caller's tensor

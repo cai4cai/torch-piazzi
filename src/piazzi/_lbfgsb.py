@@ -55,6 +55,23 @@ def parse_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tens
     return lb, ub
 
 
+def step_in_box(
+    x: torch.Tensor, step: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor, scale: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``x + scale * step`` kept in ``[lb, ub]``: ``P(x + step)`` without a ``scale``.
+
+    With a ``scale`` (``x_scale``), a coordinate whose step reaches a bound in the scaled coordinates, ``x / scale +
+    step`` against ``lb / scale`` or ``ub / scale``, lands on it exactly, as it does without one: ``x + scale * step``
+    can round to an ulp short of the bound, which a clamp does not correct, and the coordinate would not count as
+    active at the next point.
+    """
+    moved = torch.minimum(torch.maximum(x + (step if scale is None else scale * step), lb), ub)
+    if scale is None:
+        return moved
+    y = x / scale + step
+    return torch.where(y <= lb / scale, lb, torch.where(y >= ub / scale, ub, moved))
+
+
 def projected_gradient_norm(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> float:
     """Max-norm of the projected gradient ``P(x - g) - x`` (the optimality measure of L-BFGS-B)."""
     pg = g.clone()
