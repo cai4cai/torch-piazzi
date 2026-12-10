@@ -72,7 +72,7 @@ class Trial:
         first (bool): whether this is the first trial from the current linearisation.
         moved (bool): whether the trial point differs from the current one.
         repeated (bool): whether the trial point (before the line search) is the last rejected one again: its loss is
-            reused, not evaluated again.
+            reused, not evaluated again, and the point is not accepted itself (only one that the search finds from it).
         identical (bool): whether its direction is the last rejected one's too: the same trial, rejected again without
             a line search. With bounds, a repeated point can come from another direction (one that the bounds
             clip to the same point), along which the search tries other points.
@@ -190,7 +190,9 @@ def trust_region(
     did not rise, or the step is below ``step_tol`` and the loss rose by no more than the rounding noise; with bounds,
     only if the loss strictly falls (and passes Ceres's Armijo test after a search); with ``monotone``, only if the
     loss did not rise. ``first_trial`` says what the first trial from a linearisation evaluates: ``"system"``,
-    ``"value"``, or ``"auto"`` (the full system after a first trial that was accepted without a search).
+    ``"value"``, or ``"auto"`` (the full system after a first trial that was accepted at ``a = 1``, without
+    backtracking). A trial point equal to the last rejected one reuses its loss and is never accepted itself; the
+    projected search still runs from it unless the direction repeats too.
     """
     eval_sys, eval_trial = evaluator.system, evaluator.trial
     bounded = limits is not None
@@ -305,6 +307,10 @@ def trust_region(
                 trial.aux,
                 trial.model,
             )
+        # A repeated point is never accepted itself: its loss is known and was rejected, and accepting it now (on a new
+        # prediction) would evaluate the system there a second time, its model having been let go. Only a new point
+        # that the search finds from it can be.
+        known = repeated and torch.equal(x_new, x_first)
         rho = (f_val - fn) / max(pred, 1e-20)
         rho_path = (f_val - fn) / max(pred_path, 1e-20) if projected else rho
         noise = rounding_noise(f_val, f.dtype)
@@ -312,9 +318,7 @@ def trust_region(
         # At a minimiser the model predicts no decrease (pred = 0), so the gain ratio is 0 and would reject the zero
         # step forever: accept it when the value did not go up. Likewise a step below step_tol whose decrease is lost
         # to rounding. A non-finite trial value is never accepted: -inf would give rho = +inf.
-        accept = (
-            moved and not identical and math.isfinite(fn) and (rho > min_gain or (pred <= 0 and fn <= f_val) or small)
-        )
+        accept = moved and not known and math.isfinite(fn) and (rho > min_gain or (pred <= 0 and fn <= f_val) or small)
         if accept and bounded:
             # A strict decrease of the trial's loss (after a search, Ceres's sufficient decrease too): no acceptance
             # on the noise floor with bounds.

@@ -98,8 +98,9 @@ def gauss_newton(
       it below the level that worked, relative to the curvature of the current model. A damping
       out of the scale of the step is handled in two ways. A trial point equal to the last rejected
       one (a damping below the rounding of ``H + lam D``, as after many accepted steps) is not
-      evaluated again, nor searched again with bounds, and does not count towards
-      ``max_rejections`` while the damping can still grow. After a trial that the model puts
+      evaluated again, nor accepted itself, and, unless the line search runs from it (with bounds,
+      when its direction changed), does not count towards ``max_rejections`` while the damping can
+      still grow. The search is skipped when the direction repeats too. After a trial that the model puts
       within the rounding noise of the loss and whose loss did not measurably change (a damping
       too large to move ``x`` measurably), the lightly damped Gauss-Newton step is tried, once from
       that point: accepted, the damping drops to its light ridge; rejected, while it is a descent
@@ -690,7 +691,10 @@ def gauss_newton(
             lam_before = self.lam
             self.lam = raised_damping(mc, self.lam, self.nu)
             self.nu *= 2.0
-            counts = not (trial.repeated and self.lam > lam_before)
+            # A repeated point that the line search ran from counts: the search costs evaluations, and without the
+            # count a corner that clips every step to the same point would search at every iteration until lam
+            # reached its cap.
+            counts = not (trial.repeated and not trial.searched and self.lam > lam_before)
             if self.first_x is not None and math.isfinite(fn):
                 if self.first_unmoved is None:  # x is unchanged since the first trial
                     self.first_unmoved = unmoved(manifold, x, self.first_x)
