@@ -63,6 +63,7 @@ from typing import cast
 
 import torch
 
+from ._arguments import check_choice
 from ._tensors import transfer
 
 __all__ = [
@@ -535,8 +536,7 @@ class SO3(Manifold):
     ambient_shape = (3, 3)
 
     def __init__(self, side: str = "right"):
-        if side not in ("right", "left"):
-            raise ValueError(f"side must be 'right' or 'left', got {side!r}")
+        check_choice("side", side, ("right", "left"))
         self.side = side
 
     def tangent_size(self, x):
@@ -603,10 +603,8 @@ class SE3(Manifold):
     ambient_shape = (4, 4)
 
     def __init__(self, side: str = "right", retraction: str = "decoupled", pivot=None):
-        if side not in ("right", "left"):
-            raise ValueError(f"side must be 'right' or 'left', got {side!r}")
-        if retraction not in ("decoupled", "exp"):
-            raise ValueError(f"retraction must be 'decoupled' or 'exp', got {retraction!r}")
+        check_choice("side", side, ("right", "left"))
+        check_choice("retraction", retraction, ("decoupled", "exp"))
         self.side, self.retraction = side, retraction
         self.pivot = None if pivot is None else torch.as_tensor(pivot).reshape(3)
 

@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import torch
 
+from ._arguments import check_tolerances
 from ._bounds import parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
 from ._lbfgsb import bounded_direction
 from ._line_search import (
@@ -22,11 +23,11 @@ from ._progress import with_progress
 from ._results import Callback, IterationInfo, OptimizeResult
 from ._stopping import (
     RESOLUTION_ULPS,
-    check_tolerances,
     function_change_small,
-    gradient_small,
+    gradient_verdict,
     relative_step_small,
     rounding_noise,
+    start_verdict,
     within,
 )
 from ._tensors import check_x0, detach_tree, retract, split_aux, transfer
@@ -276,10 +277,8 @@ def quasi_newton(
         )
 
     f, aux, g = eval_full(x)
-    if not torch.isfinite(f):
-        return mk_result(0, False, "objective is not finite at x0")
-    if g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
-        return mk_result(0, True, "no free parameters")
+    if (verdict := start_verdict(f, g.numel())) is not None:
+        return mk_result(0, *verdict)
     mem: LimitedMemory | DenseMemory = DenseMemory() if history_size is None else LimitedMemory(history_size)
     tracker = NonmonotoneTracker.create(line_search, gll_memory, zh_eta, x, f, aux)
 
@@ -331,10 +330,8 @@ def quasi_newton(
             g_max = projected_gradient_norm(x, g, lb, ub)
         else:
             g_max = projected_gradient_norm(x / scale, g, lb / scale, ub / scale)
-        if g_max == 0:  # stationary: nothing to do, and no direction to search
-            return mk_result(it, True, "gradient is zero")
-        if gradient_small(gtol, g_max):
-            return mk_result(it, True, "gradient below gtol")
+        if (message := gradient_verdict(g_max, gtol)) is not None:  # stationary: no direction to search
+            return mk_result(it, True, message)
         # Two-loop recursion or dense product (L-BFGS-B: the generalised Cauchy point and a subspace minimisation).
         d = box_direction(True) if bounded else mem.direction(g)
         gtd = torch.dot(g, d).item()

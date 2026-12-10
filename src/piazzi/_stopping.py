@@ -7,6 +7,8 @@ import sys
 
 import torch
 
+from ._tensors import retract, transfer
+
 # How many units in the last place an entry of x may change by and still count as unmoved.
 # Tuned on a float32 benchmark (Rosenbrock from random starts, SE(3) registration with data
 # perturbed by an ulp, robust and far-off exponential fits, scaled objectives, runs capped by
@@ -45,13 +47,6 @@ def unmoved(manifold, x: torch.Tensor, x_new: torch.Tensor) -> bool:
     where the step lives in tangent coordinates.
     """
     return within(manifold, x, x_new, RESOLUTION_ULPS * torch.finfo(x.dtype).eps)
-
-
-def check_tolerances(ftol: float, gtol: float, xtol: float) -> None:
-    """Raise ``ValueError`` unless ``ftol``, ``gtol`` and ``xtol`` are non-negative numbers."""
-    for name, value in (("ftol", ftol), ("gtol", gtol), ("xtol", xtol)):
-        if not value >= 0:
-            raise ValueError(f"{name} must be non-negative, got {value!r}")
 
 
 def function_change_small(ftol: float, f_old: float, f_new: float) -> bool:
@@ -93,3 +88,42 @@ def relative_step_small(xtol: float, x: torch.Tensor, x_new: torch.Tensor) -> bo
     if not xtol > 0:
         return False
     return torch.linalg.vector_norm(x_new - x).item() <= xtol * (xtol + torch.linalg.vector_norm(x).item())
+
+
+def start_verdict(f: torch.Tensor, n_free: int, limits: tuple[torch.Tensor, torch.Tensor] | None = None):
+    """``(converged, message)`` if the run ends at ``x0``, else None.
+
+    It ends, as not converged, when the loss ``f`` is not finite there, and, as converged, when there is nothing to
+    optimise: no tangent coordinates (``n_free = 0``, a manifold with no degrees of freedom such as a ``Subset`` with
+    every entry fixed), or ``limits`` that fix every coordinate.
+    """
+    if not torch.isfinite(f):
+        return False, "objective is not finite at x0"
+    if n_free == 0 or (limits is not None and torch.equal(*limits)):
+        return True, "no free parameters"
+    return None
+
+
+def gradient_verdict(g_max: float, gtol: float, projected: bool = False) -> str | None:
+    """The message that ends a run, as converged, at a point whose gradient has max-norm ``g_max``, else None.
+
+    A gradient that is exactly zero (``projected``: the projected gradient, with bounds) always ends it, whatever the
+    curvature (``H`` may be singular there); one at most ``gtol`` ends it when ``gtol`` is on.
+    """
+    if g_max == 0:
+        return "projected gradient is zero" if projected else "gradient is zero"
+    if gradient_small(gtol, g_max):
+        return "gradient below gtol"
+    return None
+
+
+def step_small(step: torch.Tensor, x: torch.Tensor, manifold, step_tol: float, xtol: float) -> bool:
+    """Whether ``step`` (in tangent coordinates, on the solve side) is below ``step_tol`` or ``xtol`` from ``x``.
+
+    Below ``step_tol`` in the max-norm, or, with ``xtol > 0``, such that the change of ``x`` along it is below
+    ``xtol`` relative to ``x`` (:func:`relative_step_small`). The solvers apply it to a step that estimates the distance
+    to the minimiser (the Gauss-Newton step), never to a damped or backtracked one.
+    """
+    if step.abs().max().item() < step_tol:
+        return True
+    return xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, transfer(step, x.device, x.dtype)))

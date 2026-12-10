@@ -8,6 +8,7 @@ from typing import Any
 import torch
 import torch.utils._pytree as pytree
 
+from ._arguments import check_choice
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
 from ._linear_solvers import resolve_linear_solver
@@ -118,8 +119,7 @@ def residual_model(
     """
     check_loss(loss, f_scale, curvature=curvature)
     robust = loss != "linear"
-    if jacobian_mode not in ("forward", "products"):
-        raise ValueError(f"jacobian_mode must be 'forward' or 'products', got {jacobian_mode!r}")
+    check_choice("jacobian_mode", jacobian_mode, ("forward", "products"))
     if jacobian_mode == "products" and (jac is not None or robust):
         raise ValueError("jacobian_mode='products' requires jac=None and loss='linear'")
 

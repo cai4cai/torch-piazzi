@@ -9,11 +9,12 @@ from typing import Any, Literal
 
 import torch
 
+from ._arguments import check_choice, check_tolerances
 from ._line_search import hager_zhang_search, wolfe_search
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
 from ._results import Callback, IterationInfo, OptimizeResult
-from ._stopping import check_tolerances, function_change_small, gradient_small, relative_step_small, within
+from ._stopping import function_change_small, gradient_small, relative_step_small, start_verdict, within
 from ._tensors import check_x0, detach_tree, host_scalars, retract, split_aux
 
 __all__ = ["hzcg"]
@@ -201,8 +202,7 @@ def hzcg(
         >>> torch.allclose(res.x, torch.full((3,), 2.0)), res.converged
         (True, True)
     """
-    if line_search not in ("hager_zhang", "strong_wolfe"):
-        raise ValueError(f"line_search must be 'hager_zhang' or 'strong_wolfe', got {line_search!r}")
+    check_choice("line_search", line_search, ("hager_zhang", "strong_wolfe"))
     if not 0 < c1 < c2 < 1:
         raise ValueError("line search needs 0 < c1 < c2 < 1")
     if line_search == "hager_zhang" and not (c1 < 0.5 and math.isfinite(hz_epsilon) and hz_epsilon >= 0):
@@ -288,12 +288,10 @@ def hzcg(
 
     f, aux, g = evaluate(x)
     f_val = f.item()
-    if not math.isfinite(f_val):
-        return result(0, False, "objective is not finite at x0")
+    if (verdict := start_verdict(f, g.numel())) is not None:
+        return result(0, *verdict)
     if not bool(torch.isfinite(g).all()):
         return result(0, False, "gradient is not finite at x0")
-    if g.numel() == 0:
-        return result(0, True, "no free parameters")
     g_max = g.abs().max().item()
     eps = torch.finfo(g.dtype).eps
     roundoff, resolution = eps * g_max, eps**0.5

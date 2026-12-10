@@ -12,7 +12,8 @@ from collections.abc import Callable
 
 import torch
 
-from ._bounds import Box, parse_bounds, pin_coordinates, step_to_bound
+from ._arguments import check_choice, check_integer, check_tolerances
+from ._bounds import Box, check_bounds_manifold, feasible_bounds, pin_coordinates, step_to_bound
 from ._evaluation import SystemEvaluator
 from ._line_search import ceres_step
 from ._linear_solvers import LinearSolver, resolve_linear_solver
@@ -21,7 +22,7 @@ from ._manifolds import Manifold, rescales_vectors
 from ._progress import with_progress
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, matvec
-from ._stopping import below_noise, check_tolerances, relative_step_small, rounding_noise, unmoved
+from ._stopping import below_noise, rounding_noise, step_small, unmoved
 from ._tensors import check_x0, retract, transfer
 from ._trust_region import Step, Subspace, Trial, trust_region
 
@@ -328,25 +329,18 @@ def dogleg(
         >>> res.converged, torch.allclose(res.x, torch.tensor([2.0, 3.0], dtype=torch.float64))
         (True, True)
     """
-    if region not in ("ellipsoid", "box"):
-        raise ValueError(f"region must be 'ellipsoid' or 'box', got {region!r}")
+    check_choice("region", region, ("ellipsoid", "box"))
     box_region = region == "box"
     # A manifold that only rescales plain vectors (x_scale) keeps x, where the bounds are: it scales the step alone.
     curved = manifold is not None and not rescales_vectors(manifold)
     if box_region and (dogleg_type != "traditional" or damping != "identity" or curved):
         raise ValueError("region='box' requires traditional dogleg, identity damping and Euclidean coordinates")
-    if bounds is not None and curved:
-        raise ValueError("bounds do not combine with a manifold other than plain vectors (Euclidean, or x_scale)")
-    if isinstance(max_line_search_iter, bool) or not (
-        isinstance(max_line_search_iter, int) and max_line_search_iter >= 0
-    ):
-        raise ValueError(f"max_line_search_iter must be a nonnegative integer, got {max_line_search_iter!r}")
-    if dogleg_type not in ("traditional", "subspace"):
-        raise ValueError(f"dogleg_type must be 'traditional' or 'subspace', got {dogleg_type!r}")
-    if damping not in ("identity", "marquardt"):
-        raise ValueError(f"damping must be 'identity' or 'marquardt', got {damping!r}")
-    if first_trial not in ("auto", "system", "value"):
-        raise ValueError(f"first_trial must be 'auto', 'system' or 'value', got {first_trial!r}")
+    if bounds is not None:
+        check_bounds_manifold(manifold)
+    check_integer("max_line_search_iter", max_line_search_iter, 0)
+    check_choice("dogleg_type", dogleg_type, ("traditional", "subspace"))
+    check_choice("damping", damping, ("identity", "marquardt"))
+    check_choice("first_trial", first_trial, ("auto", "system", "value"))
     if not (initial_radius > 0 and max_radius > 0):
         raise ValueError("initial_radius and max_radius must be positive")
     check_tolerances(ftol, gtol, xtol)
@@ -356,10 +350,7 @@ def dogleg(
     # Bounds in the rectangular region (where the region has them even without bounds) or in the ellipsoid.
     bounded = box_region or bounds is not None
     projected = bounded and not box_region  # the ellipsoid with bounds: Ceres's projected line search
-    limits = parse_bounds((None, None) if bounds is None else bounds, x, shape) if bounded else None
-    # Outside, not "not inside": a NaN in x0 is neither, and reaches the check that the objective is finite at x0.
-    if limits is not None and bool(((x < limits[0]) | (x > limits[1])).any()):
-        raise ValueError("x0 is outside bounds")
+    limits = feasible_bounds((None, None) if bounds is None else bounds, x, shape) if bounded else None
     run = RunReport(shape, callback)
     evaluator = SystemEvaluator(
         system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="dogleg"
@@ -550,13 +541,7 @@ def dogleg(
             mu_state[0] = max(MIN_MU, 2.0 * mu_state[0] / MU_FACTOR)
             # A radius-limited step cannot establish proximity to the minimiser.
             distance = model.box_distance_step(self.box) if bounded else model.distance_step()
-            converged = distance is not None and (
-                distance.abs().max().item() < step_tol
-                or (
-                    xtol > 0
-                    and relative_step_small(xtol, x, retract(manifold, x, transfer(distance, x.device, x.dtype)))
-                )
-            )
+            converged = distance is not None and step_small(distance, x, manifold, step_tol, xtol)
             return converged, "predicted decrease below rounding noise" if stalled else None
 
         def step_rejected(self, trial):

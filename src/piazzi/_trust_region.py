@@ -22,7 +22,7 @@ from ._line_search import ProjectedTrial, ceres_armijo, projected_search
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._results import OptimizeResult, RunReport
-from ._stopping import function_change_small, gradient_small, rounding_noise
+from ._stopping import function_change_small, gradient_verdict, rounding_noise, start_verdict
 from ._tensors import retract, transfer
 
 __all__ = ["Step", "Subspace", "Trial", "TrustRegionStrategy", "predicted_decrease", "trust_region"]
@@ -202,12 +202,8 @@ def trust_region(
     def notify(it: int, f_start: torch.Tensor, accepted: bool) -> bool:
         return run.notify(it, x, f, f_start, aux, accepted)
 
-    if not torch.isfinite(f):
-        return result(0, False, "objective is not finite at x0")
-    if mc.g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
-        return result(0, True, "no free parameters")
-    if limits is not None and torch.equal(*limits):
-        return result(0, True, "no free parameters")
+    if (verdict := start_verdict(f, mc.g.numel(), limits)) is not None:
+        return result(0, *verdict)
     strategy.start(mc)
     new_model, rejections = True, 0
     box: Box | None = None  # with bounds, the bounds as the current model sees them
@@ -231,10 +227,8 @@ def trust_region(
                 # bound with the gradient pointing out of the box, are pinned (with x_scale, in the scaled coordinates).
                 box = Box(x, limits, mc.g, manifold, solve_device, solve_dtype)
                 g_max, free = box.g_max, box.free
-            if g_max == 0:  # stationary, and H may be singular (e.g. J = 0)
-                return result(it, True, "projected gradient is zero" if bounded else "gradient is zero")
-            if gradient_small(gtol, g_max):
-                return result(it, True, "gradient below gtol")
+            if (message := gradient_verdict(g_max, gtol, bounded)) is not None:
+                return result(it, True, message)
             strategy.linearise(x, mc, box, free, g_max)
             new_model = False
         step = strategy.compute_step(rejections == 0)

@@ -12,7 +12,8 @@ from typing import Literal
 
 import torch
 
-from ._bounds import Box, parse_bounds, pinned_model
+from ._arguments import check_choice, check_integer, check_tolerances
+from ._bounds import Box, check_bounds_manifold, feasible_bounds, pinned_model
 from ._evaluation import SystemEvaluator
 from ._line_search import (
     NONMONOTONE_SEARCHES,
@@ -22,16 +23,16 @@ from ._line_search import (
 )
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
-from ._manifolds import Manifold, rescales_vectors
+from ._manifolds import Manifold
 from ._progress import with_progress
 from ._results import Callback, OptimizeResult, RunReport
 from ._stopping import (
     below_noise,
-    check_tolerances,
     function_change_small,
-    gradient_small,
-    relative_step_small,
+    gradient_verdict,
     rounding_noise,
+    start_verdict,
+    step_small,
     unmoved,
 )
 from ._tensors import LINALG_ERROR, check_x0, retract, transfer
@@ -357,10 +358,8 @@ def gauss_newton(
     """
     if method not in ("gn", "lm"):
         raise ValueError("method must be 'gn' or 'lm'")
-    if damping not in ("identity", "marquardt"):
-        raise ValueError(f"damping must be 'identity' or 'marquardt', got {damping!r}")
-    if line_search not in ("armijo", *NONMONOTONE_SEARCHES):
-        raise ValueError(f"line_search must be 'armijo', 'gll' or 'zh_average', got {line_search!r}")
+    check_choice("damping", damping, ("identity", "marquardt"))
+    check_choice("line_search", line_search, ("armijo", *NONMONOTONE_SEARCHES))
     if method == "lm" and line_search != "armijo":
         raise ValueError(
             f"line_search={line_search!r} needs method='gn': the projected line search of Levenberg-Marquardt with "
@@ -375,21 +374,15 @@ def gauss_newton(
     # Only a solver that works on J (QR) needs the Jacobian of a least-squares system; for the others, H is
     # formed at once and J is let go, so that a large Jacobian does not outlive the assembly of H.
     needs_jacobian = "J" in getattr(linear_solver, "requires", ())
-    if isinstance(max_line_search_iter, bool) or not (
-        isinstance(max_line_search_iter, int) and max_line_search_iter >= 0
-    ):
-        raise ValueError(f"max_line_search_iter must be a nonnegative integer, got {max_line_search_iter!r}")
+    check_integer("max_line_search_iter", max_line_search_iter, 0)
     bounded = bounds is not None
-    if bounded and manifold is not None and not rescales_vectors(manifold):
-        raise ValueError("bounds do not combine with a manifold other than plain vectors (Euclidean, or x_scale)")
+    if bounded:
+        check_bounds_manifold(manifold)
     if bounded and needs_jacobian:
         # The active coordinates are pinned in H; a solver that works on J would not see that.
         raise ValueError("bounds need a linear solver on the normal equations, not one that works on J ('qr', 'lsmr')")
     x, shape = check_x0(x0, manifold)
-    limits = parse_bounds(bounds, x, shape) if bounded else None
-    # Outside, not "not inside": a NaN in x0 is neither, and reaches the check that the objective is finite at x0.
-    if limits is not None and bool(((x < limits[0]) | (x > limits[1])).any()):
-        raise ValueError("x0 is outside bounds")
+    limits = feasible_bounds(bounds, x, shape) if bounded else None
     run = RunReport(shape, callback)
     evaluator = SystemEvaluator(
         system,
@@ -404,11 +397,7 @@ def gauss_newton(
 
     def short(step_vec, x_at):
         """Whether a step is below ``step_tol`` (max-norm) or ``xtol`` (relative, 2-norm) from ``x_at``."""
-        if step_vec.abs().max().item() < step_tol:
-            return True
-        return xtol > 0 and relative_step_small(
-            xtol, x_at, retract(manifold, x_at, transfer(step_vec, x_at.device, x_at.dtype))
-        )
+        return step_small(step_vec, x_at, manifold, step_tol, xtol)
 
     def at_noise_floor(f_new, f_val, step):
         # A step below step_tol whose value went up by no more than rounding noise: we are at a
@@ -759,12 +748,8 @@ def gauss_newton(
         )
 
     f, aux, mc = eval_sys(x)
-    if not torch.isfinite(f):
-        return result(0, False, "objective is not finite at x0")
-    if mc.g.numel() == 0:  # a manifold with no degrees of freedom (e.g. Subset with every entry fixed)
-        return result(0, True, "no free parameters")
-    if limits is not None and torch.equal(*limits):
-        return result(0, True, "no free parameters")
+    if (verdict := start_verdict(f, mc.g.numel(), limits)) is not None:
+        return result(0, *verdict)
     ms = mc  # the model that the solves use: mc with the active coordinates pinned, with bounds
     tracker = NonmonotoneTracker.create(line_search, gll_memory, zh_eta, x, f, aux)
     gc = mc.g
@@ -788,10 +773,8 @@ def gauss_newton(
                 g_max, free = box_state.g_max, box_state.free
                 if free is not None:
                     ms = pinned_model(mc, free)
-            if g_max == 0:  # stationary, and H may be singular (e.g. J = 0)
-                return result(it, True, "projected gradient is zero" if bounded else "gradient is zero")
-            if gradient_small(gtol, g_max):
-                return result(it, True, "gradient below gtol")
+            if (message := gradient_verdict(g_max, gtol, bounded)) is not None:
+                return result(it, True, message)
             if inexact_linear:
                 if initial_gradient is None:
                     initial_gradient = g_max

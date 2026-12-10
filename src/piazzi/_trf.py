@@ -20,6 +20,7 @@ from collections.abc import Callable
 
 import torch
 
+from ._arguments import check_choice, check_tolerances
 from ._bounds import in_box, make_strictly_feasible, parse_strict_bounds, step_to_bound
 from ._evaluation import SystemEvaluator
 from ._linear_solvers import LinearSolver, resolve_linear_solver
@@ -29,11 +30,11 @@ from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, is_sparse
 from ._stopping import (
     below_noise,
-    check_tolerances,
     function_change_small,
-    gradient_small,
-    relative_step_small,
+    gradient_verdict,
     rounding_noise,
+    start_verdict,
+    step_small,
     unmoved,
 )
 from ._tensors import LINALG_ERROR, check_x0, retract, transfer
@@ -310,12 +311,9 @@ def trf(
         >>> [round(v, 3) for v in res.x.tolist()]
         [1.845, 2.5]
     """
-    if tr_solver not in ("auto", "exact", "subspace"):
-        raise ValueError(f"tr_solver must be 'auto', 'exact' or 'subspace', got {tr_solver!r}")
-    if damping not in ("identity", "marquardt"):
-        raise ValueError(f"damping must be 'identity' or 'marquardt', got {damping!r}")
-    if first_trial not in ("auto", "system", "value"):
-        raise ValueError(f"first_trial must be 'auto', 'system' or 'value', got {first_trial!r}")
+    check_choice("tr_solver", tr_solver, ("auto", "exact", "subspace"))
+    check_choice("damping", damping, ("identity", "marquardt"))
+    check_choice("first_trial", first_trial, ("auto", "system", "value"))
     if initial_radius is not None and not initial_radius > 0:
         raise ValueError("initial_radius must be positive")
     if manifold is not None and bounds is not None:
@@ -485,10 +483,8 @@ def trf(
             return ag, ag_h, -ag_value
 
     f, aux, mc = eval_sys(x)
-    if not torch.isfinite(f):
-        return result(0, False, "objective is not finite at x0")
-    if mc.g.numel() == 0:
-        return result(0, True, "no free parameters")
+    if (verdict := start_verdict(f, mc.g.numel())) is not None:
+        return result(0, *verdict)
     if tr_solver == "exact" and mc._is_sparse:  # the layout is only known once the system has been evaluated
         raise ValueError("tr_solver='exact' needs a dense H; use tr_solver='subspace' for a sparse one")
     tangent_origin = torch.zeros_like(mc.g) if manifold is not None else None
@@ -514,10 +510,8 @@ def trf(
             if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
             model, gn_unmoved, new_model = Model(mc, x_h, radius), None, False
-            if model.g_norm == 0:
-                return result(it, True, "gradient is zero")
-            if gradient_small(gtol, model.g_norm):
-                return result(it, True, "gradient below gtol")
+            if (message := gradient_verdict(model.g_norm, gtol)) is not None:
+                return result(it, True, message)
         assert model is not None
         step, step_h, pred = model.select(x_h, radius)
         step_h_norm = step_h.norm().item()
@@ -578,10 +572,7 @@ def trf(
                 f_new, aux_new, mc_new = eval_sys(x_new)
                 f_next = f_new.item()
             d_gn = model.distance
-            converged = d_gn is not None and (
-                d_gn.abs().max().item() < step_tol
-                or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, transfer(d_gn, x.device, x.dtype))))
-            )
+            converged = d_gn is not None and step_small(d_gn, x, manifold, step_tol, xtol)
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux, f_val = x_new, f_new, aux_new, f_next
             x_h = host(x) if tangent_origin is None else tangent_origin

@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from ._arguments import check_integer
 from ._stopping import rounding_noise, unmoved, within
 from ._tensors import detach_tree, host_scalars
 
@@ -288,8 +289,8 @@ NONMONOTONE_SEARCHES = ("gll", "zh_average")
 
 def check_nonmonotone(line_search: str, gll_memory: int, zh_eta: float) -> None:
     """Validate the parameter of the non-monotone search that ``line_search`` selects."""
-    if line_search == "gll" and (not isinstance(gll_memory, int) or isinstance(gll_memory, bool) or gll_memory < 1):
-        raise ValueError(f"gll_memory must be a positive integer, got {gll_memory!r}")
+    if line_search == "gll":
+        check_integer("gll_memory", gll_memory, 1)
     if line_search == "zh_average" and not 0 <= zh_eta < 1:
         raise ValueError(f"zh_eta must be in [0, 1), got {zh_eta!r}")
 

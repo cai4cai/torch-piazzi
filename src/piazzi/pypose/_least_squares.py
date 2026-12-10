@@ -10,6 +10,7 @@ import pypose as pp
 import torch
 from torch import nn
 
+from .._arguments import check_choice
 from .._charts import ScaledVariables
 from .._manifolds import SE3, SO3, Euclidean, Manifold, XScale
 from .._results import Callback, IterationInfo, OptimizeResult
@@ -305,8 +306,7 @@ def least_squares(
     if not isinstance(x0, torch.Tensor) or not x0.is_floating_point():
         raise TypeError("x0 must be a floating-point tensor")
     method = method.lower()
-    if method not in ("gn", "lm"):
-        raise ValueError(f"method must be 'gn' or 'lm', got {method!r}")
+    check_choice("method", method, ("gn", "lm"))
     if method == "gn" and (strategy is not None or strategy_options or reject is not None):
         raise ValueError("strategy, strategy_options and reject apply to method='lm' only")
     if max_iter < 0:
