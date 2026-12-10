@@ -24,7 +24,6 @@ from ._bounds import in_box, make_strictly_feasible, parse_strict_bounds, step_t
 from ._common import (
     LINALG_ERROR,
     Callback,
-    IterationInfo,
     OptimizeResult,
     below_noise,
     check_tolerances,
@@ -39,9 +38,9 @@ from ._common import (
 )
 from ._dogleg import _Subspace
 from ._linear_solvers import LinearSolver, resolve_linear_solver
-from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._progress import with_progress
+from ._solver import SolverContext, SystemEvaluator
 from ._sparse import all_finite, is_sparse
 
 __all__ = ["trf"]
@@ -334,77 +333,23 @@ def trf(
         if not in_box(x, lb, ub):
             raise ValueError("x0 is infeasible: it lies outside the bounds")
         x = make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
-    counts = {"sys": 0, "f": 0, "linear": 0}
-
-    def count_linear(iterations):
-        counts["linear"] += iterations
-
-    def point(xv):
-        # User functions get their own copy: one that writes into its argument must not change the solver's point.
-        return xv.reshape(shape).clone()
-
-    def eval_sys(xv):
-        with torch.no_grad():
-            out = system(point(xv))
-        counts["sys"] += 1
-        # A tuple's g and H are copied, once, on the solve side: a system may write into the same output buffers at
-        # every call, and the solver keeps g and H of the current point while it evaluates trial points.
-        m = LocalQuadraticModel._from_system_output(out, has_aux, copy=False)
-        m._require_h("trf")
-        m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
-        return m.loss, m.aux, m._to(solve_device, solve_dtype, copy=not isinstance(out, LocalQuadraticModel))
-
-    def eval_trial(xv):
-        """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known.
-
-        With a ``value_fun`` that is the loss alone (counted in ``n_fun``) and no model. Without one, the loss
-        comes from a full evaluation of the system (counted in ``n_system``, as it is one), whose model is kept
-        for the solver to use if it accepts the trial, rather than evaluating the system a second time at the same
-        point.
-        """
-        if value_fun is None:
-            return eval_sys(xv)
-        with torch.no_grad():
-            loss = value_fun(point(xv))
-        if isinstance(loss, tuple):  # a value_fun that also returns aux
-            loss = loss[0]
-        counts["f"] += 1
-        return loss.detach(), None, None
+    run = SolverContext(shape, callback)
+    evaluator = SystemEvaluator(
+        system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="trf"
+    )
+    eval_sys, eval_trial = evaluator.system, evaluator.trial
 
     def host(t):
         return transfer(t, solve_device, solve_dtype)
 
     def solve(mc, ridge):
-        return mc._solve(ridge, linear_solver, report_iterations=count_linear)
+        return mc._solve(ridge, linear_solver, report_iterations=run.counts.count_linear)
 
     def result(n_iter, converged, message):
-        return OptimizeResult(
-            x=x.reshape(shape),
-            fun=f,
-            aux=aux,
-            n_iter=n_iter,
-            n_system=counts["sys"],
-            n_linear_iter=counts["linear"],
-            n_fun=counts["f"],
-            converged=converged,
-            message=message,
-        )
+        return run.result(x, f, aux, n_iter, converged, message)
 
     def notify(it, f_start, accepted):
-        if callback is None:
-            return False
-        info = IterationInfo(
-            it,
-            x.reshape(shape).clone(),
-            f,
-            f_start,
-            aux,
-            accepted,
-            n_fun=counts["f"],
-            n_system=counts["sys"],
-            n_linear_iter=counts["linear"],
-        )
-        return bool(callback(info))
+        return run.notify(it, x, f, f_start, aux, accepted)
 
     scale_inv_state: list[torch.Tensor | None] = [None]  # largest column norm seen so far (marquardt)
 

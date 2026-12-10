@@ -12,7 +12,6 @@ from ._bounds import Box, parse_bounds, pinned_model
 from ._common import (
     LINALG_ERROR,
     Callback,
-    IterationInfo,
     OptimizeResult,
     below_noise,
     check_tolerances,
@@ -35,9 +34,9 @@ from ._line_search import (
     projected_search,
 )
 from ._linear_solvers import LinearSolver, resolve_linear_solver
-from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, rescales_vectors
 from ._progress import with_progress
+from ._solver import SolverContext, SystemEvaluator
 
 __all__ = ["gauss_newton", "levenberg_marquardt"]
 
@@ -392,38 +391,17 @@ def gauss_newton(
     # Outside, not "not inside": a NaN in x0 is neither, and reaches the check that the objective is finite at x0.
     if limits is not None and bool(((x < limits[0]) | (x > limits[1])).any()):
         raise ValueError("x0 is outside bounds")
-    counts = {"sys": 0, "f": 0, "linear": 0}
-
-    def count_linear(iterations):
-        counts["linear"] += iterations
-
-    def eval_sys(xv):
-        with torch.no_grad():
-            out = system(xv.reshape(shape))
-        counts["sys"] += 1
-        # A tuple's g and H are copied, once, on the solve side: a system may write into the same output buffers at
-        # every call, and the solver keeps g and H of the current point while it evaluates trial points.
-        m = LocalQuadraticModel._from_system_output(out, has_aux, copy=False)
-        if not needs_jacobian:
-            m = m._as_normal()  # formed in the objective's dtype, as the system used to
-        return m.loss, m.aux, m._to(solve_device, solve_dtype, copy=not isinstance(out, LocalQuadraticModel))
-
-    def eval_trial(xv):
-        """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known.
-
-        With a ``value_fun`` that is the loss alone (counted in ``n_fun``) and no model. Without one, the loss
-        comes from a full evaluation of the system (counted in ``n_system``, as it is one), whose model is kept
-        for the solver to use if it accepts the trial, rather than evaluating the system a second time at the same
-        point.
-        """
-        if value_fun is None:
-            return eval_sys(xv)
-        with torch.no_grad():
-            loss = value_fun(xv.reshape(shape))
-        if isinstance(loss, tuple):  # a value_fun that also returns aux
-            loss = loss[0]
-        counts["f"] += 1
-        return loss.detach(), None, None
+    run = SolverContext(shape, callback)
+    evaluator = SystemEvaluator(
+        system,
+        value_fun,
+        run,
+        has_aux=has_aux,
+        solve_device=solve_device,
+        solve_dtype=solve_dtype,
+        normal=not needs_jacobian,  # a solver that works on J (QR, LSMR) keeps it; the others let it go
+    )
+    eval_sys, eval_trial = evaluator.system, evaluator.trial
 
     def short(step_vec, x_at):
         """Whether a step is below ``step_tol`` (max-norm) or ``xtol`` (relative, 2-norm) from ``x_at``."""
@@ -537,7 +515,7 @@ def gauss_newton(
         return solve_damped(mc, damping_vector(mc, lam, current), tolerance, cap_step=cap_step)
 
     def solve_damped(mc, damp, tolerance=None, *, cap_step=True):
-        d = mc._solve(damp, linear_solver, report_iterations=count_linear, tolerance=tolerance)
+        d = mc._solve(damp, linear_solver, report_iterations=run.counts.count_linear, tolerance=tolerance)
         return d * min(1.0, max_step / max(d.abs().max().item(), 1e-12)) if cap_step else d
 
     # With bounds: the bounds as the current model sees them, the coordinates that are free (None: all of them), and
@@ -578,34 +556,11 @@ def gauss_newton(
         if converged and tracker is not None and not torch.equal(bx, x):
             converged = False
             message = f"{message} at the last iterate, which is not the best accepted point"
-        return OptimizeResult(
-            x=bx.reshape(shape),
-            fun=bf,
-            aux=baux,
-            n_iter=n_iter,
-            n_system=counts["sys"],
-            n_fun=counts["f"],
-            converged=converged,
-            message=message,
-            n_linear_iter=counts["linear"],
-        )
+        return run.result(bx, bf, baux, n_iter, converged, message)
 
     def notify(it, f_start, accepted):
-        if callback is None:
-            return False
-        info = IterationInfo(
-            it,
-            x.reshape(shape),
-            f,
-            f_start,
-            aux,
-            accepted,
-            n_fun=counts["f"],
-            n_system=counts["sys"],
-            n_linear_iter=counts["linear"],
-            best_fun=None if tracker is None else tracker.point[1].clone(),
-        )
-        return bool(callback(info))
+        best_fun = None if tracker is None else tracker.point[1].clone()
+        return run.notify(it, x, f, f_start, aux, accepted, best_fun)
 
     f, aux, mc = eval_sys(x)
     if not torch.isfinite(f):

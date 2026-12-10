@@ -14,7 +14,6 @@ import torch
 from ._bounds import Box, parse_bounds, pin_coordinates, step_to_bound
 from ._common import (
     Callback,
-    IterationInfo,
     OptimizeResult,
     below_noise,
     check_tolerances,
@@ -32,6 +31,7 @@ from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, rescales_vectors
 from ._progress import with_progress
+from ._solver import SolverContext, SystemEvaluator
 from ._sparse import all_finite, matvec
 
 __all__ = ["dogleg"]
@@ -444,40 +444,11 @@ def dogleg(
     # Outside, not "not inside": a NaN in x0 is neither, and reaches the check that the objective is finite at x0.
     if limits is not None and bool(((x < limits[0]) | (x > limits[1])).any()):
         raise ValueError("x0 is outside bounds")
-    counts = {"sys": 0, "f": 0, "linear": 0}
-
-    def count_linear(iterations):
-        counts["linear"] += iterations
-
-    def eval_sys(xv):
-        with torch.no_grad():
-            point = xv.reshape(shape)
-            out = system(point.clone() if bounded else point)
-        counts["sys"] += 1
-        # A tuple's g and H are copied, once, on the solve side: a system may write into the same output buffers at
-        # every call, and the solver keeps g and H of the current point while it evaluates trial points.
-        m = LocalQuadraticModel._from_system_output(out, has_aux, copy=False)
-        m._require_h("dogleg")
-        m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
-        return m.loss, m.aux, m._to(solve_device, solve_dtype, copy=not isinstance(out, LocalQuadraticModel))
-
-    def eval_trial(xv):
-        """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known.
-
-        With a ``value_fun`` that is the loss alone (counted in ``n_fun``) and no model. Without one, the loss
-        comes from a full evaluation of the system (counted in ``n_system``, as it is one), whose model is kept
-        for the solver to use if it accepts the trial, rather than evaluating the system a second time at the same
-        point.
-        """
-        if value_fun is None:
-            return eval_sys(xv)
-        with torch.no_grad():
-            point = xv.reshape(shape)
-            loss = value_fun(point.clone() if bounded else point)
-        if isinstance(loss, tuple):  # a value_fun that also returns aux
-            loss = loss[0]
-        counts["f"] += 1
-        return loss.detach(), None, None
+    run = SolverContext(shape, callback)
+    evaluator = SystemEvaluator(
+        system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="dogleg"
+    )
+    eval_sys, eval_trial = evaluator.system, evaluator.trial
 
     def host(t):
         """``t`` on the solve device in the solve dtype, where the box-mode step and its bounds are computed."""
@@ -491,36 +462,13 @@ def dogleg(
         return -(torch.dot(gc, d) + 0.5 * torch.dot(d, product(d))).item()
 
     def solve(mc, ridge):
-        return mc._solve(ridge, linear_solver, report_iterations=count_linear)
+        return mc._solve(ridge, linear_solver, report_iterations=run.counts.count_linear)
 
     def result(n_iter, converged, message):
-        return OptimizeResult(
-            x=x.reshape(shape),
-            fun=f,
-            aux=aux,
-            n_iter=n_iter,
-            n_system=counts["sys"],
-            n_linear_iter=counts["linear"],
-            n_fun=counts["f"],
-            converged=converged,
-            message=message,
-        )
+        return run.result(x, f, aux, n_iter, converged, message)
 
     def notify(it, f_start, accepted):
-        if callback is None:
-            return False
-        info = IterationInfo(
-            it,
-            x.reshape(shape),
-            f,
-            f_start,
-            aux,
-            accepted,
-            n_fun=counts["f"],
-            n_system=counts["sys"],
-            n_linear_iter=counts["linear"],
-        )
-        return bool(callback(info))
+        return run.notify(it, x, f, f_start, aux, accepted)
 
     mu_state = [MIN_MU]  # the ridge: lowered on acceptance, raised on a failed solve
 
@@ -622,7 +570,6 @@ def dogleg(
     if limits is not None and torch.equal(*limits):
         return result(0, True, "no free parameters")
     gc = mc.g
-    _ = mc.H  # forms H now, so that _is_finite checks it and not J
     radius = min(initial_radius, max_radius)
     new_model, rejections = True, 0
     model: Model | None = None
@@ -636,7 +583,7 @@ def dogleg(
     for it in range(max_iter):
         f_start = f
         if new_model:
-            # Checks the H read above (mc caches it), not J: J^T J can overflow where J is finite.
+            # Checks H (eval_sys formed it, and mc keeps it), not J: J^T J can overflow where J is finite.
             if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
             free = None
@@ -787,7 +734,6 @@ def dogleg(
             x, f, aux, f_val = x_new, f_new, aux_new, f_next
             mc = mc_new
             gc = mc.g
-            _ = mc.H  # forms H now, so that _is_finite checks it and not J
             new_model, rejections, rejected = True, 0, None
             stop = notify(it, f_start, True)
             if converged:
