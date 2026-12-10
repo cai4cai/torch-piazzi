@@ -120,10 +120,14 @@ def dogleg(
 
     Minimises a loss given its gradient ``g`` and a curvature model ``H`` (usually
     ``J^T J``) at each point, like :func:`piazzi.gauss_newton`, but globalises with a trust
-    region instead of damping or a line search. The run is monotone: a step is accepted only if the
-    loss is finite and falls, so the result is the best point evaluated. Each linearisation solves the normal equations
-    once, for the Gauss-Newton step (twice with bounds in the ellipsoid when a coordinate on a bound must be pinned, see
-    below), and computes the Cauchy step (the minimiser of the model
+    region instead of damping or a line search. The run is monotone: a step is accepted only if the loss is finite and
+    falls (by the gain ratio ``min_gain`` below), or the model predicts no decrease and the loss does not rise. In
+    practice that holds up to rounding errors: a step below ``step_tol`` may raise the loss by at most its rounding
+    noise, ``8 * eps * |loss|``, where the two points cannot be told apart. A trial whose decrease falls short of
+    ``min_gain`` is also rejected, so the point returned need not be the lowest evaluated (#99): ``recorded_best_x``
+    and ``recorded_best_fun`` of the result record the lowest loss evaluated. Each linearisation solves the normal
+    equations once, for the Gauss-Newton step (twice with bounds in the ellipsoid when a coordinate on a bound must be
+    pinned, see below), and computes the Cauchy step (the minimiser of the model
     along the steepest-descent direction). The trial step follows the path origin, Cauchy
     point, Gauss-Newton point as far as the trust region allows. A rejected trial costs no
     further linear solve: the radius shrinks (it is halved, except with bounds in the ellipsoid, see below) and the

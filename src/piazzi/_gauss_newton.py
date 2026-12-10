@@ -85,9 +85,15 @@ def gauss_newton(
     solved in ``solve_dtype``: float64 on the CPU by default, which avoids float32 trouble
     and is cheap when ``n`` is small. Steps are capped so that no coordinate moves more
     than ``max_step``. The run is monotone: a step is accepted only if the loss is finite and
-    does not rise, so the result is the best point evaluated. The exception is a non-monotone
-    line search of Gauss-Newton (``line_search="gll"`` or ``"zh_average"``, below), which may
-    accept a rise.
+    does not rise. In practice that holds up to rounding errors: a step below ``step_tol`` may
+    raise the loss by at most its rounding noise, ``8 * eps * |loss|`` in the loss's dtype, where
+    the two points cannot be told apart, and with bounds the system's loss at an accepted
+    value-only trial may lie as much above the previous one (another code path). The point
+    returned need not be the lowest evaluated, then, by up to that much (#99): ``recorded_best_x``
+    and ``recorded_best_fun`` of the result record the lowest loss evaluated, a rejected trial's
+    included. The exception is a
+    non-monotone line search of Gauss-Newton (``line_search="gll"`` or ``"zh_average"``, below),
+    which may accept a larger rise.
 
     - ``method="lm"`` (Levenberg-Marquardt): step ``-(H + lam D)^{-1} g``, with ``lam``
       initialised from ``tau`` and updated from the gain ratio (actual / predicted

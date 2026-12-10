@@ -222,7 +222,12 @@ def trf(
 
     The radius follows SciPy: a trial with gain ratio below 0.25 sets it to a quarter of the step, one above
     0.75 that hit the boundary doubles it, and a trial with a non-finite value sets it to a quarter of the
-    step. A trial is accepted if the loss decreased. Evaluations follow :func:`piazzi.dogleg`: the first
+    step. A trial is accepted if the loss decreased, or the model predicts no decrease and the loss did not rise: the
+    run is monotone. In practice that holds up to rounding errors: a step below ``step_tol`` may raise the loss by at
+    most its rounding noise, ``8 * eps * |loss|``, where the two points cannot be told apart, so the point returned
+    need not be the lowest evaluated, by up to that much (#99); ``recorded_best_x`` and ``recorded_best_fun`` of the
+    result record the lowest loss evaluated. Evaluations follow
+    :func:`piazzi.dogleg`: the first
     trial from a linearisation evaluates the full system or only the value (``first_trial``), later trials
     only the value, and an accepted value-only trial is followed by a full evaluation at that point. That
     needs a ``value_fun``: without one every trial is a full evaluation (counted in ``n_system``), kept if the

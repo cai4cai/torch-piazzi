@@ -6,6 +6,8 @@ import pytest
 import torch
 
 import piazzi
+from piazzi._stopping import rounding_noise
+from piazzi.benchmark import get_problem
 
 D = torch.float64
 
@@ -156,7 +158,7 @@ def test_recorded_best_keeps_a_point_below_a_rise_within_rounding_noise(method):
     x0 = torch.zeros(1, dtype=D)
     initial = 0.5 * residual(x0).square().sum()
     res = piazzi.least_squares(residual, x0, method=method)
-    assert res.converged and res.fun.item() > initial.item()
+    assert res.converged and initial.item() < res.fun.item() <= initial.item() + rounding_noise(initial.item(), D)
     assert res.recorded_best_fun is not None and res.recorded_best_x is not None
     assert res.recorded_best_fun.item() == initial.item()
     torch.testing.assert_close(res.recorded_best_x, x0, rtol=0, atol=0)
@@ -168,3 +170,30 @@ def test_recorded_best_of_a_torch_optimizer_is_its_result():
     assert res.recorded_best_x is not None and res.recorded_best_fun is not None
     torch.testing.assert_close(res.recorded_best_x, res.x, rtol=0, atol=0)
     torch.testing.assert_close(res.recorded_best_fun, res.fun, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+@pytest.mark.parametrize("method", ["gn", "lm", "dogleg", "trf"])
+def test_least_squares_steps_rise_by_at_most_the_rounding_noise(method, bounded):
+    """The bound that the docstrings state (#99): an accepted step raises the loss by at most ``8 * eps * |loss|``.
+
+    Every accepted iteration of each method on the 35 MGH problems (the ten with Gay's bounds, with bounds), from the
+    first start.
+    """
+    names = [f"mgh.pb{k}" for k in ((3, 4, 5, 7, 9, 11, 12, 14, 16, 18) if bounded else range(1, 36))]
+    checked = 0
+    for name in names:
+        pb = get_problem(name, dtype=D, **({"bounded": True} if bounded else {}))
+        x0, options = pb.starts[0].clone(), {}
+        if bounded:
+            assert pb.bounds is not None
+            x0 = torch.minimum(torch.maximum(x0, pb.bounds[0]), pb.bounds[1])
+            options["bounds"] = pb.bounds
+        steps = []
+        piazzi.least_squares(pb.fun, x0, method=method, max_iter=200, callback=steps.append, **options)
+        for info in steps:
+            if info.accepted:
+                start = info.fun_start.item()
+                assert info.fun.item() <= start + rounding_noise(start, D), (name, info.iteration)
+                checked += 1
+    assert checked > 100
