@@ -4,7 +4,6 @@ Named after Giuseppe Piazzi, who discovered Ceres in 1801; Gauss recovered it fr
 Piazzi's observations with the method of least squares.
 """
 
-from ._common import IterationInfo, OptimizeResult
 from ._dogleg import dogleg
 from ._finite_difference import finite_difference
 from ._gauss_newton import gauss_newton, levenberg_marquardt
@@ -27,6 +26,7 @@ from ._manifolds import SE3, SO3, Euclidean, Manifold, Product, Subset, se3_exp,
 from ._minimize import MINIMIZE_METHODS, minimize
 from ._progress import print_progress
 from ._residual_blocks import ResidualBlocks
+from ._results import IterationInfo, OptimizeResult
 from ._separable import correlation_residual, varpro_residual
 from ._trf import trf
 

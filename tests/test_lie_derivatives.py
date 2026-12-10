@@ -18,7 +18,7 @@ import torch
 from torch.autograd import gradcheck, gradgradcheck
 
 import piazzi
-from piazzi._common import quiet_jvp_warnings
+from piazzi._tensors import quiet_jvp_warnings
 
 D = torch.float64
 AXIS = torch.tensor([0.36, -0.48, 0.8], dtype=D)  # unit vector, no symmetry with the coordinate axes

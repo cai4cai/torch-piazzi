@@ -34,7 +34,9 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from ._common import detach_tree, host_scalars, rounding_noise, unmoved, within
+from ._arguments import check_integer
+from ._stopping import rounding_noise, unmoved, within
+from ._tensors import detach_tree, host_scalars
 
 if TYPE_CHECKING:
     from ._bounds import Box
@@ -99,7 +101,7 @@ def cubic_interp(
 def _bracket_resolved(manifold, retract, x: torch.Tensor, d: torch.Tensor, a: float, b: float) -> bool:
     """Whether the points at steps ``a`` and ``b`` along ``d`` cannot be told apart at the resolution of ``x``.
 
-    Compared entry by entry, each at its own scale (see :func:`piazzi._common.within`), so that a
+    Compared entry by entry, each at its own scale (see :func:`piazzi._tensors.within`), so that a
     problem whose parameters are all tiny, or huge, is judged like any other.
     """
     return within(manifold, retract(manifold, x, a * d), retract(manifold, x, b * d), torch.finfo(x.dtype).eps)
@@ -287,8 +289,8 @@ NONMONOTONE_SEARCHES = ("gll", "zh_average")
 
 def check_nonmonotone(line_search: str, gll_memory: int, zh_eta: float) -> None:
     """Validate the parameter of the non-monotone search that ``line_search`` selects."""
-    if line_search == "gll" and (not isinstance(gll_memory, int) or isinstance(gll_memory, bool) or gll_memory < 1):
-        raise ValueError(f"gll_memory must be a positive integer, got {gll_memory!r}")
+    if line_search == "gll":
+        check_integer("gll_memory", gll_memory, 1)
     if line_search == "zh_average" and not 0 <= zh_eta < 1:
         raise ValueError(f"zh_eta must be in [0, 1), got {zh_eta!r}")
 

@@ -15,7 +15,7 @@ def central_jacobian(fun, x, eps=1e-6):
 
 
 def jacobian(fun, x):
-    with piazzi._common.quiet_jvp_warnings():
+    with piazzi._tensors.quiet_jvp_warnings():
         return torch.func.jacfwd(fun)(x)
 
 

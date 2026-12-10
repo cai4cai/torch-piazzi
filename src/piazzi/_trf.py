@@ -20,29 +20,25 @@ from collections.abc import Callable
 
 import torch
 
+from ._arguments import check_choice, check_tolerances
 from ._bounds import in_box, make_strictly_feasible, parse_strict_bounds, step_to_bound
-from ._common import (
-    LINALG_ERROR,
-    Callback,
-    IterationInfo,
-    OptimizeResult,
-    below_noise,
-    check_tolerances,
-    check_x0,
-    function_change_small,
-    gradient_small,
-    relative_step_small,
-    retract,
-    rounding_noise,
-    transfer,
-    unmoved,
-)
-from ._dogleg import _Subspace
+from ._evaluation import SystemEvaluator
 from ._linear_solvers import LinearSolver, resolve_linear_solver
-from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._progress import with_progress
+from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, is_sparse
+from ._stopping import (
+    below_noise,
+    function_change_small,
+    gradient_verdict,
+    rounding_noise,
+    start_verdict,
+    step_small,
+    unmoved,
+)
+from ._tensors import LINALG_ERROR, check_x0, retract, transfer
+from ._trust_region import Subspace
 
 __all__ = ["trf"]
 
@@ -226,7 +222,12 @@ def trf(
 
     The radius follows SciPy: a trial with gain ratio below 0.25 sets it to a quarter of the step, one above
     0.75 that hit the boundary doubles it, and a trial with a non-finite value sets it to a quarter of the
-    step. A trial is accepted if the loss decreased. Evaluations follow :func:`piazzi.dogleg`: the first
+    step. A trial is accepted if the loss decreased, or the model predicts no decrease and the loss did not rise: the
+    run is monotone. In practice that holds up to rounding errors: a step below ``step_tol`` may raise the loss by at
+    most its rounding noise, ``8 * eps * |loss|``, where the two points cannot be told apart, so the point returned
+    need not be the lowest evaluated, by up to that much (#99); ``recorded_best_x`` and ``recorded_best_fun`` of the
+    result record the lowest loss evaluated. Evaluations follow
+    :func:`piazzi.dogleg`: the first
     trial from a linearisation evaluates the full system or only the value (``first_trial``), later trials
     only the value, and an accepted value-only trial is followed by a full evaluation at that point. That
     needs a ``value_fun``: without one every trial is a full evaluation (counted in ``n_system``), kept if the
@@ -315,12 +316,9 @@ def trf(
         >>> [round(v, 3) for v in res.x.tolist()]
         [1.845, 2.5]
     """
-    if tr_solver not in ("auto", "exact", "subspace"):
-        raise ValueError(f"tr_solver must be 'auto', 'exact' or 'subspace', got {tr_solver!r}")
-    if damping not in ("identity", "marquardt"):
-        raise ValueError(f"damping must be 'identity' or 'marquardt', got {damping!r}")
-    if first_trial not in ("auto", "system", "value"):
-        raise ValueError(f"first_trial must be 'auto', 'system' or 'value', got {first_trial!r}")
+    check_choice("tr_solver", tr_solver, ("auto", "exact", "subspace"))
+    check_choice("damping", damping, ("identity", "marquardt"))
+    check_choice("first_trial", first_trial, ("auto", "system", "value"))
     if initial_radius is not None and not initial_radius > 0:
         raise ValueError("initial_radius must be positive")
     if manifold is not None and bounds is not None:
@@ -334,77 +332,23 @@ def trf(
         if not in_box(x, lb, ub):
             raise ValueError("x0 is infeasible: it lies outside the bounds")
         x = make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
-    counts = {"sys": 0, "f": 0, "linear": 0}
-
-    def count_linear(iterations):
-        counts["linear"] += iterations
-
-    def point(xv):
-        # User functions get their own copy: one that writes into its argument must not change the solver's point.
-        return xv.reshape(shape).clone()
-
-    def eval_sys(xv):
-        with torch.no_grad():
-            out = system(point(xv))
-        counts["sys"] += 1
-        # A tuple's g and H are copied, once, on the solve side: a system may write into the same output buffers at
-        # every call, and the solver keeps g and H of the current point while it evaluates trial points.
-        m = LocalQuadraticModel._from_system_output(out, has_aux, copy=False)
-        m._require_h("trf")
-        m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
-        return m.loss, m.aux, m._to(solve_device, solve_dtype, copy=not isinstance(out, LocalQuadraticModel))
-
-    def eval_trial(xv):
-        """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known.
-
-        With a ``value_fun`` that is the loss alone (counted in ``n_fun``) and no model. Without one, the loss
-        comes from a full evaluation of the system (counted in ``n_system``, as it is one), whose model is kept
-        for the solver to use if it accepts the trial, rather than evaluating the system a second time at the same
-        point.
-        """
-        if value_fun is None:
-            return eval_sys(xv)
-        with torch.no_grad():
-            loss = value_fun(point(xv))
-        if isinstance(loss, tuple):  # a value_fun that also returns aux
-            loss = loss[0]
-        counts["f"] += 1
-        return loss.detach(), None, None
+    run = RunReport(shape, callback)
+    evaluator = SystemEvaluator(
+        system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="trf"
+    )
+    eval_sys, eval_trial = evaluator.system, evaluator.trial
 
     def host(t):
         return transfer(t, solve_device, solve_dtype)
 
     def solve(mc, ridge):
-        return mc._solve(ridge, linear_solver, report_iterations=count_linear)
+        return mc._solve(ridge, linear_solver, report_iterations=run.counts.count_linear)
 
     def result(n_iter, converged, message):
-        return OptimizeResult(
-            x=x.reshape(shape),
-            fun=f,
-            aux=aux,
-            n_iter=n_iter,
-            n_system=counts["sys"],
-            n_linear_iter=counts["linear"],
-            n_fun=counts["f"],
-            converged=converged,
-            message=message,
-        )
+        return run.result(x, f, aux, n_iter, converged, message)
 
     def notify(it, f_start, accepted):
-        if callback is None:
-            return False
-        info = IterationInfo(
-            it,
-            x.reshape(shape).clone(),
-            f,
-            f_start,
-            aux,
-            accepted,
-            n_fun=counts["f"],
-            n_system=counts["sys"],
-            n_linear_iter=counts["linear"],
-        )
-        return bool(callback(info))
+        return run.notify(it, x, f, f_start, aux, accepted)
 
     scale_inv_state: list[torch.Tensor | None] = [None]  # largest column norm seen so far (marquardt)
 
@@ -494,7 +438,7 @@ def trf(
             if self.gn_h.norm().item() <= radius:
                 return self.gn_h
             if self.subspace is None:
-                self.subspace = _Subspace(self.g_h, self.gn_h, self.bh)
+                self.subspace = Subspace(self.g_h, self.gn_h, self.bh)
             p_h = self.subspace.step(self.g_h, radius)
             return p_h if p_h is not None else -(radius / self.g_h.norm().item()) * self.g_h
 
@@ -544,10 +488,8 @@ def trf(
             return ag, ag_h, -ag_value
 
     f, aux, mc = eval_sys(x)
-    if not torch.isfinite(f):
-        return result(0, False, "objective is not finite at x0")
-    if mc.g.numel() == 0:
-        return result(0, True, "no free parameters")
+    if (verdict := start_verdict(f, mc.g.numel())) is not None:
+        return result(0, *verdict)
     if tr_solver == "exact" and mc._is_sparse:  # the layout is only known once the system has been evaluated
         raise ValueError("tr_solver='exact' needs a dense H; use tr_solver='subspace' for a sparse one")
     tangent_origin = torch.zeros_like(mc.g) if manifold is not None else None
@@ -573,10 +515,8 @@ def trf(
             if not mc._is_finite():
                 return result(it, False, "gradient or curvature is not finite")
             model, gn_unmoved, new_model = Model(mc, x_h, radius), None, False
-            if model.g_norm == 0:
-                return result(it, True, "gradient is zero")
-            if gradient_small(gtol, model.g_norm):
-                return result(it, True, "gradient below gtol")
+            if (message := gradient_verdict(model.g_norm, gtol)) is not None:
+                return result(it, True, message)
         assert model is not None
         step, step_h, pred = model.select(x_h, radius)
         step_h_norm = step_h.norm().item()
@@ -637,10 +577,7 @@ def trf(
                 f_new, aux_new, mc_new = eval_sys(x_new)
                 f_next = f_new.item()
             d_gn = model.distance
-            converged = d_gn is not None and (
-                d_gn.abs().max().item() < step_tol
-                or (xtol > 0 and relative_step_small(xtol, x, retract(manifold, x, transfer(d_gn, x.device, x.dtype))))
-            )
+            converged = d_gn is not None and step_small(d_gn, x, manifold, step_tol, xtol)
             ftol_hit = function_change_small(ftol, f_val, fn)
             x, f, aux, f_val = x_new, f_new, aux_new, f_next
             x_h = host(x) if tangent_origin is None else tangent_origin

@@ -14,10 +14,10 @@ import math
 
 import torch
 
-from ._common import transfer
 from ._local_quadratic_model import LocalQuadraticModel
-from ._manifolds import Manifold, coordinate_scale
+from ._manifolds import Manifold, coordinate_scale, rescales_vectors
 from ._sparse import entries, is_sparse
+from ._tensors import transfer
 
 __all__ = [
     "Box",
@@ -326,3 +326,25 @@ class Box:
         """
         x_a, clipped = trial_in_box(self.x, a * step_x, self.lb, self.ub, self._scale_x, faces)
         return x_a, self.to_tangent(self.host(x_a) - self.point), clipped
+
+
+def check_bounds_manifold(manifold: Manifold | None) -> None:
+    """Raise ``ValueError`` unless bounds can combine with ``manifold``: none, or plain vectors.
+
+    A manifold that only rescales plain vectors (:class:`piazzi.Euclidean`, or the rescaling of ``x_scale``) keeps
+    ``x``, where the bounds are: it scales the step alone.
+    """
+    if manifold is not None and not rescales_vectors(manifold):
+        raise ValueError("bounds do not combine with a manifold other than plain vectors (Euclidean, or x_scale)")
+
+
+def feasible_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tensor, torch.Tensor]:
+    """The bounds parsed by :func:`parse_bounds`, checked to contain the flat point ``x``.
+
+    Outside, not "not inside": a NaN in ``x0`` is neither, and reaches the check that the objective is finite at
+    ``x0``.
+    """
+    limits = parse_bounds(bounds, x, shape)
+    if bool(((x < limits[0]) | (x > limits[1])).any()):
+        raise ValueError("x0 is outside bounds")
+    return limits

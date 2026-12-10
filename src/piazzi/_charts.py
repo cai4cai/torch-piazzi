@@ -19,8 +19,9 @@ from dataclasses import replace
 
 import torch
 
-from ._common import Callback, IterationInfo, OptimizeResult, check_x0
 from ._manifolds import Euclidean, Manifold, Scaled, XScale, scaled_manifold
+from ._results import Callback, IterationInfo, OptimizeResult
+from ._tensors import check_x0
 
 __all__ = ["FixedAnchor", "ScaledVariables", "chart_for"]
 
@@ -57,7 +58,8 @@ class _Chart:
     def result(self, result: OptimizeResult) -> OptimizeResult:
         """The result with ``x`` the point, without evaluating anything (``raw`` keeps the backend's variables)."""
         with torch.no_grad():
-            return replace(result, x=self.point(result.x))
+            best = None if result.recorded_best_x is None else self.point(result.recorded_best_x)
+            return replace(result, x=self.point(result.x), recorded_best_x=best)
 
 
 class ScaledVariables(_Chart):

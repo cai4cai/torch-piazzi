@@ -14,7 +14,7 @@ import torch
 from problems import rosen
 
 import piazzi
-from piazzi._common import host_scalars, stacked_scalars
+from piazzi._tensors import host_scalars, stacked_scalars
 
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
 AVAILABLE = {"cpu": True, "cuda": torch.cuda.is_available(), "mps": torch.backends.mps.is_available()}

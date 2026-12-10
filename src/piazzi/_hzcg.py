@@ -9,24 +9,13 @@ from typing import Any, Literal
 
 import torch
 
-from ._common import (
-    Callback,
-    IterationInfo,
-    OptimizeResult,
-    check_tolerances,
-    check_x0,
-    detach_tree,
-    function_change_small,
-    gradient_small,
-    host_scalars,
-    relative_step_small,
-    retract,
-    split_aux,
-    within,
-)
+from ._arguments import check_choice, check_tolerances
 from ._line_search import hager_zhang_search, wolfe_search
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
+from ._results import Callback, OptimizeResult, RunReport
+from ._stopping import function_change_small, gradient_small, relative_step_small, start_verdict, within
+from ._tensors import check_x0, detach_tree, host_scalars, retract, split_aux
 
 __all__ = ["hzcg"]
 
@@ -213,8 +202,7 @@ def hzcg(
         >>> torch.allclose(res.x, torch.full((3,), 2.0)), res.converged
         (True, True)
     """
-    if line_search not in ("hager_zhang", "strong_wolfe"):
-        raise ValueError(f"line_search must be 'hager_zhang' or 'strong_wolfe', got {line_search!r}")
+    check_choice("line_search", line_search, ("hager_zhang", "strong_wolfe"))
     if not 0 < c1 < c2 < 1:
         raise ValueError("line search needs 0 < c1 < c2 < 1")
     if line_search == "hager_zhang" and not (c1 < 0.5 and math.isfinite(hz_epsilon) and hz_epsilon >= 0):
@@ -231,12 +219,11 @@ def hzcg(
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0, manifold)
     manifold = scaled_manifold(manifold, x_scale)
-    n_fun_grad = 0
+    run = RunReport(shape, callback)
     # At most two search budgets: retain a failed conjugate search through its retry.
     cache: list[tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor]] = []
 
     def evaluate(xv):
-        nonlocal n_fun_grad
         key = xv.detach().cpu()
         for point, loss, output, grad in cache:
             if torch.equal(point, key):
@@ -251,39 +238,18 @@ def hzcg(
                 point = manifold.plus(base, var).reshape(shape)
             loss, output = split_aux(fun(point), has_aux)
             (grad,) = torch.autograd.grad(loss, var)
-        n_fun_grad += 1
+        run.counts.n_fun_grad += 1
+        run.record(base, loss)
         loss, output = loss.detach().clone(), detach_tree(output, clone=True)
         grad = grad.detach().reshape(-1).clone()
         cache.append((key, loss, output, grad))
         return loss, output, grad
 
     def result(n_iter, converged, message):
-        return OptimizeResult(
-            x=x.reshape(shape).clone(),
-            fun=f.clone(),
-            aux=detach_tree(aux, clone=True),
-            n_iter=n_iter,
-            n_fun_grad=n_fun_grad,
-            converged=converged,
-            message=message,
-        )
+        return run.result(x, f, aux, n_iter, converged, message)
 
     def notify(it, f_start, accepted):
-        if callback is None:
-            return False
-        return bool(
-            callback(
-                IterationInfo(
-                    it,
-                    x.reshape(shape).clone(),
-                    f.clone(),
-                    f_start.clone(),
-                    detach_tree(aux, clone=True),
-                    accepted,
-                    n_fun_grad,
-                )
-            )
-        )
+        return run.notify(it, x, f, f_start, aux, accepted)
 
     def stationary(g_max, tolerance, previous=None):
         if g_max == 0:
@@ -300,12 +266,10 @@ def hzcg(
 
     f, aux, g = evaluate(x)
     f_val = f.item()
-    if not math.isfinite(f_val):
-        return result(0, False, "objective is not finite at x0")
+    if (verdict := start_verdict(f, g.numel())) is not None:
+        return result(0, *verdict)
     if not bool(torch.isfinite(g).all()):
         return result(0, False, "gradient is not finite at x0")
-    if g.numel() == 0:
-        return result(0, True, "no free parameters")
     g_max = g.abs().max().item()
     eps = torch.finfo(g.dtype).eps
     roundoff, resolution = eps * g_max, eps**0.5

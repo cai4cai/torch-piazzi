@@ -13,7 +13,7 @@ from typing import Any
 
 import torch
 
-from ._common import detach_tree, split_aux
+from ._tensors import detach_tree, split_aux
 
 __all__ = ["evaluate_population"]
 

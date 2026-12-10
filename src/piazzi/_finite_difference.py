@@ -6,8 +6,8 @@ from collections.abc import Callable
 
 import torch
 
-from ._common import quiet_jvp_warnings, transfer
 from ._manifolds import Manifold, XScale, scaled_manifold
+from ._tensors import quiet_jvp_warnings, transfer
 
 __all__ = ["finite_difference"]
 

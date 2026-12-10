@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import torch
 
-from ._common import rounding_noise
+from ._stopping import rounding_noise
 
 __all__ = ["noise", "poll_points", "poll_step"]
 

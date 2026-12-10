@@ -7,8 +7,8 @@ import pytest
 import torch
 
 import piazzi
-from piazzi._common import quiet_jvp_warnings
 from piazzi._manifolds import Scaled
+from piazzi._tensors import quiet_jvp_warnings
 
 NEEDS_CG = pytest.mark.skipif(
     importlib.util.find_spec("torchsparsegradutils") is None, reason="needs torchsparsegradutils (piazzi[sparse])"

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import torch
 
+from ._arguments import check_choice
+
 __all__ = ["correlation_residual", "varpro_residual"]
 
 
@@ -134,8 +136,7 @@ def varpro_residual(
         >>> print(res.x.round(decimals=4), res.aux.round(decimals=4))
         tensor([0.5000, 3.0000], dtype=torch.float64) tensor([2.0000, 1.0000, 0.3000], dtype=torch.float64)
     """
-    if jacobian not in ("full", "kaufman"):
-        raise ValueError(f"jacobian must be 'full' or 'kaufman', got {jacobian!r}")
+    check_choice("jacobian", jacobian, ("full", "kaufman"))
     if Phi.dim() < 2 or Phi.shape[-2] != y.shape[-1]:
         raise ValueError(f"Phi must have shape (..., N, k) and y (..., N), got {tuple(Phi.shape)} and {tuple(y.shape)}")
     if Phi.shape[-2] < Phi.shape[-1]:

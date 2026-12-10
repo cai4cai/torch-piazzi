@@ -9,8 +9,9 @@ from typing import Any, cast
 import torch
 
 from ._charts import FixedAnchor, chart_for
-from ._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, split_aux
 from ._manifolds import Manifold, XScale
+from ._results import Callback, IterationInfo, OptimizeResult
+from ._tensors import check_x0, detach_tree, split_aux
 
 __all__ = ["torch_optimizer"]
 
@@ -190,6 +191,9 @@ def torch_optimizer(
             converged=converged,
             message=message,
             raw=opt,
+            # The best point evaluated is also the lowest (finite value and gradient): x itself.
+            recorded_best_x=None if not best else bx.clone(),
+            recorded_best_fun=None if not best else bf.clone(),
         )
         return checked if chart is None or moving else chart.result(checked)
 

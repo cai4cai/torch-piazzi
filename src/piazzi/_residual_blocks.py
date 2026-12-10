@@ -8,10 +8,10 @@ from typing import NamedTuple
 
 import torch
 
-from ._common import quiet_jvp_warnings
 from ._local_quadratic_model import LocalQuadraticModel
 from ._losses import Loss, check_loss, robust_cost, robust_weights
 from ._manifolds import Manifold
+from ._tensors import quiet_jvp_warnings
 
 __all__ = ["ResidualBlocks"]
 
