@@ -14,10 +14,10 @@ import math
 
 import torch
 
-from ._common import transfer
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, coordinate_scale
 from ._sparse import entries, is_sparse
+from ._tensors import transfer
 
 __all__ = [
     "Box",

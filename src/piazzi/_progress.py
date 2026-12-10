@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from typing import TextIO
 
-from ._common import Callback, IterationInfo
+from ._results import Callback, IterationInfo
 
 __all__ = ["print_progress"]
 

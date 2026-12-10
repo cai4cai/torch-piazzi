@@ -8,14 +8,15 @@ from typing import Any
 import torch
 import torch.utils._pytree as pytree
 
-from ._common import OptimizeResult, detach_tree, quiet_jvp_warnings
 from ._dogleg import dogleg
 from ._gauss_newton import gauss_newton
 from ._linear_solvers import resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._losses import Loss, check_loss, robust_cost, robust_terms
 from ._manifolds import Euclidean, JacobianScaled, Manifold, Scaled, XScale, scaled_manifold
+from ._results import OptimizeResult
 from ._sparse import scale_rows
+from ._tensors import detach_tree, quiet_jvp_warnings
 from ._trf import trf
 
 __all__ = ["least_squares", "least_squares_system", "residual_model"]

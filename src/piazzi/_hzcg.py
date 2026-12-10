@@ -9,24 +9,12 @@ from typing import Any, Literal
 
 import torch
 
-from ._common import (
-    Callback,
-    IterationInfo,
-    OptimizeResult,
-    check_tolerances,
-    check_x0,
-    detach_tree,
-    function_change_small,
-    gradient_small,
-    host_scalars,
-    relative_step_small,
-    retract,
-    split_aux,
-    within,
-)
 from ._line_search import hager_zhang_search, wolfe_search
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
+from ._results import Callback, IterationInfo, OptimizeResult
+from ._stopping import check_tolerances, function_change_small, gradient_small, relative_step_small, within
+from ._tensors import check_x0, detach_tree, host_scalars, retract, split_aux
 
 __all__ = ["hzcg"]
 

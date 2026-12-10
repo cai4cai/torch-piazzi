@@ -9,23 +9,6 @@ from typing import Any, Literal
 import torch
 
 from ._bounds import parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
-from ._common import (
-    RESOLUTION_ULPS,
-    Callback,
-    IterationInfo,
-    OptimizeResult,
-    check_tolerances,
-    check_x0,
-    detach_tree,
-    function_change_small,
-    gradient_small,
-    relative_step_small,
-    retract,
-    rounding_noise,
-    split_aux,
-    transfer,
-    within,
-)
 from ._lbfgsb import bounded_direction
 from ._line_search import (
     NonmonotoneTracker,
@@ -36,6 +19,17 @@ from ._line_search import (
 )
 from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold
 from ._progress import with_progress
+from ._results import Callback, IterationInfo, OptimizeResult
+from ._stopping import (
+    RESOLUTION_ULPS,
+    check_tolerances,
+    function_change_small,
+    gradient_small,
+    relative_step_small,
+    rounding_noise,
+    within,
+)
+from ._tensors import check_x0, detach_tree, retract, split_aux, transfer
 
 LineSearch = Literal["armijo", "gll", "zh_average", "strong_wolfe", "hager_zhang"]
 

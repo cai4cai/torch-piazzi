@@ -5,7 +5,7 @@ import torch
 from problems import LSQ_PROBLEMS, SCALAR_PROBLEMS
 
 import piazzi
-from piazzi._common import quiet_jvp_warnings
+from piazzi._tensors import quiet_jvp_warnings
 
 # Problems small enough that 2n evaluations per Jacobian stay cheap; the 100-unknown bvp is left out.
 LSQ_FD = [p for p in LSQ_PROBLEMS if p.name not in ("bvp", "trivial")]

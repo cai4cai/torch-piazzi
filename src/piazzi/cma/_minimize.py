@@ -15,10 +15,11 @@ import torch
 from .._batch import evaluate_population
 from .._bounds import parse_bounds
 from .._charts import FixedAnchor, chart_for
-from .._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree
 from .._manifolds import Euclidean, Manifold, Scaled, XScale
 from .._numpy import n2t, t2n
 from .._poll import noise, poll_points, poll_step
+from .._results import Callback, IterationInfo, OptimizeResult
+from .._tensors import check_x0, detach_tree
 
 __all__ = ["minimize"]
 

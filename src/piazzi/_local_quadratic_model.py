@@ -8,7 +8,6 @@ from typing import Any
 
 import torch
 
-from ._common import detach_tree, transfer
 from ._linear_solvers import LinearSolver, cg_solver, dense_solver
 from ._sparse import (
     Operator,
@@ -21,6 +20,7 @@ from ._sparse import (
     scale_columns,
     scale_rows,
 )
+from ._tensors import detach_tree, transfer
 
 __all__ = ["LocalQuadraticModel"]
 

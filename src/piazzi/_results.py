@@ -1,19 +1,19 @@
-"""Shared types and helpers."""
+"""What a run reports: the results, the callback's snapshots and the counts behind them.
+
+- :class:`piazzi.IterationInfo` and :class:`piazzi.OptimizeResult`, which every solver and wrapper returns or passes to
+  its callback.
+- :class:`EvaluationCounts`: the evaluations of a native solver so far, by kind.
+- :class:`RunReport`: the shape of ``x0``, the callback and the counts of one run, with the callback snapshots and the
+  result built from the point that the solver passes (it keeps no copy of the solver's state).
+"""
 
 from __future__ import annotations
 
-import contextlib
-import math
-import sys
-import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import torch
-
-# Pyright does not see this public re-export in the supported PyTorch versions.
-LINALG_ERROR: type[Exception] = vars(torch.linalg)["LinAlgError"]
 
 
 @dataclass
@@ -182,170 +182,78 @@ def _evaluation_cost(
 Callback = Callable[[IterationInfo], "bool | None"]
 
 
-def split_aux(out, has_aux: bool):
-    if has_aux:
-        if not isinstance(out, tuple) or len(out) != 2:
-            raise ValueError("with has_aux=True the function must return (value, aux)")
-        return out
-    return out, None
+@dataclass
+class EvaluationCounts:
+    """The evaluations of a run so far, by kind.
 
-
-def detach_tree(aux, *, clone=False):
-    """Detach every tensor in a nested dict, list or tuple, optionally copying it."""
-    if isinstance(aux, torch.Tensor):
-        return aux.detach().clone() if clone else aux.detach()
-    if isinstance(aux, dict):
-        return {k: detach_tree(v, clone=clone) for k, v in aux.items()}
-    if isinstance(aux, (list, tuple)):
-        items = (detach_tree(v, clone=clone) for v in aux)
-        return type(aux)(*items) if isinstance(aux, tuple) and hasattr(aux, "_fields") else type(aux)(items)
-    return aux
-
-
-def check_x0(x0: torch.Tensor, manifold=None) -> tuple[torch.Tensor, torch.Size]:
-    """An owned flat copy of ``x0`` and its shape; on a manifold, ``x0`` moved onto it with ``manifold.project``."""
-    if not isinstance(x0, torch.Tensor) or not x0.is_floating_point():
-        raise TypeError("x0 must be a floating-point tensor")
-    x = x0.detach().reshape(-1).clone()
-    if manifold is not None:
-        x = manifold.project(x).reshape(-1)
-    return x, x0.shape
-
-
-def transfer(t: torch.Tensor, device, dtype: torch.dtype) -> torch.Tensor:
-    """Move ``t`` to ``device`` and cast it to ``dtype``, casting on the side that supports the wider dtype.
-
-    Narrowing (float64 -> float32) casts first, since the target device may lack float64 (MPS);
-    widening moves first, since the source device may lack it.
+    Attributes:
+        n_system (int): full evaluations of the system (loss, gradient and curvature).
+        n_fun (int): value-only evaluations (of ``value_fun``).
+        n_linear_iter (int): iterations reported by built-in iterative linear solves.
     """
-    if torch.finfo(dtype).bits < torch.finfo(t.dtype).bits:
-        return t.to(dtype).to(device)
-    return t.to(device).to(dtype)
+
+    n_system: int = 0
+    n_fun: int = 0
+    n_linear_iter: int = 0
+
+    def count_linear(self, iterations: int) -> None:
+        """Add the iterations of a linear solve (the ``report_iterations`` hook of the linear solvers)."""
+        self.n_linear_iter += iterations
 
 
-def host_scalars(*values: torch.Tensor) -> list[float]:
-    """Read scalar diagnostics with a single synchronisation on an accelerator."""
-    return [v.item() for v in values] if values[0].device.type == "cpu" else stacked_scalars(values)
+class RunReport:
+    """The reporting side of a run: the shape of ``x0``, the callback and the counts.
 
-
-def stacked_scalars(values: tuple[torch.Tensor, ...]) -> list[float]:
-    """The values, of one entry each, read together: the read of :func:`host_scalars` on an accelerator.
-
-    Each is made 0-d first, as ``.item()`` would read it: a loss of shape ``(1,)`` stacks with a 0-d slope.
+    The solver passes its current point to :meth:`notify` and :meth:`result`, so that there is one copy of its state.
+    The callback receives its own copy of ``x`` and ``fun``: a callback that writes into them cannot change the run.
     """
-    return torch.stack([v.reshape(()) for v in values]).tolist()
 
+    def __init__(self, shape: torch.Size, callback: Callback | None):
+        self.shape = shape
+        self.callback = callback
+        self.counts = EvaluationCounts()
 
-# How many units in the last place an entry of x may change by and still count as unmoved.
-# Tuned on a float32 benchmark (Rosenbrock from random starts, SE(3) registration with data
-# perturbed by an ulp, robust and far-off exponential fits, scaled objectives, runs capped by
-# max_iter; see #19 and #25): there, it let every run that reached a minimiser report
-# convergence, and no run that had not. 32 left an L-BFGS registration on 1 in 200 perturbed
-# data sets one step short (45 ulps), so 64 leaves a margin. A heuristic, not a guarantee.
-RESOLUTION_ULPS = 64
-
-
-def entry_scales(manifold, x: torch.Tensor) -> torch.Tensor:
-    """The scale of each entry of ``x``, floored at ``sqrt(eps)`` times the largest one.
-
-    The scale is ``|x|``, or the manifold's :meth:`~piazzi.Manifold.entry_scale`. The floor
-    gives entries at or near 0 (a parameter whose value is 0, a translation at the origin) a
-    usable scale, and is small enough that a small parameter next to a large one still moves
-    visibly.
-    """
-    scale = x.abs() if manifold is None else manifold.entry_scale(x)
-    return scale.clamp(min=torch.finfo(x.dtype).eps ** 0.5 * scale.max().item())
-
-
-def within(manifold, x: torch.Tensor, x_new: torch.Tensor, relative: float) -> bool:
-    """Whether every entry of ``x_new`` is within ``relative`` times its scale of ``x``."""
-    return bool(((x_new - x).abs() <= relative * entry_scales(manifold, x)).all())
-
-
-def unmoved(manifold, x: torch.Tensor, x_new: torch.Tensor) -> bool:
-    """Whether ``x_new`` is within the resolution of ``x``.
-
-    That is, every entry is within ``RESOLUTION_ULPS`` units in the last place of its scale
-    (see :func:`entry_scales`). A Newton-like step (the Gauss-Newton step, an L-BFGS step from its memory) estimates the
-    distance to the minimiser, so when it leaves ``x`` unmoved in this sense, ``x`` is a
-    minimiser to working precision and any change in the loss along the step is rounding
-    noise. Comparing points entry by entry (rather than the step with ``max|x|``) keeps small
-    parameters next to large ones from counting as converged early, and works on manifolds,
-    where the step lives in tangent coordinates.
-    """
-    return within(manifold, x, x_new, RESOLUTION_ULPS * torch.finfo(x.dtype).eps)
-
-
-def check_tolerances(ftol: float, gtol: float, xtol: float) -> None:
-    """Raise ``ValueError`` unless ``ftol``, ``gtol`` and ``xtol`` are non-negative numbers."""
-    for name, value in (("ftol", ftol), ("gtol", gtol), ("xtol", xtol)):
-        if not value >= 0:
-            raise ValueError(f"{name} must be non-negative, got {value!r}")
-
-
-def function_change_small(ftol: float, f_old: float, f_new: float) -> bool:
-    """Whether ``|f_old - f_new| <= ftol * max(|f_old|, |f_new|, tiny)``; never for ``ftol = 0``."""
-    return ftol > 0 and abs(f_old - f_new) <= ftol * max(abs(f_old), abs(f_new), sys.float_info.min)
-
-
-def rounding_noise(value: float, dtype: torch.dtype) -> float:
-    """The rounding noise of a loss ``value`` computed in ``dtype``: ``8 * eps * abs(value)``.
-
-    Two evaluations of the same loss on different code paths, or at points that rounding cannot tell apart, may differ
-    by this much; the solvers treat a change of the loss within it as no change.
-    """
-    return 8 * torch.finfo(dtype).eps * abs(value)
-
-
-def below_noise(pred: float, f_new: float, f_val: float, dtype: torch.dtype) -> bool:
-    """Whether a model predicts less than the rounding noise of ``f_val`` and the loss did not measurably rise.
-
-    ``pred`` is the predicted decrease, ``f_new`` the loss at the trial point and ``f_val`` the current one. A failed
-    trial for which this holds says that the current point is a minimiser to working precision.
-    """
-    noise = rounding_noise(f_val, dtype)
-    return pred <= noise and math.isfinite(f_new) and f_new <= f_val + noise
-
-
-def gradient_small(gtol: float, g_max: float) -> bool:
-    """Whether the max-norm of the gradient is at most ``gtol``; never for ``gtol = 0``."""
-    return gtol > 0 and g_max <= gtol
-
-
-def relative_step_small(xtol: float, x: torch.Tensor, x_new: torch.Tensor) -> bool:
-    """Whether ``|x_new - x| <= xtol * (xtol + |x|)`` in the 2-norm; never for ``xtol = 0``.
-
-    As in Ceres Solver, the norms are those of the stored point: for a point on a manifold the
-    change of its entries (the matrix of a pose, say), not of the tangent step, whose units
-    (radians next to lengths) have no common scale to compare with ``|x|``.
-    """
-    if not xtol > 0:
-        return False
-    return torch.linalg.vector_norm(x_new - x).item() <= xtol * (xtol + torch.linalg.vector_norm(x).item())
-
-
-def retract(manifold, x: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
-    """``x + d`` on a flat point, or ``manifold.plus(x, d)`` when a manifold is given."""
-    return x + d if manifold is None else manifold.plus(x, d)
-
-
-@contextlib.contextmanager
-def quiet_jvp_warnings():
-    """Silence a spurious warning about ``torch.jit.script`` on forward-mode AD calls.
-
-    Forward-mode AD makes torch load its JVP decompositions, which call ``torch.jit.script``
-    internally in torch 2.15 and earlier. That warns that ``torch.jit.script`` is deprecated
-    and, on Python 3.14 and later, that it "is not supported in Python 3.14+". Neither
-    applies to piazzi, which never scripts anything itself. Fixed upstream by
-    https://github.com/pytorch/pytorch/pull/203621 (landed 2026-11-09, after 2.15.0); drop
-    this filter once the minimum torch version includes it, after checking that neither
-    warning appears on the newest Python in CI.
-    """
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            r"`torch\.jit\.script` is (deprecated|not supported in Python 3\.14\+)",
-            FutureWarning,
-            r"torch\.jit",
+    def notify(
+        self,
+        iteration: int,
+        x: torch.Tensor,
+        f: torch.Tensor,
+        f_start: torch.Tensor,
+        aux: Any,
+        accepted: bool,
+        best_fun: torch.Tensor | None = None,
+    ) -> bool:
+        """Call the callback after an iteration; whether it asks to stop the run."""
+        if self.callback is None:
+            return False
+        counts = self.counts
+        info = IterationInfo(
+            iteration,
+            x.reshape(self.shape).clone(),
+            f.clone(),
+            f_start,
+            aux,
+            accepted,
+            n_fun=counts.n_fun,
+            n_system=counts.n_system,
+            n_linear_iter=counts.n_linear_iter,
+            best_fun=best_fun,
         )
-        yield
+        return bool(self.callback(info))
+
+    def result(
+        self, x: torch.Tensor, f: torch.Tensor, aux: Any, n_iter: int, converged: bool, message: str
+    ) -> OptimizeResult:
+        """The result of a run that ends at ``x``."""
+        counts = self.counts
+        return OptimizeResult(
+            x=x.reshape(self.shape),
+            fun=f,
+            aux=aux,
+            n_iter=n_iter,
+            n_system=counts.n_system,
+            n_fun=counts.n_fun,
+            converged=converged,
+            message=message,
+            n_linear_iter=counts.n_linear_iter,
+        )

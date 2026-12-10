@@ -8,7 +8,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from ._common import transfer
+from ._tensors import transfer
 
 __all__ = ["n2t", "t2n"]
 

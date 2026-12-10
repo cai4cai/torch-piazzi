@@ -21,27 +21,23 @@ from collections.abc import Callable
 import torch
 
 from ._bounds import in_box, make_strictly_feasible, parse_strict_bounds, step_to_bound
-from ._common import (
-    LINALG_ERROR,
-    Callback,
-    OptimizeResult,
-    below_noise,
-    check_tolerances,
-    check_x0,
-    function_change_small,
-    gradient_small,
-    relative_step_small,
-    retract,
-    rounding_noise,
-    transfer,
-    unmoved,
-)
-from ._dogleg import _Subspace
+from ._evaluation import SystemEvaluator
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._manifolds import Manifold
 from ._progress import with_progress
-from ._solver import SolverContext, SystemEvaluator
+from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, is_sparse
+from ._stopping import (
+    below_noise,
+    check_tolerances,
+    function_change_small,
+    gradient_small,
+    relative_step_small,
+    rounding_noise,
+    unmoved,
+)
+from ._tensors import LINALG_ERROR, check_x0, retract, transfer
+from ._trust_region import Subspace
 
 __all__ = ["trf"]
 
@@ -333,7 +329,7 @@ def trf(
         if not in_box(x, lb, ub):
             raise ValueError("x0 is infeasible: it lies outside the bounds")
         x = make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
-    run = SolverContext(shape, callback)
+    run = RunReport(shape, callback)
     evaluator = SystemEvaluator(
         system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="trf"
     )
@@ -439,7 +435,7 @@ def trf(
             if self.gn_h.norm().item() <= radius:
                 return self.gn_h
             if self.subspace is None:
-                self.subspace = _Subspace(self.g_h, self.gn_h, self.bh)
+                self.subspace = Subspace(self.g_h, self.gn_h, self.bh)
             p_h = self.subspace.step(self.g_h, radius)
             return p_h if p_h is not None else -(radius / self.g_h.norm().item()) * self.g_h
 

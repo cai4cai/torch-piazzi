@@ -1,4 +1,4 @@
-"""The evaluation and reporting shared by the least-squares solvers (``piazzi._solver``)."""
+"""The evaluation and reporting shared by the least-squares solvers (``_evaluation.py``, ``_results.py``)."""
 
 import pytest
 import torch

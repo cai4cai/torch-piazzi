@@ -88,7 +88,7 @@ def iteration_callback(callback, like, shape, last, counts, cost_of):
     """
     if callback is None:
         return None
-    from .._common import IterationInfo
+    from .._results import IterationInfo
 
     state: dict[str, Any] = {"it": 0}
 

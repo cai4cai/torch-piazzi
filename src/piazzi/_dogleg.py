@@ -1,8 +1,8 @@
 """Powell's dog-leg trust-region method on user-supplied normal equations.
 
-Modelled on Ceres Solver's ``DoglegStrategy`` (``internal/ceres/dogleg_strategy.cc``), with its
-traditional (:func:`_traditional_step`) and subspace (:class:`_Subspace`) variants of the step. Like Ceres's, it is a
-strategy (``DoglegStrategy``) of the shared trust-region loop of :mod:`piazzi._trust_region`.
+Modelled on Ceres Solver's ``DoglegStrategy`` (``internal/ceres/dogleg_strategy.cc``), with its traditional
+(:func:`_traditional_step`) and subspace (:class:`piazzi._trust_region.Subspace`) variants of the step. Like Ceres's, it
+is a strategy (``DoglegStrategy``) of the shared trust-region loop of :mod:`piazzi._trust_region`.
 """
 
 from __future__ import annotations
@@ -13,26 +13,17 @@ from collections.abc import Callable
 import torch
 
 from ._bounds import Box, parse_bounds, pin_coordinates, step_to_bound
-from ._common import (
-    Callback,
-    OptimizeResult,
-    below_noise,
-    check_tolerances,
-    check_x0,
-    relative_step_small,
-    retract,
-    rounding_noise,
-    transfer,
-    unmoved,
-)
+from ._evaluation import SystemEvaluator
 from ._line_search import ceres_step
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, rescales_vectors
 from ._progress import with_progress
-from ._solver import SolverContext, SystemEvaluator
+from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, matvec
-from ._trust_region import Step, Trial, trust_region
+from ._stopping import below_noise, check_tolerances, relative_step_small, rounding_noise, unmoved
+from ._tensors import check_x0, retract, transfer
+from ._trust_region import Step, Subspace, Trial, trust_region
 
 __all__ = ["dogleg"]
 
@@ -94,81 +85,6 @@ def _traditional_step(gs, gns, alpha, radius):
     d = math.sqrt(max(c * c + ba2 * (radius * radius - a2), 0.0))
     beta = (d - c) / ba2 if c <= 0 else (radius * radius - a2) / (d + c)
     return a + beta * ba
-
-
-class _Subspace:
-    """The two-dimensional model on the span of the scaled gradient and the Gauss-Newton step."""
-
-    COSINE_THRESHOLD = 0.99  # Ceres: kCosineThreshold
-
-    def __init__(self, gs, gns, hess_scaled):
-        self.one_dimensional = False
-        g_norm = gs.norm().item()
-        u1 = gs / g_norm
-        u2 = gns - torch.dot(u1, gns) * u1
-        n2 = u2.norm().item()
-        if not n2 > 1e-10 * gns.norm().item():  # gradient and Gauss-Newton step coincide
-            self.one_dimensional = True
-            return
-        u2 = u2 / n2
-        self.basis = (u1, u2)
-        self.g = [torch.dot(u, gs).item() for u in self.basis]
-        hu = [hess_scaled(u) for u in self.basis]
-        self.B = [[torch.dot(u, h).item() for h in hu] for u in self.basis]
-
-    def boundary_minimum(self, radius):
-        """Minimiser of the model on the circle of ``radius``, or None if the root finding fails.
-
-        Stationary points satisfy ``(B + y I) x = -g`` with ``|x| = radius``, which gives a
-        polynomial of degree four in ``y`` (see Ceres's ``MakePolynomialForBoundaryConstrainedProblem``).
-        """
-        (b00, b01), (b10, b11) = self.B
-        g0, g1 = self.g
-        det_b, tr_b, r2 = b00 * b11 - b01 * b10, b00 + b11, radius * radius
-        adj = ((b11, -b01), (-b10, b00))
-        adj_g = (adj[0][0] * g0 + adj[0][1] * g1, adj[1][0] * g0 + adj[1][1] * g1)
-        poly = [
-            r2,
-            2.0 * r2 * tr_b,
-            r2 * (tr_b * tr_b + 2.0 * det_b) - (g0 * g0 + g1 * g1),
-            -2.0 * (g0 * adj_g[0] + g1 * adj_g[1] - r2 * det_b * tr_b),
-            r2 * det_b * det_b - (adj_g[0] ** 2 + adj_g[1] ** 2),
-        ]
-        if not all(math.isfinite(c) for c in poly):
-            return None
-        companion = torch.zeros(4, 4, dtype=torch.float64)
-        companion[1:, :-1] = torch.eye(3, dtype=torch.float64)
-        companion[:, -1] = -torch.tensor(poly[:0:-1], dtype=torch.float64) / poly[0]
-        best, best_value = None, math.inf
-        for y in torch.linalg.eigvals(companion).real.tolist():
-            det = (b00 + y) * (b11 + y) - b01 * b10
-            if det == 0 or not math.isfinite(det):
-                continue
-            x0 = -((b11 + y) * g0 - b01 * g1) / det
-            x1 = -(-b10 * g0 + (b00 + y) * g1) / det
-            n = math.hypot(x0, x1)
-            if not (n > 0 and math.isfinite(n)):
-                continue
-            x0, x1 = x0 * radius / n, x1 * radius / n  # project onto the boundary
-            value = 0.5 * (x0 * (b00 * x0 + b01 * x1) + x1 * (b10 * x0 + b11 * x1)) + g0 * x0 + g1 * x1
-            if value < best_value:
-                best, best_value = (x0, x1), value
-        return best
-
-    def step(self, gs, radius):
-        """The subspace step on the boundary, or None when the caller should take a traditional one."""
-        if self.one_dimensional:  # move along the gradient to the boundary
-            return -(radius / gs.norm().item()) * gs
-        x = self.boundary_minimum(radius)
-        if x is None:
-            return None
-        # First-order optimality on the boundary: B x + g must point against x (Ceres checks the angle).
-        (b00, b01), (b10, b11) = self.B
-        grad = (b00 * x[0] + b01 * x[1] + self.g[0], b10 * x[0] + b11 * x[1] + self.g[1])
-        denom = math.hypot(*x) * math.hypot(*grad)
-        if not denom > 0 or -(x[0] * grad[0] + x[1] * grad[1]) / denom < self.COSINE_THRESHOLD:
-            return None
-        return x[0] * self.basis[0] + x[1] * self.basis[1]
 
 
 def dogleg(
@@ -444,7 +360,7 @@ def dogleg(
     # Outside, not "not inside": a NaN in x0 is neither, and reaches the check that the objective is finite at x0.
     if limits is not None and bool(((x < limits[0]) | (x > limits[1])).any()):
         raise ValueError("x0 is outside bounds")
-    run = SolverContext(shape, callback)
+    run = RunReport(shape, callback)
     evaluator = SystemEvaluator(
         system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="dogleg"
     )
@@ -540,7 +456,7 @@ def dogleg(
                     ss = self.gns
                 else:
                     if self.subspace is None:
-                        self.subspace = _Subspace(self.gs, self.gns, self.hess_scaled)
+                        self.subspace = Subspace(self.gs, self.gns, self.hess_scaled)
                     ss = self.subspace.step(self.gs, radius)
             if ss is None:
                 ss = _traditional_step(self.gs, self.gns, self.alpha, radius)

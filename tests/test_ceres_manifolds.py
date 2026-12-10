@@ -32,7 +32,7 @@ import pytest
 import torch
 
 import piazzi
-from piazzi._common import quiet_jvp_warnings
+from piazzi._tensors import quiet_jvp_warnings
 
 D = torch.float64
 EPS = torch.finfo(D).eps

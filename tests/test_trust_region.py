@@ -4,7 +4,8 @@ import pytest
 import torch
 
 import piazzi
-from piazzi._solver import SolverContext, SystemEvaluator
+from piazzi._evaluation import SystemEvaluator
+from piazzi._results import RunReport
 from piazzi._trust_region import Step, trust_region
 from piazzi.benchmark import get_problem
 
@@ -65,7 +66,7 @@ def test_an_identical_trial_is_neither_evaluated_nor_searched_again(bounded):
         return piazzi.residual_model(lambda v: v - target)(x)
 
     x0 = torch.zeros(2, dtype=D)
-    run = SolverContext(x0.shape, None)
+    run = RunReport(x0.shape, None)
     evaluator = SystemEvaluator(system, None, run, has_aux=False, solve_device="cpu", solve_dtype=D)
     strategy = FixedStep(torch.tensor([-1.0, -1.0], dtype=D))
     res = trust_region(

@@ -13,21 +13,7 @@ from typing import Literal
 import torch
 
 from ._bounds import Box, parse_bounds, pinned_model
-from ._common import (
-    LINALG_ERROR,
-    Callback,
-    OptimizeResult,
-    below_noise,
-    check_tolerances,
-    check_x0,
-    function_change_small,
-    gradient_small,
-    relative_step_small,
-    retract,
-    rounding_noise,
-    transfer,
-    unmoved,
-)
+from ._evaluation import SystemEvaluator
 from ._line_search import (
     NONMONOTONE_SEARCHES,
     NonmonotoneTracker,
@@ -38,7 +24,17 @@ from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, rescales_vectors
 from ._progress import with_progress
-from ._solver import SolverContext, SystemEvaluator
+from ._results import Callback, OptimizeResult, RunReport
+from ._stopping import (
+    below_noise,
+    check_tolerances,
+    function_change_small,
+    gradient_small,
+    relative_step_small,
+    rounding_noise,
+    unmoved,
+)
+from ._tensors import LINALG_ERROR, check_x0, retract, transfer
 from ._trust_region import Step, predicted_decrease, trust_region
 
 __all__ = ["gauss_newton", "levenberg_marquardt"]
@@ -394,7 +390,7 @@ def gauss_newton(
     # Outside, not "not inside": a NaN in x0 is neither, and reaches the check that the objective is finite at x0.
     if limits is not None and bool(((x < limits[0]) | (x > limits[1])).any()):
         raise ValueError("x0 is outside bounds")
-    run = SolverContext(shape, callback)
+    run = RunReport(shape, callback)
     evaluator = SystemEvaluator(
         system,
         value_fun,

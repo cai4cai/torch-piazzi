@@ -12,9 +12,10 @@ import scipy.optimize
 import torch
 
 from .._charts import FixedAnchor, ScaledVariables
-from .._common import OptimizeResult, check_x0, detach_tree, split_aux
 from .._manifolds import Euclidean, Manifold, XScale
 from .._progress import with_progress
+from .._results import OptimizeResult
+from .._tensors import check_x0, detach_tree, split_aux
 from ._convert import bounds_limits, bounds_to_scipy, iteration_callback, n2t, t2n
 from ._least_squares import _bind
 

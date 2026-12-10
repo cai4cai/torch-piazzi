@@ -8,8 +8,8 @@ from typing import Any
 import torch
 
 from . import _mps_csr
-from ._common import transfer
 from ._mps_csr import MetalCSRTensor
+from ._tensors import transfer
 
 __all__ = [
     "Operator",

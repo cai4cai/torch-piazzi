@@ -63,7 +63,7 @@ from typing import cast
 
 import torch
 
-from ._common import transfer
+from ._tensors import transfer
 
 __all__ = [
     "SE3",

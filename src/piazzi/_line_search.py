@@ -34,7 +34,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from ._common import detach_tree, host_scalars, rounding_noise, unmoved, within
+from ._stopping import rounding_noise, unmoved, within
+from ._tensors import detach_tree, host_scalars
 
 if TYPE_CHECKING:
     from ._bounds import Box
@@ -99,7 +100,7 @@ def cubic_interp(
 def _bracket_resolved(manifold, retract, x: torch.Tensor, d: torch.Tensor, a: float, b: float) -> bool:
     """Whether the points at steps ``a`` and ``b`` along ``d`` cannot be told apart at the resolution of ``x``.
 
-    Compared entry by entry, each at its own scale (see :func:`piazzi._common.within`), so that a
+    Compared entry by entry, each at its own scale (see :func:`piazzi._tensors.within`), so that a
     problem whose parameters are all tiny, or huge, is judged like any other.
     """
     return within(manifold, retract(manifold, x, a * d), retract(manifold, x, b * d), torch.finfo(x.dtype).eps)

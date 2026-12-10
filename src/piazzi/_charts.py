@@ -19,8 +19,9 @@ from dataclasses import replace
 
 import torch
 
-from ._common import Callback, IterationInfo, OptimizeResult, check_x0
 from ._manifolds import Euclidean, Manifold, Scaled, XScale, scaled_manifold
+from ._results import Callback, IterationInfo, OptimizeResult
+from ._tensors import check_x0
 
 __all__ = ["FixedAnchor", "ScaledVariables", "chart_for"]
 

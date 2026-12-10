@@ -9,11 +9,11 @@ from typing import Any
 
 import torch
 
-from ._common import Callback, OptimizeResult
 from ._hzcg import hzcg
 from ._lbfgs import bfgs, lbfgs
 from ._manifolds import Manifold, XScale
 from ._progress import with_progress
+from ._results import Callback, OptimizeResult
 from ._torch_optim import torch_optimizer
 
 __all__ = ["MINIMIZE_METHODS", "minimize"]

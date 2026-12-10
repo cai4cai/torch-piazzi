@@ -11,8 +11,10 @@ import torch
 from torch import nn
 
 from .._charts import ScaledVariables
-from .._common import Callback, IterationInfo, OptimizeResult, detach_tree, rounding_noise, split_aux
 from .._manifolds import SE3, SO3, Euclidean, Manifold, XScale
+from .._results import Callback, IterationInfo, OptimizeResult
+from .._stopping import rounding_noise
+from .._tensors import detach_tree, split_aux
 
 __all__ = ["least_squares"]
 

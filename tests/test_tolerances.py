@@ -6,7 +6,7 @@ from problems import fun_rosenbrock
 from test_solvers import registration
 
 import piazzi
-from piazzi._common import function_change_small, gradient_small, relative_step_small
+from piazzi._stopping import function_change_small, gradient_small, relative_step_small
 
 X0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
 

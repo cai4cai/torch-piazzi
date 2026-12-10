@@ -9,8 +9,9 @@ from typing import Any, cast
 import torch
 
 from ._charts import FixedAnchor, chart_for
-from ._common import Callback, IterationInfo, OptimizeResult, check_x0, detach_tree, split_aux
 from ._manifolds import Manifold, XScale
+from ._results import Callback, IterationInfo, OptimizeResult
+from ._tensors import check_x0, detach_tree, split_aux
 
 __all__ = ["torch_optimizer"]
 
