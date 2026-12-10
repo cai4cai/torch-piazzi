@@ -1,4 +1,7 @@
-"""Tests of :func:`piazzi.dogleg` with ``region="box"``, ported from SciPy's ``test_least_squares.py`` (``dogbox``).
+"""Bounded least squares ported from SciPy's ``test_least_squares.py`` (``dogbox``).
+
+For the solvers that keep iterates on a bound: :func:`piazzi.dogleg` in both regions, and Levenberg-Marquardt and
+Gauss-Newton (:func:`piazzi.gauss_newton`).
 
 Ported (BSD-3-Clause; see ``problems.py`` for the licence): ``BoundsMixin`` (``test_inconsistent``,
 ``test_infeasible``, ``test_wrong_number``, ``test_inconsistent_shape``, ``test_in_bounds``,
@@ -6,12 +9,12 @@ Ported (BSD-3-Clause; see ``problems.py`` for the licence): ``BoundsMixin`` (``t
 ``SparseMixin.test_with_bounds``, which SciPy runs for ``trf`` only. ``SciPy:`` in a docstring names the test.
 
 Differences from SciPy: piazzi takes ``(loss, g, H)`` systems and has no ``jac`` argument, so the ``jac`` loops are
-dropped; ``x_scale="jac"`` has no box counterpart (``damping="marquardt"`` and ``x_scale`` are refused with
-``region="box"``), so those cases run once; bounds given as lists are refused (they are ambiguous), so the shape
-test passes tensors; a lower bound equal to the upper bound fixes the variable, as in L-BFGS-B, rather than being
-an error; the optimality SciPy returns as ``res.optimality`` (the gradient on the free variables) is computed here
-as the max-norm of the projected gradient, which is the same thing; and BroydenTridiagonal's random bounds come from
-a ``torch.Generator``, not NumPy's. Unlike ``trf``, the iterates may lie on the bounds.
+dropped; the ``x_scale`` loops are dropped too (``tests/test_scaled_manifold.py`` checks ``x_scale`` with bounds
+against the rescaled problem), so those cases run once; bounds given as lists are refused (they are ambiguous), so
+the shape test passes tensors; a lower bound equal to the upper bound fixes the variable, as in L-BFGS-B, rather than
+being an error; the optimality SciPy returns as ``res.optimality`` (the gradient on the free variables) is computed
+here as the max-norm of the projected gradient, which is the same thing; and BroydenTridiagonal's random bounds come
+from a ``torch.Generator``, not NumPy's. Unlike ``trf``, the iterates may lie on the bounds.
 """
 
 import math
@@ -38,12 +41,17 @@ def optimality(fun, x, lb, ub):
     return projected_gradient_norm(x, g, lb, ub)
 
 
-REGIONS = ["box", "ellipsoid"]
+SOLVERS = {
+    "box": {"method": "dogleg", "region": "box"},
+    "ellipsoid": {"method": "dogleg"},
+    "lm": {"method": "lm"},
+    "gn": {"method": "gn"},
+}
 
 
-def run(region, fun, x0, bounds=None, **kwargs):
+def run(solver, fun, x0, bounds=None, **kwargs):
     kwargs.setdefault("max_iter", 500)
-    return piazzi.least_squares(fun, x0, method="dogleg", region=region, bounds=bounds, **kwargs)
+    return piazzi.least_squares(fun, x0, bounds=bounds, **SOLVERS[solver], **kwargs)
 
 
 def feasible(x, bounds):
@@ -53,56 +61,56 @@ def feasible(x, bounds):
 # Argument checks.
 
 
-@pytest.mark.parametrize("region", REGIONS)
-def test_inconsistent(region):
+@pytest.mark.parametrize("solver", list(SOLVERS))
+def test_inconsistent(solver):
     """SciPy: BoundsMixin.test_inconsistent."""
     with pytest.raises(ValueError, match="infeasible bound"):
-        run(region, fun_trivial, t(2.0), (10.0, 0.0))
+        run(solver, fun_trivial, t(2.0), (10.0, 0.0))
 
 
-@pytest.mark.parametrize("region", REGIONS)
-def test_infeasible(region):
+@pytest.mark.parametrize("solver", list(SOLVERS))
+def test_infeasible(solver):
     """SciPy: BoundsMixin.test_infeasible."""
     with pytest.raises(ValueError, match="outside bounds"):
-        run(region, fun_trivial, t(2.0), (3.0, 4.0))
+        run(solver, fun_trivial, t(2.0), (3.0, 4.0))
 
 
-@pytest.mark.parametrize("region", REGIONS)
-def test_wrong_number(region):
+@pytest.mark.parametrize("solver", list(SOLVERS))
+def test_wrong_number(solver):
     """SciPy: BoundsMixin.test_wrong_number."""
     with pytest.raises(ValueError, match="pair"):
-        run(region, fun_trivial, t(2.0), (1.0, 2.0, 3.0))
+        run(solver, fun_trivial, t(2.0), (1.0, 2.0, 3.0))
 
 
-@pytest.mark.parametrize("region", REGIONS)
-def test_inconsistent_shape(region):
+@pytest.mark.parametrize("solver", list(SOLVERS))
+def test_inconsistent_shape(solver):
     """SciPy: BoundsMixin.test_inconsistent_shape. A bound is a scalar or has the shape of x0: no broadcasting."""
     with pytest.raises(ValueError, match="shape"):
-        run(region, fun_trivial, t(2.0), (1.0, t(2.0, 3.0)))
+        run(solver, fun_trivial, t(2.0), (1.0, t(2.0, 3.0)))
     with pytest.raises(ValueError, match="shape"):
-        run(region, fun_rosenbrock, t(1.0, 2.0), (t(0.0), t(3.0, 4.0)))
+        run(solver, fun_rosenbrock, t(1.0, 2.0), (t(0.0), t(3.0, 4.0)))
 
 
 # Solutions in and on the bounds.
 
 
-@pytest.mark.parametrize("region", REGIONS)
-def test_in_bounds(region):
+@pytest.mark.parametrize("solver", list(SOLVERS))
+def test_in_bounds(solver):
     """SciPy: BoundsMixin.test_in_bounds (the solution is inside, then exactly on the lower bound)."""
-    res = run(region, fun_trivial, t(2.0), (-1.0, 3.0))
+    res = run(solver, fun_trivial, t(2.0), (-1.0, 3.0))
     assert res.converged, res.message
     assert torch.allclose(res.x, t(0.0), atol=1e-4) and -1 <= res.x.item() <= 3
-    res = run(region, fun_trivial, t(2.0), (0.5, 3.0))
+    res = run(solver, fun_trivial, t(2.0), (0.5, 3.0))
     assert res.converged, res.message
     assert res.x.item() == 0.5
 
 
-@pytest.mark.parametrize("region", REGIONS)
-def test_bounds_shape(region):
+@pytest.mark.parametrize("solver", list(SOLVERS))
+def test_bounds_shape(solver):
     """SciPy: BoundsMixin.test_bounds_shape."""
     x0 = t(1.0, 1.0)
-    run_ = lambda b: run(region, fun_2d_trivial, x0, b).x  # noqa: E731
-    assert torch.allclose(run(region, fun_2d_trivial, x0).x, t(0.0, 0.0), atol=1e-6)
+    run_ = lambda b: run(solver, fun_2d_trivial, x0, b).x  # noqa: E731
+    assert torch.allclose(run(solver, fun_2d_trivial, x0).x, t(0.0, 0.0), atol=1e-6)
     assert torch.equal(run_((0.5, t(2.0, 2.0))), t(0.5, 0.5))
     assert torch.equal(run_((t(0.3, 0.2), 3.0)), t(0.3, 0.2))
     assert torch.allclose(run_((t(-1.0, 0.5), t(1.0, 3.0))), t(0.0, 0.5), atol=1e-5)
@@ -119,13 +127,13 @@ def test_bounds_shape(region):
         ([-1.2, 1.0], [-50.0, 0.0], [0.5, 100.0]),
     ],
 )
-@pytest.mark.parametrize("region", REGIONS)
-def test_rosenbrock_bounds(x0, lb, ub, region):
+@pytest.mark.parametrize("solver", list(SOLVERS))
+def test_rosenbrock_bounds(x0, lb, ub, solver):
     """SciPy: test_rosenbrock_bounds, for method='dogbox'."""
     bounds = (torch.as_tensor(lb, dtype=torch.float64), torch.as_tensor(ub, dtype=torch.float64))
     bounds = tuple(b.expand(2).clone() if b.dim() == 0 else b for b in bounds)
     # SciPy's xtol is 1e-8: piazzi's step_tol (absolute, 1e-5 by default) is tightened to match.
-    res = run(region, fun_rosenbrock, t(*x0), bounds, gtol=1e-8, step_tol=1e-10)
+    res = run(solver, fun_rosenbrock, t(*x0), bounds, gtol=1e-8, step_tol=1e-10)
     assert res.converged, res.message
     assert optimality(fun_rosenbrock, res.x, *bounds) < 1e-5, res
     assert feasible(res.x, bounds)
@@ -141,14 +149,14 @@ def broyden_with_bounds(n=100, seed=123440):
     return torch.minimum(torch.maximum(x0, lb), ub), lb, ub
 
 
-@pytest.mark.parametrize("region", REGIONS)
+@pytest.mark.parametrize("solver", list(SOLVERS))
 @pytest.mark.parametrize("which", ["lb", "ub", "both"])
-def test_with_bounds(which, region):
+def test_with_bounds(which, solver):
     """SciPy: SparseMixin.test_with_bounds (BroydenTridiagonal with a lower, an upper, or both bounds)."""
     x0, lb, ub = broyden_with_bounds()
     inf = torch.full_like(x0, INF)
     bounds = {"lb": (lb, inf), "ub": (-inf, ub), "both": (lb, ub)}[which]
-    res = run(region, fun_broyden_tridiagonal, x0, bounds, gtol=1e-10, step_tol=1e-12)
+    res = run(solver, fun_broyden_tridiagonal, x0, bounds, gtol=1e-10, step_tol=1e-12)
     assert res.converged, res.message
     assert optimality(fun_broyden_tridiagonal, res.x, *bounds) < 1e-8, res.message
     assert feasible(res.x, bounds)

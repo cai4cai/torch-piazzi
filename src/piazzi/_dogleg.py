@@ -8,11 +8,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
 
 import torch
 
-from ._bounds import parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
+from ._bounds import Box, parse_bounds, pin_coordinates, step_to_bound
 from ._common import (
     Callback,
     IterationInfo,
@@ -28,12 +27,12 @@ from ._common import (
     transfer,
     unmoved,
 )
-from ._line_search import CERES_SUFFICIENT_DECREASE, backtrack, ceres_step
+from ._line_search import ProjectedTrial, ceres_armijo, ceres_step, projected_search
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
-from ._manifolds import Manifold, coordinate_scale, rescales_vectors
+from ._manifolds import Manifold, rescales_vectors
 from ._progress import with_progress
-from ._sparse import all_finite, entries, is_sparse, matvec
+from ._sparse import all_finite, matvec
 
 __all__ = ["dogleg"]
 
@@ -45,34 +44,6 @@ MU_FACTOR = 10.0
 MAX_DISTANCE_MU = 1e-3
 # Expand a rectangular region only if the step used nearly all of its radius.
 BOX_RADIUS_HIT = 0.9
-
-
-def _pin(
-    H: torch.Tensor, g: torch.Tensor, free: torch.Tensor, diag: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``H``, ``g`` and ``diag(H)`` with the coordinates that are not free pinned: a zero step along them, at full size.
-
-    Their rows and columns of ``H`` are zero but for a diagonal entry, and their entries of ``g`` are zero, so every
-    step leaves them where they are. Removing them instead would change the layout that a structured linear solver
-    relies on (the eliminated blocks of :func:`piazzi.schur_solver`). The diagonal entry is the largest free one, so
-    that the floors and means relative to ``diag(H)`` are those of the free coordinates. A sparse ``H`` stays sparse.
-    ``diag`` is ``diag(H)``, as the model caches it; the pinned diagonal is made from it, without a pass over ``H``.
-    """
-    pinned = ~free
-    free_diag = diag[free].abs()
-    pin = free_diag.max().item() if free_diag.numel() else 1.0
-    pin = pin if pin > 0 else 1.0
-    g = torch.where(pinned, torch.zeros_like(g), g)
-    pinned_diag = torch.where(pinned, torch.full_like(diag, pin), diag)
-    if not is_sparse(H):
-        keep = (free[:, None] & free[None, :]).to(H.dtype)
-        return H * keep + torch.diag(pinned.to(H.dtype) * pin), g, pinned_diag
-    rows, cols, values = entries(H)
-    keep = free[rows] & free[cols]
-    where = pinned.nonzero().reshape(-1)
-    indices = torch.cat((torch.stack((rows[keep], cols[keep])), torch.stack((where, where))), dim=1)
-    values = torch.cat((values[keep], values.new_full((where.numel(),), pin)))
-    return torch.sparse_coo_tensor(indices, values, H.shape, check_invariants=False).coalesce(), g, pinned_diag
 
 
 def _bound_stride(start, direction, lower, upper):
@@ -96,23 +67,6 @@ def _box_step(g, gn, alpha, lower, upper):
     direction = gn - cauchy
     stride, faces, limits = _bound_stride(cauchy, direction, lower, upper)
     return torch.where(faces, limits, cauchy + stride * direction).clamp(lower, upper)
-
-
-@dataclass
-class _Trial:
-    """The last point that the projected line search of the bounded ellipsoid evaluated.
-
-    The point, its step on the solve side, whether a bound cut it, the model's predicted decrease, and what the
-    evaluation gave (the model is ``None`` for a value-only one).
-    """
-
-    x: torch.Tensor
-    s: torch.Tensor
-    clipped: bool
-    pred: float
-    f: torch.Tensor
-    aux: object
-    model: LocalQuadraticModel | None
 
 
 def _traditional_step(gs, gns, alpha, radius):
@@ -296,7 +250,7 @@ def dogleg(
     with ``bounds - x``. Fixed coordinates, and coordinates on a bound whose gradient
     points out of the box, are pinned: their rows of ``H`` and entries of ``g`` are zeroed
     (with a diagonal entry), so the linear solver sees ``H`` at full size and layout.
-    _Trial points can land exactly on a bound. This
+    Trial points can land exactly on a bound. This
     mode accepts a trial only if its loss strictly decreases; when that loss came from
     ``value_fun``, the system evaluated at the accepted point may give a loss up to the
     rounding noise, ``8 * eps * |loss|``, above the previous one (another code path), the
@@ -529,76 +483,9 @@ def dogleg(
         """``t`` on the solve device in the solve dtype, where the box-mode step and its bounds are computed."""
         return transfer(t, solve_device, solve_dtype)
 
-    def project(a, path_x, faces=None):
-        """The trial point ``P(x + a s)``, its step on the solve side, and whether a bound cut it.
-
-        ``faces`` are the coordinates that ``a`` takes exactly to a bound: rounding is not to leave them a hair inside,
-        where they would not be pinned at the next iteration.
-        """
-        assert limits is not None and box_state is not None  # the bounded ellipsoid has both
-        lb, ub = limits
-        scale = None if coord_scale is None else transfer(coord_scale, x.device, x.dtype)
-        unclamped = x + a * (path_x if scale is None else scale * path_x)
-        x_a = step_in_box(x, a * path_x, lb, ub, scale)
-        clipped = not torch.equal(x_a, unclamped)
-        if faces is not None:
-            x_a = torch.where(faces, torch.where(path_x > 0, ub, lb), x_a)
-        return x_a, to_tangent(host(x_a) - box_state[0]), clipped
-
-    def first_bound(path):
-        """The step along ``path`` to the first bound that it meets, and the coordinates that reach it there.
-
-        Coordinates already on a bound that the path points out of do not count: they stay clipped at every step.
-        """
-        assert box_state is not None  # the bounded ellipsoid has it
-        _, lower, upper = box_state  # the gaps to the bounds: the step from 0
-        stride, faces = step_to_bound(torch.zeros_like(path), path, lower, upper, skip_zero_gaps=True)
-        return stride, faces.to(x.device)
-
-    def projected_search(
-        trial: _Trial, f_first: float, path_x: torch.Tensor, slope: float, to_bound: float, faces: torch.Tensor | None
-    ) -> tuple[float, float]:
-        """Ceres's projected Armijo line search along ``a -> P(x + a s)``, from the trial at ``a = 1`` in ``trial``.
-
-        Every point after the first is only compared, so it is a value evaluation. ``trial`` is updated to the last
-        point evaluated; returns its step ``a`` and loss.
-        """
-
-        def next_step(a: float, fa: float) -> float:
-            # After a trial that a bound cut, the step that stops at the first bound along s: its point is not
-            # projected, so it keeps the direction of the dog-leg step, and the next iteration pins the bound if the
-            # gradient points out of the box there. Ceres backtracks along the projected path alone, which from near
-            # a bound creeps towards it: a tiny unprojected step at every iteration (MGH 18 with bounds).
-            return to_bound if 0 < to_bound < a else ceres_step(a, f_val, slope, fa)
-
-        def evaluate(a: float) -> float | None:
-            x_a, s_a, clipped_a = project(a, path_x, faces if a == to_bound else None)
-            pred_a = predicted_decrease(mc.g, mc.matvec, s_a)
-            # Nothing left to measure: a change that the model puts below the rounding noise of the loss, or a point
-            # that rounding does not tell apart from the last one or from x.
-            if abs(pred_a) <= rounding_noise(f_val, f.dtype) or torch.equal(x_a, trial.x) or torch.equal(x_a, x):
-                return None
-            trial.x, trial.s, trial.clipped, trial.pred = x_a, s_a, clipped_a, pred_a
-            trial.f, trial.aux, trial.model = eval_trial(x_a)
-            return trial.f.item()
-
-        # Ceres's max_num_line_search_step_size_iterations counts every evaluation, the trial at a = 1 included.
-        a, fa, _ = backtrack(
-            1.0, f_first, lambda f, a: armijo(f, a, slope), next_step, evaluate, max_line_search_iter - 1
-        )
-        return a, fa
-
-    def to_tangent(v):
-        """A step of ``x``, on the solve side, in the coordinates of ``g`` and ``H`` (divided by ``x_scale``)."""
-        return v if coord_scale is None else v / coord_scale
-
-    def to_ambient(v):
-        """A step in the coordinates of ``g`` and ``H`` as a change of ``x``, on the solve side."""
-        return v if coord_scale is None else v * coord_scale
-
     def armijo(f_new, a, slope):
         """Ceres's sufficient decrease along the projected path, and a strict decrease, which rounding can hide."""
-        return math.isfinite(f_new) and f_new < f_val and f_new <= f_val + CERES_SUFFICIENT_DECREASE * a * slope
+        return ceres_armijo(f_new, f_val, a, slope)
 
     def predicted_decrease(gc, product, d):
         return -(torch.dot(gc, d) + 0.5 * torch.dot(d, product(d))).item()
@@ -645,7 +532,7 @@ def dogleg(
             self.mc = mc  # the unpinned model: its products are those of hess_scaled
             product = mc.matvec  # through the cached CSR copy of H
             if free is not None:  # box mode: the active and fixed coordinates do not move
-                Hc, gc, pinned_diag = _pin(Hc, gc, free, mc.diag())
+                Hc, gc, pinned_diag = pin_coordinates(Hc, gc, free, mc.diag())
                 mc = LocalQuadraticModel(mc.loss, gc, Hc, mc.aux)
                 # The pinned H is used for two products only: not worth a CSR copy of its own for each linearisation.
                 product = lambda v: matvec(Hc, v)  # noqa: E731
@@ -693,7 +580,7 @@ def dogleg(
             """The Gauss-Newton step if its ridge is light enough to estimate the distance to the minimiser."""
             return self.gn if self.mu_used <= MAX_DISTANCE_MU else None
 
-        def box_distance_step(self, state):
+        def box_distance_step(self, state: Box | None):
             """The Gauss-Newton step projected onto the bounds: the distance estimate of the rectangular region.
 
             Not the dog-leg path: it stops at the first face that it meets, so from just inside a bound it is as short
@@ -702,14 +589,14 @@ def dogleg(
             d = self.distance_step()
             if d is None:
                 return None
-            _, lower, upper = state
-            return torch.minimum(torch.maximum(d, lower), upper)
+            assert state is not None  # set with each new model when bounded
+            return state.cut(d)
 
         def hess_scaled(self, v):
             return self.mc.matvec(v / self.scale) / self.scale
 
         def step(self, radius):
-            """_Trial step in ``x`` coordinates and its norm in scaled coordinates."""
+            """Trial step in ``x`` coordinates and its norm in scaled coordinates."""
             ss = None
             if dogleg_type == "subspace" and self.gns is not None:
                 if self.gns.norm().item() <= radius:
@@ -739,10 +626,7 @@ def dogleg(
     radius = min(initial_radius, max_radius)
     new_model, rejections = True, 0
     model: Model | None = None
-    box_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-    # With bounds and x_scale, the scale of each coordinate of the current model, on the solve side: the bounds are on
-    # x, and its gaps to them, the step and the projected gradient are measured in the scaled coordinates.
-    coord_scale: torch.Tensor | None = None
+    box_state: Box | None = None  # with bounds, the bounds as the current model sees them
     gn_unmoved: bool | None = None
     # Whether the first trial from a linearisation evaluates the full system: a bet that it is accepted.
     full_first = first_trial != "value"
@@ -760,17 +644,10 @@ def dogleg(
                 g_max = gc.abs().max().item()
             else:
                 assert limits is not None  # set whenever bounded is
-                lb, ub = limits
-                point, lower, upper = host(x), host(lb), host(ub)
-                if manifold is not None:  # x_scale: the gaps and the gradient in the scaled coordinates
-                    coord_scale = coordinate_scale(manifold, x, gc)
-                    g_max = projected_gradient_norm(point / coord_scale, gc, lower / coord_scale, upper / coord_scale)
-                else:
-                    g_max = projected_gradient_norm(point, gc, lower, upper)
-                box_state = point, to_tangent(lower - point), to_tangent(upper - point)
-                active = (lower == upper) | ((point == lower) & (gc > 0)) | ((point == upper) & (gc < 0))
-                if bool(active.any()):
-                    free = ~active
+                # The gaps to the bounds, the projected gradient and the active set: fixed coordinates, and those on a
+                # bound with the gradient pointing out of the box, are pinned (with x_scale, in the scaled coordinates).
+                box_state = Box(x, limits, gc, manifold, solve_device, solve_dtype)
+                g_max, free = box_state.g_max, box_state.free
             if g_max == 0:
                 return result(it, True, "projected gradient is zero" if bounded else "gradient is zero")
             if gradient_small(gtol, g_max):
@@ -782,8 +659,7 @@ def dogleg(
                 # solve again, so that the step stays in the face (one more linear solve, no evaluation). Without
                 # this, MGH 18 with bounds took over 500 iterations of tiny steps along its three active bounds.
                 assert box_state is not None  # set with each new model when bounded
-                _, lower, upper = box_state
-                blocked = ((lower == 0) & (model.gn < 0)) | ((upper == 0) & (model.gn > 0))
+                blocked = box_state.blocked(model.gn)
                 if bool(blocked.any()):
                     free = ~blocked if free is None else free & ~blocked
                     model = Model(mc, free)
@@ -801,19 +677,20 @@ def dogleg(
             if not slope < 0:  # an indefinite H can predict a decrease uphill; the line search needs to go down
                 path, step_norm = model.steepest_step(radius)
                 slope = torch.dot(mc.g, path).item()
+            assert box_state is not None  # set with each new model when bounded
             path_x = transfer(path, x.device, x.dtype)  # in the scaled coordinates with x_scale
-            to_bound, faces = first_bound(path)
-            x_new, s, clipped = project(1.0, path_x)
+            to_bound, faces = box_state.first_bound(path)
+            x_new, s, clipped = box_state.trial(1.0, path_x)
         else:
             assert limits is not None and box_state is not None  # box_state is set with each new model
             lb, ub = limits
-            point, lower_step, upper_step = box_state
+            lower_step, upper_step = box_state.lower, box_state.upper
             s, step_norm = model.box_step(radius, lower_step, upper_step)
-            x_new = (x + transfer(to_ambient(s), x.device, x.dtype)).clamp(lb, ub)
+            x_new = (x + transfer(box_state.to_ambient(s), x.device, x.dtype)).clamp(lb, ub)
             # Subtracting and adding back can round off the endpoint; retain exact active bounds.
             x_new = torch.where((s == lower_step).to(x.device), lb, x_new)
             x_new = torch.where((s == upper_step).to(x.device), ub, x_new)
-            s = to_tangent(host(x_new) - point)
+            s = box_state.to_tangent(host(x_new) - box_state.point)
         pred = predicted_decrease(mc.g, mc.matvec, s)
         moved = not torch.equal(x_new, x)
         if not moved:  # nothing to evaluate: a step that does not change x is never accepted
@@ -832,9 +709,22 @@ def dogleg(
         # cut says that the model was too optimistic at this radius.
         pred_path = predicted_decrease(mc.g, mc.matvec, path) if projected else pred
         if projected and max_line_search_iter > 0 and moved:
-            assert path_x is not None  # set above whenever projected is
-            trial = _Trial(x_new, s, clipped, pred, f_new, aux_new, mc_new)
-            a, fn = projected_search(trial, fn, path_x, slope, to_bound, faces)
+            assert path_x is not None and box_state is not None  # set above whenever projected is
+            # Ceres's projected Armijo search from the trial above (a = 1): every further point is a value evaluation.
+            trial = ProjectedTrial(x_new, s, clipped, pred, f_new, aux_new, mc_new)
+            a, fn = projected_search(
+                trial,
+                box_state,
+                f_val,
+                rounding_noise(f_val, f.dtype),
+                slope,
+                path_x,
+                to_bound,
+                faces,
+                lambda s_, mc=mc: predicted_decrease(mc.g, mc.matvec, s_),
+                eval_trial,
+                max_line_search_iter,
+            )
             x_new, s, clipped, pred, f_new, aux_new, mc_new = (
                 trial.x,
                 trial.s,
@@ -929,7 +819,8 @@ def dogleg(
                 assert limits is not None
                 full_step = model.box_distance_step(box_state)
                 if full_step is not None:
-                    full_point = (x + transfer(to_ambient(full_step), x.device, x.dtype)).clamp(*limits)
+                    assert box_state is not None  # set with each new model when bounded
+                    full_point = (x + transfer(box_state.to_ambient(full_step), x.device, x.dtype)).clamp(*limits)
                     full_pred = predicted_decrease(mc.g, mc.matvec, full_step)
                     if unmoved(manifold, x, full_point) or below_noise(abs(full_pred), fn, f_val, f.dtype):
                         return result(it + 1, True, "feasible dogleg step below working precision")

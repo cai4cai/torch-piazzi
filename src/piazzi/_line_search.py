@@ -29,10 +29,15 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from ._common import detach_tree, host_scalars, rounding_noise, unmoved, within
+
+if TYPE_CHECKING:
+    from ._bounds import Box
 
 __all__: list[str] = []  # private module; nothing exported directly
 
@@ -143,6 +148,100 @@ def ceres_step(t: float, f0: float, slope: float, f_t: float) -> float:
     if not math.isfinite(f_t):
         return 0.5 * t
     return quadratic_step(t, f_t, f0, slope, (CERES_MAX_CONTRACTION, CERES_MIN_CONTRACTION))
+
+
+def ceres_armijo(f: float, f0: float, t: float, slope: float) -> bool:
+    """Ceres's sufficient decrease at step ``t`` along a path from a loss ``f0`` with ``slope``, and a strict decrease.
+
+    ``f <= f0 + 1e-4 t slope`` and ``f < f0``, which rounding can hide when ``t slope`` is below an ulp of ``f0``; a
+    non-finite ``f`` never passes.
+    """
+    return math.isfinite(f) and f < f0 and f <= f0 + CERES_SUFFICIENT_DECREASE * t * slope
+
+
+def projected_armijo_search(
+    f0: float,
+    slope: float,
+    f_first: float,
+    to_bound: float,
+    evaluate: Callable[[float], float | None],
+    max_evaluations: int,
+) -> tuple[float, float]:
+    """Ceres's projected Armijo line search along ``a -> P(x + a s)``, from a first trial at ``a = 1``.
+
+    The projected search of :func:`piazzi.dogleg` and :func:`piazzi.gauss_newton` with bounds. The test is
+    :func:`ceres_armijo` with the slope ``g^T s`` of the unprojected step, as in Ceres; the next step is
+    :func:`ceres_step`, except after a trial that a bound cut (``a > to_bound``, the step to the first bound along
+    ``s``): then it is ``to_bound``, whose point is not projected, so that it keeps the direction of ``s`` and the next
+    point can pin that bound. Ceres backtracks along the projected path alone, which from near a bound creeps towards
+    it in tiny steps (MGH 18 with bounds). ``evaluate(a)`` returns the loss at ``a``, or ``None`` to stop without
+    evaluating; ``max_evaluations`` counts the first trial (Ceres's ``max_num_line_search_step_size_iterations``).
+
+    Returns:
+        tuple: ``(a, f_a)``, the step and loss of the last trial evaluated.
+    """
+
+    def next_step(a: float, f_a: float) -> float:
+        return to_bound if 0 < to_bound < a else ceres_step(a, f0, slope, f_a)
+
+    a, f_a, _ = backtrack(
+        1.0, f_first, lambda f, a: ceres_armijo(f, f0, a, slope), next_step, evaluate, max_evaluations - 1
+    )
+    return a, f_a
+
+
+@dataclass
+class ProjectedTrial:
+    """The last point that a projected search evaluated.
+
+    The point, its step in the coordinates of ``g``, whether a bound cut it, the model's predicted decrease, and its
+    loss, ``aux`` and model (``None`` for a value-only evaluation).
+    """
+
+    x: torch.Tensor
+    s: torch.Tensor
+    clipped: bool
+    pred: float
+    f: torch.Tensor
+    aux: Any
+    model: Any
+
+
+def projected_search(
+    trial: ProjectedTrial,
+    box: Box,
+    f0: float,
+    noise: float,
+    slope: float,
+    step_x: torch.Tensor,
+    to_bound: float,
+    faces: torch.Tensor | None,
+    predict: Callable[[torch.Tensor], float],
+    evaluate_point: Callable[[torch.Tensor], tuple[torch.Tensor, Any, Any]],
+    max_evaluations: int,
+) -> tuple[float, float]:
+    """:func:`projected_armijo_search` along ``a -> P(x + a s)``, from the first trial in ``trial``.
+
+    The projected search of :func:`piazzi.dogleg` and of Levenberg-Marquardt in :func:`piazzi.gauss_newton` with
+    bounds. Each point after the first is :meth:`Box.trial <piazzi._bounds.Box.trial>`, evaluated by
+    ``evaluate_point`` (a value-only evaluation where the solver has one), unless the model puts its change of the
+    loss (``predict`` of its step) within ``noise`` or rounding does not tell it apart from the last point or from
+    ``x``: the search then stops without evaluating. ``trial`` is updated to the last point evaluated.
+
+    Returns:
+        tuple: ``(a, f_a)``, the step and loss of the last trial evaluated.
+    """
+
+    def evaluate(a: float) -> float | None:
+        x_a, s_a, clipped_a = box.trial(a, step_x, faces if a == to_bound else None)
+        pred_a = predict(s_a)
+        if abs(pred_a) <= noise or torch.equal(x_a, trial.x) or torch.equal(x_a, box.x):
+            return None
+        trial.x, trial.s, trial.clipped, trial.pred = x_a, s_a, clipped_a, pred_a
+        trial.f, trial.aux, trial.model = evaluate_point(x_a)
+        return trial.f.item()
+
+    return projected_armijo_search(f0, slope, trial.f.item(), to_bound, evaluate, max_evaluations)
 
 
 def backtrack(

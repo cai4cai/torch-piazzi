@@ -1,5 +1,5 @@
-"""Bound-constrained tests ported from Ceres Solver, run on :func:`piazzi.trf`, :func:`piazzi.dogleg` and bounded
-:func:`piazzi.lbfgs`.
+"""Bound-constrained tests ported from Ceres Solver, run on :func:`piazzi.trf`, :func:`piazzi.gauss_newton` (``lm``
+and ``gn``), :func:`piazzi.dogleg` and bounded :func:`piazzi.lbfgs`.
 
 Sources (ceres-solver, master; the licence is in ``piazzi/benchmark/_mgh.py``):
 
@@ -14,10 +14,14 @@ Sources (ceres-solver, master; the licence is in ``piazzi/benchmark/_mgh.py``):
 Differences from Ceres:
 
 - Ceres projects a starting point outside the bounds onto them. :func:`piazzi.lbfgs` does too, but
-  :func:`piazzi.trf` and :func:`piazzi.dogleg` raise (as SciPy's do), so the starting points are projected here.
-- Ceres runs these with its default Levenberg-Marquardt strategy; the ``dogleg-*`` solvers run its dog-leg strategy
-  in the ellipsoid, with the projected line search that Ceres adds for bounds (traditional and subspace, identity
-  and Jacobi scaling, ``damping="marquardt"``).
+  :func:`piazzi.trf`, :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg` raise (as SciPy's do), so the
+  starting points are projected here.
+- Ceres runs these with its default Levenberg-Marquardt strategy and the projected line search that it adds for
+  bounds, which ``lm`` and ``lm-marquardt`` follow (identity and Jacobi damping); ``gn`` runs piazzi's Gauss-Newton
+  with its halving search along the projected path (Ceres has no Gauss-Newton strategy); the ``dogleg-*`` solvers
+  run Ceres's dog-leg strategy in the ellipsoid, with the same line search (traditional and subspace, identity and
+  Jacobi scaling). Ceres's steps have no cap: ``lm`` and ``gn`` run with ``max_step=1e7`` rather than piazzi's
+  default of 1, which Brown badly scaled (steps of ``1e6``) cannot be solved with.
 - Ceres's line-search minimiser (its L-BFGS) rejects bounds (``line_search_preprocessor_test.cc``,
   ``ParameterBlockHasBounds``); piazzi's bounded L-BFGS is L-BFGS-B, so that test is not ported.
 - The residual of the objective in :func:`piazzi.lbfgs` is ``0.5 * |r|^2``, as in Ceres (the problems' optima
@@ -34,7 +38,23 @@ import torch
 import piazzi
 import piazzi.benchmark
 
-SOLVERS = ["trf-exact", "trf-subspace", "dogleg-traditional", "dogleg-subspace", "dogleg-marquardt", "lbfgs"]
+SOLVERS = [
+    "trf-exact",
+    "trf-subspace",
+    "lm",
+    "lm-marquardt",
+    "gn",
+    "dogleg-traditional",
+    "dogleg-subspace",
+    "dogleg-marquardt",
+    "lbfgs",
+]
+# Levenberg-Marquardt (Ceres's default strategy, which is what Ceres's own runs of these problems use) and Gauss-Newton.
+GAUSS_NEWTON = {
+    "lm": {"method": "lm"},
+    "lm-marquardt": {"method": "lm", "damping": "marquardt"},
+    "gn": {"method": "gn"},
+}
 DOGLEG = {
     "dogleg-traditional": {},
     "dogleg-subspace": {"dogleg_type": "subspace"},
@@ -54,6 +74,10 @@ def solve(solver, fun, x0, bounds):
             xtol=1e-9,  # relative: an absolute step_tol is out of reach at |x| ~ 1e6 (Brown badly scaled)
             max_step=1e7,
         )
+    if solver in GAUSS_NEWTON:
+        # max_step: the badly scaled problems need steps of 1e6 (Brown badly scaled), as for L-BFGS-B below.
+        options = {"max_iter": 1000, "step_tol": 1e-10, "max_step": 1e7}
+        return piazzi.least_squares(fun, x0, bounds=bounds, **options, **GAUSS_NEWTON[solver])
     if solver in DOGLEG:
         return piazzi.least_squares(
             fun, x0, method="dogleg", bounds=bounds, max_iter=1000, step_tol=1e-10, **DOGLEG[solver]
@@ -73,12 +97,19 @@ GULF_FLAT = (
     "Gulf with Jacobi scaling: the first step reaches the flat corner x1 = 1e-16, x2 = 0, where the loss is constant"
     " (the projected gradient is zero)"
 )
+GN_BADLY_SCALED = (
+    "Gauss-Newton's halving search on a badly scaled problem (Powell's from x0, Brown's): it fails without bounds too"
+)
 XFAIL = {
     ("trf-exact", "mgh.pb11", 2): GULF,
     ("trf-subspace", "mgh.pb11", 2): GULF,
     **{(solver, "mgh.pb11", 2): GULF for solver in DOGLEG},
     **{(s, "mgh.pb14", trial): DOGLEG_WOOD for s in ("dogleg-traditional", "dogleg-subspace") for trial in (0, 1, 2)},
     ("dogleg-marquardt", "mgh.pb11", 0): GULF_FLAT,
+    **{(solver, "mgh.pb11", 2): GULF for solver in GAUSS_NEWTON},
+    ("lm-marquardt", "mgh.pb11", 0): GULF_FLAT,
+    ("gn", "mgh.pb3", 0): GN_BADLY_SCALED,
+    **{("gn", "mgh.pb4", trial): GN_BADLY_SCALED for trial in (0, 1, 2)},
     ("lbfgs", "mgh.pb11", 1): GULF,
     ("lbfgs", "mgh.pb11", 2): GULF,
     ("lbfgs", "mgh.pb3", 0): POWELL,

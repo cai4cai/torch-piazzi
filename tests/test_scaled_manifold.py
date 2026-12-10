@@ -467,6 +467,9 @@ def test_gtol_is_measured_in_the_scaled_coordinates():
 
 ROSEN_BOUNDS = (torch.tensor([-math.inf, -math.inf], dtype=D), torch.tensor([math.inf, 0.5], dtype=D))
 BOUNDED = {
+    "lm": {"method": "lm"},
+    "lm-no-line-search": {"method": "lm", "max_line_search_iter": 0},
+    "gn": {"method": "gn"},
     "dogleg": {"method": "dogleg"},
     "dogleg-subspace": {"method": "dogleg", "dogleg_type": "subspace"},
     "dogleg-no-line-search": {"method": "dogleg", "max_line_search_iter": 0},
@@ -523,15 +526,15 @@ def test_x_scale_with_bounds_keeps_iterates_in_the_box(solver):
     assert all(bool((x[1] <= 0.5).all()) for x in seen)
 
 
-@pytest.mark.parametrize("region", ["ellipsoid", "box"])
-def test_jac_scale_with_bounds_makes_the_run_independent_of_the_units(region):
+@pytest.mark.parametrize("solver", ["lm", "gn", "dogleg", "dogleg-box"])
+def test_jac_scale_with_bounds_makes_the_run_independent_of_the_units(solver):
     """As without bounds: with x = unit * p and the bounds in the same units, the run takes the same steps."""
     runs = []
     for unit in (torch.ones(2, dtype=D), torch.tensor([1e4, 1e-3], dtype=D)):
         start = torch.tensor([1.0, 1.0], dtype=D) / unit
         bounds = (torch.tensor([0.0, 0.0], dtype=D) / unit, torch.tensor([10.0, 1.5], dtype=D) / unit)
         res = piazzi.least_squares(
-            lambda p, u=unit: exponential(p, u), start, method="dogleg", region=region, bounds=bounds, x_scale="jac"
+            lambda p, u=unit: exponential(p, u), start, bounds=bounds, x_scale="jac", **BOUNDED[solver]
         )
         assert res.converged, res.message
         runs.append((res.x * unit, res.n_iter, res.n_system, res.n_fun))

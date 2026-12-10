@@ -278,9 +278,7 @@ def _dispatch(
         return trf(system, x0, bounds=bounds, has_aux=has_aux, manifold=manifold, **kwargs)
     if method == "dogleg":
         return dogleg(system, x0, has_aux=has_aux, manifold=manifold, bounds=bounds, **kwargs)
-    if bounds is not None:
-        raise ValueError(f"bounds need method='trf' or method='dogleg', got method={method!r}")
-    return gauss_newton(system, x0, method=method, has_aux=has_aux, manifold=manifold, **kwargs)
+    return gauss_newton(system, x0, method=method, has_aux=has_aux, manifold=manifold, bounds=bounds, **kwargs)
 
 
 def least_squares_system(
@@ -325,7 +323,7 @@ def least_squares_system(
             SciPy's scaling by the column norms of ``J``, as in :func:`piazzi.least_squares`, taken from the
             model's ``J`` or ``diag(H)`` (a matrix-free model needs ``diag=``). Not supported by ``method="trf"``;
             with ``bounds`` (``method="dogleg"``), as in :func:`piazzi.least_squares`. Default: ``None``
-        bounds (tuple, optional): ``(lb, ub)`` for ``method="trf"`` or ``method="dogleg"``.
+        bounds (tuple, optional): ``(lb, ub)``, for every method.
             See :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
         value_fun (Callable, optional): ``value_fun(x) -> loss``, the loss alone, which the solvers use for the
             trial points that they only need to compare (a rejected trial of Levenberg-Marquardt, a line-search
@@ -441,7 +439,8 @@ def least_squares(
             are, and the run takes the steps of the problem in ``y`` with the bounds divided by ``x_scale``.
             Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, each a float or a tensor of the shape of ``x0``
-            (``-inf`` / ``inf`` for none), for ``method="trf"`` or ``method="dogleg"`` (either ``region``);
+            (``-inf`` / ``inf`` for none), for every method (``"lm"``, ``"gn"``, ``"dogleg"`` in either ``region``,
+            ``"trf"``);
             see :func:`piazzi.trf` and :func:`piazzi.dogleg`. Default: ``None``
         jac (Callable, optional): ``jac(x) -> J``, the Jacobian of ``fun`` at ``x`` of shape ``(m, n)``, in place of
             autodiff, as in :func:`scipy.optimize.least_squares` (with a ``manifold``, in tangent coordinates, see

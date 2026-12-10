@@ -133,9 +133,11 @@ def test_tolerances(device, dtype, placement, method, kwargs, message):
 
 @device_dtype
 @placement
-@pytest.mark.parametrize("region", ["box", "ellipsoid"])
+@pytest.mark.parametrize(
+    "solver", [{"method": "dogleg", "region": "box"}, {"method": "dogleg"}, {"method": "lm"}, {"method": "gn"}]
+)
 @pytest.mark.parametrize("x_scale", [None, "vector", "jac"])
-def test_dogleg_keeps_active_bounds_exact(device, dtype, placement, region, x_scale):
+def test_projected_bounds_stay_exact(device, dtype, placement, solver, x_scale):
     """With x_scale too: a scale on the device of x, which the solve side reads without a float64 tensor on MPS."""
     x0 = tensor([0.0, 0.0], device, dtype)
     target = tensor([2.0, 1.0], device, dtype)
@@ -143,10 +145,9 @@ def test_dogleg_keeps_active_bounds_exact(device, dtype, placement, region, x_sc
     result = piazzi.least_squares(
         lambda x: x - target,
         x0,
-        method="dogleg",
-        region=region,
         bounds=(-2.0, 1.0),
         x_scale=scale,
+        **solver,
         **solve_options(placement, device, dtype),
     )
     assert result.converged, result.message

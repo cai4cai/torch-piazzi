@@ -109,8 +109,8 @@ def test_a_system_with_aux_and_a_model_with_aux():
 def test_options_that_do_not_fit_the_method_are_refused():
     fun, _, x0 = exp_problem()
     system = piazzi.residual_model(fun)
-    with pytest.raises(ValueError, match="bounds need method='trf'"):
-        piazzi.least_squares_system(system, x0, method="lm", bounds=(0.0, 5.0))
+    with pytest.raises(ValueError, match="bounds need a linear solver on the normal equations"):
+        piazzi.least_squares_system(system, x0, method="lm", bounds=(0.0, 5.0), linear_solver="qr")
     with pytest.raises(ValueError, match="x_scale is not supported by method='trf'"):
         piazzi.least_squares_system(system, x0, method="trf", x_scale=2.0)
     with pytest.raises(ValueError, match="bounds with a manifold"):
