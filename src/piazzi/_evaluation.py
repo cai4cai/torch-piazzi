@@ -21,7 +21,8 @@ class SystemEvaluator:
     model of the current point while it evaluates trial points. :meth:`trial` evaluates a point that is only compared:
     with a ``value_fun``, the loss alone (an ``n_fun`` evaluation, no model); without one, the full system, whose
     model the solver keeps if it accepts the trial, rather than evaluating the system a second time at the same point.
-    Every user function gets its own copy of the point.
+    Every user function gets its own copy of the point, and every evaluation is recorded in the report
+    (:meth:`RunReport.record`).
     """
 
     def __init__(
@@ -38,6 +39,7 @@ class SystemEvaluator:
     ):
         self._system = system
         self._value_fun = value_fun
+        self._report = report
         self._shape = report.shape
         self._counts = report.counts
         self._has_aux = has_aux
@@ -61,6 +63,7 @@ class SystemEvaluator:
         if self._normal:
             m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
         model = m._to(self._solve_device, self._solve_dtype, copy=not isinstance(out, LocalQuadraticModel))
+        self._report.record(xv, m.loss)
         return m.loss, m.aux, model
 
     def trial(self, xv: torch.Tensor) -> tuple[torch.Tensor, Any, LocalQuadraticModel | None]:
@@ -72,4 +75,5 @@ class SystemEvaluator:
         if isinstance(loss, tuple):  # a value_fun that also returns aux
             loss = loss[0]
         self._counts.n_fun += 1
+        self._report.record(xv, loss)
         return loss.detach(), None, None

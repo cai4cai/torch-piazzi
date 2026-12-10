@@ -239,6 +239,7 @@ def hzcg(
             loss, output = split_aux(fun(point), has_aux)
             (grad,) = torch.autograd.grad(loss, var)
         run.counts.n_fun_grad += 1
+        run.record(base, loss)
         loss, output = loss.detach().clone(), detach_tree(output, clone=True)
         grad = grad.detach().reshape(-1).clone()
         cache.append((key, loss, output, grad))

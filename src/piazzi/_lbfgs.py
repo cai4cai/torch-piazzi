@@ -228,6 +228,7 @@ def quasi_newton(
             loss, aux = split_aux(fun(xg), has_aux)
             (grad,) = torch.autograd.grad(loss, var)
         counts.n_fun_grad += 1
+        run.record(xv, loss)
         return loss.detach(), detach_tree(aux, clone=True), grad.detach().reshape(-1)
 
     def eval_trial(xv):
@@ -235,6 +236,7 @@ def quasi_newton(
         with torch.enable_grad():
             var, xg = leaf(xv)
             loss, aux = split_aux(fun(xg), has_aux)
+        run.record(xv, loss)
         return loss.detach(), detach_tree(aux, clone=True), (loss, var)
 
     def accept(pending):
@@ -254,6 +256,7 @@ def quasi_newton(
         if isinstance(loss, tuple):  # value_fun=fun with has_aux: drop the aux
             loss = loss[0]
         counts.n_fun += 1
+        run.record(xv, loss)
         return loss.detach()
 
     tracker: NonmonotoneTracker | None = None

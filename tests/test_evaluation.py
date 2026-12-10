@@ -1,5 +1,7 @@
 """The evaluation and reporting shared by the least-squares solvers (``_evaluation.py``, ``_results.py``)."""
 
+import math
+
 import pytest
 import torch
 
@@ -92,3 +94,77 @@ def test_scalar_minimisers_give_their_own_copy(solver):
     torch.testing.assert_close(clobbered.x, clean.x, rtol=0, atol=0)
     torch.testing.assert_close(clobbered.aux["x"], clean.aux["x"], rtol=0, atol=0)
     assert (clobbered.n_iter, clobbered.n_fun_grad, clobbered.n_fun) == (clean.n_iter, clean.n_fun_grad, clean.n_fun)
+
+
+def logged(fun):
+    """``(fun, log)``: ``fun`` that also logs each point and loss it computes."""
+    log = []
+
+    def wrapped(x):
+        out = fun(x)
+        loss = out[0] if isinstance(out, tuple) else out
+        log.append((x.detach().clone(), float(loss.detach())))
+        return out
+
+    return wrapped, log
+
+
+def lowest_of(log):
+    """The lowest finite loss in ``log``."""
+    return min(f for _, f in log if math.isfinite(f))
+
+
+@pytest.mark.parametrize("solver", ["lm", "gn", "dogleg", "trf", "lbfgs", "hzcg"])
+def test_recorded_best_is_the_lowest_loss_evaluated(solver):
+    """``recorded_best_x`` and ``recorded_best_fun`` are the lowest finite loss of every evaluation (full ones,
+    value-only ones, rejected trials), the earliest on ties."""
+    x0 = torch.tensor([-1.2, 1.0], dtype=D)
+    if solver in ("lbfgs", "hzcg"):
+        fun, log = logged(rosenbrock_loss)
+        options = {}
+        if solver == "lbfgs":
+            options["value_fun"], log_value = logged(rosenbrock_loss)
+        res = getattr(piazzi, solver)(fun, x0, max_iter=200, **options)
+        if solver == "lbfgs":
+            log = log + log_value
+    else:
+        model = piazzi.residual_model(rosenbrock)
+
+        def full(x):
+            out = model(x)
+            return out.loss, out
+
+        system, log = logged(lambda x: full(x))
+        value, log_value = logged(rosenbrock_loss)
+        res = SOLVERS[solver](lambda x: system(x)[1], x0, value_fun=value)
+        log = log + log_value
+    f_best = lowest_of(log)  # every evaluation, value-only ones included
+    assert res.recorded_best_fun is not None and res.recorded_best_x is not None
+    assert res.recorded_best_fun.item() == f_best <= res.fun.item()
+    assert res.recorded_best_x.shape == x0.shape
+    assert any(torch.equal(res.recorded_best_x, x) for x, f in log if f == f_best)
+
+
+@pytest.mark.parametrize("method", ["gn", "lm", "dogleg", "trf"])
+def test_recorded_best_keeps_a_point_below_a_rise_within_rounding_noise(method):
+    """Issue #99: each method accepts a rise of the cost within rounding noise and returns a cost five ulps above the
+    start. The run is unchanged, and the start, the lowest cost evaluated, is recorded."""
+
+    def residual(x):
+        return torch.cat((1 + x.square(), 0.5 * x + 1.2e-8))
+
+    x0 = torch.zeros(1, dtype=D)
+    initial = 0.5 * residual(x0).square().sum()
+    res = piazzi.least_squares(residual, x0, method=method)
+    assert res.converged and res.fun.item() > initial.item()
+    assert res.recorded_best_fun is not None and res.recorded_best_x is not None
+    assert res.recorded_best_fun.item() == initial.item()
+    torch.testing.assert_close(res.recorded_best_x, x0, rtol=0, atol=0)
+
+
+def test_recorded_best_of_a_torch_optimizer_is_its_result():
+    """A torch.optim method already returns the best point it evaluated."""
+    res = piazzi.minimize(rosenbrock_loss, torch.tensor([-1.2, 1.0], dtype=D), torch.optim.Adam, options={"lr": 1e-2})
+    assert res.recorded_best_x is not None and res.recorded_best_fun is not None
+    torch.testing.assert_close(res.recorded_best_x, res.x, rtol=0, atol=0)
+    torch.testing.assert_close(res.recorded_best_fun, res.fun, rtol=0, atol=0)

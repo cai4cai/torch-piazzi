@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -140,6 +141,16 @@ class OptimizeResult:
         n_linear_iter (int): iterations reported by built-in CG, iterative Schur and LSMR,
             including work on rejected trials, distance checks and CG breakdowns (counted by
             the operator products made). Direct solves and custom solvers do not add to this count.
+        recorded_best_x (Tensor): the point with the lowest finite loss that the run evaluated, shaped like
+            ``x0``: a record, which the run neither returns as ``x`` nor checks for convergence. Any
+            evaluation counts, a rejected trial or a value-only one included (whose loss comes from
+            ``value_fun``, which may differ from ``fun``'s code path by rounding noise), the earliest on
+            ties. It can lie below ``fun``: a monotone solver accepts a rise of the loss within
+            rounding noise, and rejects a trial whose decrease falls short of its model's prediction.
+            The :class:`torch.optim.Optimizer` methods of :func:`piazzi.minimize` give the best point
+            they evaluated, which is also ``x``. ``None`` for the third-party wrappers, and if no
+            evaluated loss was finite.
+        recorded_best_fun (Tensor): the loss at ``recorded_best_x`` (a scalar tensor), or ``None`` with it.
     """
 
     x: torch.Tensor
@@ -153,6 +164,8 @@ class OptimizeResult:
     message: str = ""
     raw: Any = None
     n_linear_iter: int = 0
+    recorded_best_x: torch.Tensor | None = None
+    recorded_best_fun: torch.Tensor | None = None
 
     def evaluation_cost(self, *, fun: float = 1.0, fun_grad: float = 2.0, system: float | None = None) -> float:
         """Weighted count of the run's evaluations, in units of one value-only evaluation.
@@ -217,6 +230,14 @@ class RunReport:
         self.shape = shape
         self.callback = callback
         self.counts = EvaluationCounts()
+        self.recorded_best: tuple[torch.Tensor, torch.Tensor, float] | None = None  # (x, loss, loss as a float)
+
+    def record(self, x: torch.Tensor, loss: torch.Tensor) -> None:
+        """Note an evaluation: the lowest finite loss so far and its point (copied), the earliest on ties."""
+        loss = loss.detach()  # a loss whose gradient is still to come (lbfgs) is read without its graph
+        value = loss.item()
+        if math.isfinite(value) and (self.recorded_best is None or value < self.recorded_best[2]):
+            self.recorded_best = x.reshape(self.shape).clone(), loss.clone(), value
 
     def notify(
         self,
@@ -263,4 +284,6 @@ class RunReport:
             converged=converged,
             message=message,
             n_linear_iter=counts.n_linear_iter,
+            recorded_best_x=None if self.recorded_best is None else self.recorded_best[0],
+            recorded_best_fun=None if self.recorded_best is None else self.recorded_best[1],
         )

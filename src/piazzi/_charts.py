@@ -58,7 +58,8 @@ class _Chart:
     def result(self, result: OptimizeResult) -> OptimizeResult:
         """The result with ``x`` the point, without evaluating anything (``raw`` keeps the backend's variables)."""
         with torch.no_grad():
-            return replace(result, x=self.point(result.x))
+            best = None if result.recorded_best_x is None else self.point(result.recorded_best_x)
+            return replace(result, x=self.point(result.x), recorded_best_x=best)
 
 
 class ScaledVariables(_Chart):
