@@ -80,6 +80,23 @@ def test_hzcg(device, dtype, line_search):
 
 
 @device_dtype
+@placement
+def test_batched_least_squares(device, dtype, placement):
+    targets = tensor([[2.0, 3.0], [1.0, -4.0]], device, dtype)
+    res = piazzi.least_squares_batched(
+        lambda x, y: x - y,
+        torch.zeros_like(targets),
+        jac=lambda x, y: torch.eye(2, device=x.device, dtype=x.dtype),
+        args=(targets,),
+        **solve_options(placement, device, dtype),
+    )
+    assert_result(res, device, dtype, targets.cpu())
+    assert res.converged.device == targets.device
+    assert res.n_system.device == targets.device
+    assert res.converged.all(), res.message
+
+
+@device_dtype
 @pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
 @pytest.mark.parametrize("scaled", [False, True])
 def test_lbfgs_with_bounds(device, dtype, line_search, scaled):
