@@ -63,9 +63,13 @@ BEST_KNOWN_COSTS = {
     # Ceres Solver's bundle_adjuster reaches 1.803391e+04 from 4.185660e+06, the initial cost here too (the example
     # of Solver::Summary::FullReport() in http://ceres-solver.org/solving_faqs.html, Ceres 2.3).
     "dubrovnik_16": 18033.90348,
-    "dubrovnik_88": 288345.8975,  # after 300 iterations, not converged
+    # Ceres Solver 2.2 Levenberg-Marquardt (SPARSE_SCHUR, 100 iterations, not converged), from the initial guess
+    # (tvercaut/piazzicppoptimbench#5, re-evaluated with piazzi's objective at Ceres' final x).
+    "dubrovnik_88": 277467.5857,
     "ladybug_138": 59386.90873,  # dogleg of tests/bal_benchmark.py (100 iterations, not converged), below LM after 300
-    "venice_52": 247060.1309,  # trf of tests/bal_benchmark.py (100 iterations, not converged), below LM after 300
+    # Ceres Solver 2.2 Levenberg-Marquardt (SPARSE_SCHUR, 100 iterations, not converged), from the initial guess
+    # (tvercaut/piazzicppoptimbench#5, re-evaluated with piazzi's objective at Ceres' final x).
+    "venice_52": 241680.9631,
 }
 
 
