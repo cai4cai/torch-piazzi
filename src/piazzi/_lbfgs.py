@@ -501,7 +501,11 @@ def quasi_newton(
         if used_memory:
             step_small = (step_tol > 0 and s_vec.abs().max().item() < step_tol) or relative_step_small(xtol, x_prev, x)
             near = x_first is not None and within(manifold, x_prev, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
-            if step_small and (step0_small or near):
+            # A short step is not a minimiser by itself: along a curved valley the quasi-Newton step is short
+            # because the stiff direction dominates the curvature estimate, with the gradient far from zero (#151).
+            # Dennis and Schnabel's relative gradient test, at its cube-root-of-eps tolerance, backs it up.
+            rel_gradient = g.abs().max().item() * max(x.abs().max().item(), 1.0) / max(abs(f.item()), 1.0)
+            if step_small and (step0_small or near) and rel_gradient <= eps ** (1 / 3):
                 return mk_result(it + 1, True, "step below step_tol")
             if step_small or ftol > 0:
                 f_start_value, f_value = f_start.item(), f.item()
