@@ -20,7 +20,7 @@ from ._line_search import (
 )
 from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold
 from ._progress import with_progress
-from ._results import Callback, IterationInfo, OptimizeResult
+from ._results import Callback, OptimizeResult, RunReport
 from ._stopping import (
     RESOLUTION_ULPS,
     function_change_small,
@@ -210,7 +210,8 @@ def quasi_newton(
             assert rescales_vectors(manifold)  # plain vectors, maybe scaled: any other manifold was refused above
             scale = coordinate_scale(manifold, x, x.reshape(-1))
             scale_h = transfer(scale, "cpu", torch.float64)
-    counts = {"fg": 0, "f": 0}
+    run = RunReport(shape, callback)
+    counts = run.counts
 
     def leaf(xv):
         # The variable to differentiate with respect to, and the point to pass to fun: x itself,
@@ -226,7 +227,7 @@ def quasi_newton(
             var, xg = leaf(xv)
             loss, aux = split_aux(fun(xg), has_aux)
             (grad,) = torch.autograd.grad(loss, var)
-        counts["fg"] += 1
+        counts.n_fun_grad += 1
         return loss.detach(), detach_tree(aux, clone=True), grad.detach().reshape(-1)
 
     def eval_trial(xv):
@@ -239,20 +240,20 @@ def quasi_newton(
     def accept(pending):
         loss, var = pending
         (grad,) = torch.autograd.grad(loss, var)
-        counts["fg"] += 1
+        counts.n_fun_grad += 1
         return grad.detach().reshape(-1)
 
     def reject(pending):
         if pending is not None:  # a value_fun evaluation was counted when it was made
-            counts["f"] += 1
+            counts.n_fun += 1
 
     def eval_value(xv):
         with torch.no_grad():
             assert value_fun is not None  # only called with a value_fun
-            loss = value_fun(xv.reshape(shape))
+            loss = value_fun(xv.reshape(shape).clone())  # its own copy of the point
         if isinstance(loss, tuple):  # value_fun=fun with has_aux: drop the aux
             loss = loss[0]
-        counts["f"] += 1
+        counts.n_fun += 1
         return loss.detach()
 
     tracker: NonmonotoneTracker | None = None
@@ -265,16 +266,7 @@ def quasi_newton(
         if converged and tracker is not None and not torch.equal(bx, x):
             converged = False
             message = f"{message} at the last iterate, which is not the best accepted point"
-        return OptimizeResult(
-            x=bx.reshape(shape),
-            fun=bf,
-            aux=baux,
-            n_iter=n_iter,
-            n_fun_grad=counts["fg"],
-            n_fun=counts["f"],
-            converged=converged,
-            message=message,
-        )
+        return run.result(bx, bf, baux, n_iter, converged, message)
 
     f, aux, g = eval_full(x)
     if (verdict := start_verdict(f, g.numel())) is not None:
@@ -283,24 +275,7 @@ def quasi_newton(
     tracker = NonmonotoneTracker.create(line_search, gll_memory, zh_eta, x, f, aux)
 
     def notify(it, start, accepted):
-        if callback is None:
-            return False
-        point = x.reshape(shape)
-        if tracker is None:
-            return callback(IterationInfo(it, point, f, start, aux, accepted, counts["fg"], counts["f"]))
-        return callback(
-            IterationInfo(
-                it,
-                point.clone(),
-                f.clone(),
-                start.clone(),
-                detach_tree(aux, clone=True),
-                accepted,
-                counts["fg"],
-                counts["f"],
-                best_fun=tracker.point[1].clone(),
-            )
-        )
+        return run.notify(it, x, f, start, aux, accepted, None if tracker is None else tracker.point[1])
 
     def retract_ls(manifold_, xv, dv):
         # Inside the box, as a step of at most 1 along the L-BFGS-B direction is, up to rounding.

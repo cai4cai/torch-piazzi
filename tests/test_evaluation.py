@@ -53,3 +53,42 @@ def test_user_functions_and_callbacks_get_their_own_copy(solver, bounded):
     assert clean.converged
     torch.testing.assert_close(clobbered.x, clean.x, rtol=0, atol=0)
     assert (clobbered.n_iter, clobbered.n_system, clobbered.n_fun) == (clean.n_iter, clean.n_system, clean.n_fun)
+
+
+def rosenbrock_loss(x):
+    return 0.5 * rosenbrock(x).square().sum()
+
+
+@pytest.mark.parametrize("solver", ["lbfgs", "hzcg"])
+def test_scalar_minimisers_give_their_own_copy(solver):
+    """A value_fun or callback that writes into its argument does not change the run of lbfgs or hzcg.
+
+    lbfgs passed value_fun a view of its point, and, without a non-monotone search, passed the callback its point,
+    loss and aux.
+    """
+
+    def run(clobber):
+        def fun(x):
+            return rosenbrock_loss(x), {"x": x.detach().clone()}
+
+        def value(x):
+            loss = rosenbrock_loss(x)
+            if clobber:
+                x.add_(100.0)
+            return loss
+
+        def callback(info):
+            if clobber:
+                for t in (info.x, info.fun, info.fun_start, info.aux["x"]):
+                    t.add_(100.0)
+
+        options = {"value_fun": value} if solver == "lbfgs" else {}
+        return getattr(piazzi, solver)(
+            fun, torch.tensor([-1.2, 1.0], dtype=D), has_aux=True, callback=callback, max_iter=200, **options
+        )
+
+    clean, clobbered = run(False), run(True)
+    assert clean.converged, clean.message
+    torch.testing.assert_close(clobbered.x, clean.x, rtol=0, atol=0)
+    torch.testing.assert_close(clobbered.aux["x"], clean.aux["x"], rtol=0, atol=0)
+    assert (clobbered.n_iter, clobbered.n_fun_grad, clobbered.n_fun) == (clean.n_iter, clean.n_fun_grad, clean.n_fun)

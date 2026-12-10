@@ -13,7 +13,7 @@ from ._arguments import check_choice, check_tolerances
 from ._line_search import hager_zhang_search, wolfe_search
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
-from ._results import Callback, IterationInfo, OptimizeResult
+from ._results import Callback, OptimizeResult, RunReport
 from ._stopping import function_change_small, gradient_small, relative_step_small, start_verdict, within
 from ._tensors import check_x0, detach_tree, host_scalars, retract, split_aux
 
@@ -219,12 +219,11 @@ def hzcg(
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0, manifold)
     manifold = scaled_manifold(manifold, x_scale)
-    n_fun_grad = 0
+    run = RunReport(shape, callback)
     # At most two search budgets: retain a failed conjugate search through its retry.
     cache: list[tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor]] = []
 
     def evaluate(xv):
-        nonlocal n_fun_grad
         key = xv.detach().cpu()
         for point, loss, output, grad in cache:
             if torch.equal(point, key):
@@ -239,39 +238,17 @@ def hzcg(
                 point = manifold.plus(base, var).reshape(shape)
             loss, output = split_aux(fun(point), has_aux)
             (grad,) = torch.autograd.grad(loss, var)
-        n_fun_grad += 1
+        run.counts.n_fun_grad += 1
         loss, output = loss.detach().clone(), detach_tree(output, clone=True)
         grad = grad.detach().reshape(-1).clone()
         cache.append((key, loss, output, grad))
         return loss, output, grad
 
     def result(n_iter, converged, message):
-        return OptimizeResult(
-            x=x.reshape(shape).clone(),
-            fun=f.clone(),
-            aux=detach_tree(aux, clone=True),
-            n_iter=n_iter,
-            n_fun_grad=n_fun_grad,
-            converged=converged,
-            message=message,
-        )
+        return run.result(x, f, aux, n_iter, converged, message)
 
     def notify(it, f_start, accepted):
-        if callback is None:
-            return False
-        return bool(
-            callback(
-                IterationInfo(
-                    it,
-                    x.reshape(shape).clone(),
-                    f.clone(),
-                    f_start.clone(),
-                    detach_tree(aux, clone=True),
-                    accepted,
-                    n_fun_grad,
-                )
-            )
-        )
+        return run.notify(it, x, f, f_start, aux, accepted)
 
     def stationary(g_max, tolerance, previous=None):
         if g_max == 0:

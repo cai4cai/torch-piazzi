@@ -15,6 +15,8 @@ from typing import Any
 
 import torch
 
+from ._tensors import detach_tree
+
 
 @dataclass
 class IterationInfo:
@@ -187,13 +189,15 @@ class EvaluationCounts:
     """The evaluations of a run so far, by kind.
 
     Attributes:
-        n_system (int): full evaluations of the system (loss, gradient and curvature).
-        n_fun (int): value-only evaluations (of ``value_fun``).
+        n_fun_grad (int): value-and-gradient evaluations.
+        n_fun (int): value-only evaluations.
+        n_system (int): full evaluations of a system (loss, gradient and curvature).
         n_linear_iter (int): iterations reported by built-in iterative linear solves.
     """
 
-    n_system: int = 0
+    n_fun_grad: int = 0
     n_fun: int = 0
+    n_system: int = 0
     n_linear_iter: int = 0
 
     def count_linear(self, iterations: int) -> None:
@@ -205,7 +209,8 @@ class RunReport:
     """The reporting side of a run: the shape of ``x0``, the callback and the counts.
 
     The solver passes its current point to :meth:`notify` and :meth:`result`, so that there is one copy of its state.
-    The callback receives its own copy of ``x`` and ``fun``: a callback that writes into them cannot change the run.
+    The callback receives its own copy of every tensor (``x``, ``fun``, ``fun_start``, ``aux`` and ``best_fun``): a
+    callback that writes into them cannot change the run.
     """
 
     def __init__(self, shape: torch.Size, callback: Callback | None):
@@ -231,13 +236,14 @@ class RunReport:
             iteration,
             x.reshape(self.shape).clone(),
             f.clone(),
-            f_start,
-            aux,
+            f_start.clone(),
+            detach_tree(aux, clone=True),
             accepted,
+            n_fun_grad=counts.n_fun_grad,
             n_fun=counts.n_fun,
             n_system=counts.n_system,
             n_linear_iter=counts.n_linear_iter,
-            best_fun=best_fun,
+            best_fun=None if best_fun is None else best_fun.clone(),
         )
         return bool(self.callback(info))
 
@@ -251,6 +257,7 @@ class RunReport:
             fun=f,
             aux=aux,
             n_iter=n_iter,
+            n_fun_grad=counts.n_fun_grad,
             n_system=counts.n_system,
             n_fun=counts.n_fun,
             converged=converged,
