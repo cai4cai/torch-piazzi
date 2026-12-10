@@ -96,7 +96,17 @@ def gauss_newton(
       ridge that ``solve_dtype`` can hold. If the solve fails (``torch.linalg.LinAlgError``:
       damping lost in the rounding of a singular ``H``), it grows at once to at least machine
       epsilon in the solve dtype times the largest curvature, and accepted steps no longer lower
-      it below the level that worked, relative to the curvature of the current model.
+      it below the level that worked, relative to the curvature of the current model. A damping
+      out of the scale of the step is handled in two ways. A trial point equal to the last rejected
+      one (a damping below the rounding of ``H + lam D``, as after many accepted steps) is not
+      evaluated again, nor searched again with bounds, and does not count towards
+      ``max_rejections`` while the damping can still grow. After a trial that the model puts
+      within the rounding noise of the loss and whose loss did not measurably change (a damping
+      too large to move ``x`` measurably), the lightly damped Gauss-Newton step is tried, once from
+      that point: accepted, the damping drops to its light ridge; rejected, while it is a descent
+      step that changes the loss by no more than the rounding noise, the run ends as converged with
+      the message ``Gauss-Newton step below rounding noise`` (neither the damped steps nor the
+      model's own step can change the loss measurably).
       After an accepted step the next trial evaluates the
       full system (it is usually accepted too); after a rejection the trial is
       value-only with a ``value_fun``, and a full evaluation, kept if the trial is accepted,
@@ -643,6 +653,11 @@ def gauss_newton(
     # so a later, more heavily damped trial cannot establish convergence from its small prediction.
     # The first trial's point is kept, and whether it left x unmoved is found out on the first rejection that asks.
     pred_first, first_x, first_unmoved, gn_checked, gn_pred = math.inf, None, None, None, None
+    # Levenberg-Marquardt: whether the next trial is the lightly damped Gauss-Newton step, and whether it has been
+    # tried from the current point (see the rejection below).
+    try_gn = gn_tried = False
+    gn_lam = 0.0  # the damping of the last Gauss-Newton trial
+    rejected: tuple[torch.Tensor, torch.Tensor] | None = None  # the last rejected trial point and its loss
     aux_new, mc_new = aux, mc
     f_val = f.item()  # the loss of the current point, read once: kept until the point changes
     checked = None  # the model last checked: a rejected trial or a failed solve leaves mc unchanged
@@ -790,8 +805,16 @@ def gauss_newton(
                 return result(it + 1, False, "no descent direction from the curvature model")
             continue
         # Levenberg-Marquardt.
+        gn_trial, try_gn = try_gn, False
         try:
-            damp = damping_vector(mc, lam)  # of the full model: the pinned diagonal is no curvature to remember
+            # The damping of the full model: the pinned diagonal is no curvature to remember. The Gauss-Newton trial
+            # has the light ridge of the distance checks, relative to the current curvature.
+            if gn_trial:
+                gn_tried = True
+                gn_lam = check_ridge * (curvature_scale(mc, "mean") if damping == "identity" else 1.0)
+                damp = damping_vector(mc, gn_lam, current=True)
+            else:
+                damp = damping_vector(mc, lam)
             d = pinned_solve(lambda m, damp=damp, tol=tolerance: solve_damped(m, damp, tol))
         except LINALG_ERROR:
             if notify(it, f_start, False):
@@ -827,14 +850,22 @@ def gauss_newton(
         # A trial that does not change x at all (heavy damping) is rejected without evaluating
         # it: accepting it would count as a step below step_tol anywhere.
         moved = not torch.equal(x_new, x)
+        # A trial point equal to the last rejected one: the damping that was raised since changed nothing (it is below
+        # the rounding of H + lam D). Its loss is known: it is not evaluated again, and will be rejected again.
+        repeated = moved and rejected is not None and torch.equal(x_new, rejected[0])
         if not moved:
             f_new, mc_new = f, None  # nothing is evaluated: the model is not known
+        elif repeated:
+            assert rejected is not None
+            f_new, mc_new = rejected[1], None
         elif rejections == 0:  # after an accepted step the trial is usually accepted too
             f_new, aux_new, mc_new = eval_sys(x_new)
         else:
             f_new, aux_new, mc_new = eval_trial(x_new)
         fn = f_new.item()
-        if bounded and moved and max_line_search_iter > 0 and slope < 0:
+        trial_point = (x_new, f_new)  # before the line search: what a later trial is compared with
+        a = 1.0
+        if bounded and moved and not repeated and max_line_search_iter > 0 and slope < 0:
             assert box_state is not None  # set with each new model when bounded
             # Ceres's projected Armijo search from the trial above (a = 1): every further point is a value evaluation.
             trial = ProjectedTrial(x_new, s, clipped, pred, f_new, aux_new, mc_new)
@@ -867,7 +898,8 @@ def gauss_newton(
             accept = rho > 0 or (pred <= 0 and fn <= f_val) or at_noise_floor(fn, f_val, d.abs().max().item())
         if inexact_linear:
             accept = accept and fn <= f_val
-        accept = moved and math.isfinite(fn) and accept
+        # A repeated trial is the step that was rejected from this point already, line search included: rejected again.
+        accept = moved and not repeated and math.isfinite(fn) and accept
         if bounded and accept and mc_new is None:
             f_new, aux_new, mc_new = eval_sys(x_new)
             fn = f_new.item()
@@ -881,7 +913,11 @@ def gauss_newton(
                 f_next = f_new.item()
             rho_lam = (f_val - fn) / max(pred_path, 1e-20) if bounded else rho
             lam = max(min(lam, lam_floor(mc_new)), lam * max(1.0 / 3.0, 1.0 - (2.0 * rho_lam - 1.0) ** 3))
-            nu, rejections = 2.0, 0
+            if gn_trial:
+                # The damping had grown out of the scale of the step, and the lightly damped step was good: back to
+                # that light damping, from which the gain ratio takes it up again where the model is not.
+                lam = max(lam_floor(mc_new), gn_lam)
+            nu, rejections, gn_tried, rejected = 2.0, 0, False, None
             pred_first, first_x, first_unmoved, gn_checked, gn_pred = math.inf, None, None, None, None
             converged = False
             if short(feasible(d), x):
@@ -908,9 +944,18 @@ def gauss_newton(
                 return result(it + 1, False, "stopped by callback")
         else:
             mc_new = None  # a rejected trial's model is not kept through the next solve
+            if moved:
+                rejected = trial_point
+            # A repeated trial costs a solve but no evaluation, and does not count as a rejection while the damping
+            # can still grow: from a damping far below the rounding of H + lam D (an accepted step lowers lam by up
+            # to 3) the run spent max_rejections on the same point and ended "too many rejected steps in a row".
+            # Jumping to the rounding level instead would skip dampings that the old scan tried, on which the path
+            # of a far start can depend abruptly (MGH10 with tau=1e-20 in notebooks/nist_strd.ipynb).
+            lam_before = lam
             lam = raised_damping(mc, lam, nu)
             nu *= 2.0
-            rejections += 1
+            if not (repeated and lam > lam_before):
+                rejections += 1
             if first_x is not None and math.isfinite(fn):
                 if first_unmoved is None:  # x is unchanged since the first trial
                     first_unmoved = unmoved(manifold, x, first_x)
@@ -930,6 +975,21 @@ def gauss_newton(
                 if below_noise(abs(gn_pred) if bounded else gn_pred, fn, f_val, f.dtype):
                     notify(it, f_start, False)
                     return result(it + 1, True, "predicted decrease below rounding noise")
+            # A trial that the model puts below the rounding noise, and whose loss did not measurably change, is too
+            # short to measure anything: raising the damping again only shortens the next one, and the run would
+            # spend its rejections there, at a minimiser or not. Try the lightly damped Gauss-Newton step instead,
+            # once from this point (one more solve and one value evaluation).
+            noise_now = rounding_noise(f_val, f.dtype)
+            if gn_trial:
+                # The lightly damped Gauss-Newton step, a descent step, failed too, and its loss is within the rounding
+                # noise of the current one: neither the damped steps (too short to measure) nor the step of the model
+                # itself change the loss measurably. A step that changes it measurably, up or down, is no such
+                # evidence (from a far start it overshoots), nor is an uphill one.
+                if moved and math.isfinite(fn) and abs(fn - f_val) <= noise_now and torch.dot(gc, s).item() < 0:
+                    notify(it, f_start, False)
+                    return result(it + 1, True, "Gauss-Newton step below rounding noise")
+            elif not gn_tried and math.isfinite(fn) and abs(pred) <= noise_now and fn <= f_val + noise_now:
+                try_gn = True
             stop = notify(it, f_start, False)
             if rejections >= max_rejections:
                 return result(it + 1, False, "too many rejected steps in a row")
