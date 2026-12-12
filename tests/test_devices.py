@@ -536,7 +536,8 @@ def test_varpro_and_correlation(device, dtype, jacobian, jacobian_mode):
 @device_dtype
 @placement
 @pytest.mark.parametrize("method", ["lm", "gn", "dogleg"])
-def test_least_squares_batched(device, dtype, placement, method):
+@pytest.mark.parametrize("x_scale", [None, "per-problem"])
+def test_least_squares_batched(device, dtype, placement, method, x_scale):
     """Each problem's state is on the CPU; the calls run on the device of x0, and the results come back to it."""
     t = torch.linspace(0, 4, 40, dtype=dtype, device=device)
     expected = tensor([[2.5, 1.3], [1.2, 0.7], [3.0, 2.2]], device, dtype)
@@ -551,8 +552,16 @@ def test_least_squares_batched(device, dtype, placement, method):
         assert info.x.device.type == device and info.fun.device.type == device
 
     x0 = tensor([[1.0, 1.0]] * 3, device, dtype)
+    # A float64 scale per problem, on the CPU: cast to the objective's dtype on its device (MPS has no float64).
+    scale = None if x_scale is None else torch.tensor([[1.0, 2.0], [0.5, 1.0], [2.0, 0.5]], dtype=torch.float64)
     res = piazzi.least_squares_batched(
-        residuals, x0, args=(y,), method=method, callback=callback, **solve_options(placement, device, dtype)
+        residuals,
+        x0,
+        args=(y,),
+        method=method,
+        callback=callback,
+        x_scale=scale,
+        **solve_options(placement, device, dtype),
     )
     assert res.converged.all(), res.message
     assert set(seen) == {device}

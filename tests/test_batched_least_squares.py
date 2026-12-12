@@ -385,8 +385,10 @@ def test_invalid_arguments():
         piazzi.least_squares_batched(exponential, x0, args=(t, y), method="trf")
     with pytest.raises(ValueError, match="verbose must be"):
         piazzi.least_squares_batched(exponential, x0, args=(t, y), verbose=-1)
-    with pytest.raises(ValueError, match="x_scale"):
-        piazzi.least_squares_batched(exponential, x0, args=(t, y), x_scale=2.0)
+    with pytest.raises(ValueError, match="x_scale='jac' is not supported in a batched run"):
+        piazzi.least_squares_batched(exponential, x0, args=(t, y), x_scale="jac")
+    with pytest.raises(ValueError, match=r"a scale per problem needs \(3, n\)"):
+        piazzi.least_squares_batched(exponential, x0, args=(t, y), x_scale=torch.ones(2, 2, dtype=D))
     with pytest.raises(ValueError, match="jac must return Jacobians of shape"):
         piazzi.least_squares_batched(exponential, x0, args=(t, y), jac=lambda p, t, y: exponential_jac(p, t, y)[0])
     with pytest.raises(ValueError, match="must return loss of shape"):
@@ -487,3 +489,77 @@ def test_print_progress_reprints_its_header_for_a_new_batched_run(capsys):
     piazzi.least_squares_batched(exponential, x0, args=args, callback=printer)
     piazzi.least_squares_batched(exponential, x0, args=args, callback=printer)
     assert sum(line.split()[0] == "problem" for line in capsys.readouterr().out.splitlines()) == 2
+
+
+X_SCALES = {
+    "float": lambda B: 0.5,
+    "shared": lambda B: torch.tensor([2.0, 0.25], dtype=D),
+    "per-problem": lambda B: torch.linspace(0.5, 4.0, 2 * B, dtype=D).reshape(B, 2),
+}
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("kind", list(X_SCALES))
+def test_x_scale_gives_each_problem_its_single_problem_path(method, kind):
+    """Each problem runs in its own scaled coordinates, exactly as least_squares_system with that problem's x_scale."""
+    x0, args = exponential_batch(12)
+    x0[3] = torch.tensor([100.0, 10.0], dtype=D)
+    x_scale = X_SCALES[kind](12)
+    options = {"method": method, "max_iter": 200, **({} if method == "dogleg" else {"max_step": 10.0})}
+    res = piazzi.least_squares_system_batched(
+        exponential_system, x0, args=args, value_fun=exponential_value, x_scale=x_scale, **options
+    )
+    singles = []
+    for i in range(12):
+        rows = tuple(a[i : i + 1] for a in args)
+        scale = x_scale[i] if kind == "per-problem" else x_scale
+        singles.append(
+            piazzi.least_squares_system(
+                lambda p, rows=rows: tuple(o[0] for o in exponential_system(p[None], *rows)),
+                x0[i],
+                value_fun=lambda p, rows=rows: exponential_value(p[None], *rows)[0],
+                x_scale=scale,
+                **options,
+            )
+        )
+    assert [path(res.row(i)) for i in range(12)] == [path(s) for s in singles]
+    torch.testing.assert_close(res.x, torch.stack([s.x for s in singles]), rtol=0, atol=0)
+    unscaled = piazzi.least_squares_system_batched(
+        exponential_system, x0, args=args, value_fun=exponential_value, **options
+    )
+    assert [path(res.row(i)) for i in range(12)] != [path(unscaled.row(i)) for i in range(12)]  # the scale acts
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_x_scale_with_bounds(method):
+    x0, (t, y) = exponential_batch(6)
+    x0[:, 1] = 0.5
+    bounds = (torch.tensor([0.0, 0.0], dtype=D), torch.tensor([1.5, 0.8], dtype=D))
+    options = {"method": method, "bounds": bounds}
+    x_scale = torch.tensor([[1.0, 0.5]] * 3 + [[4.0, 2.0]] * 3, dtype=D)
+    res = piazzi.least_squares_system_batched(
+        exponential_system, x0, args=(t, y), value_fun=exponential_value, x_scale=x_scale, **options
+    )
+    for i in range(6):
+        rows = (t[i : i + 1], y[i : i + 1])
+        single = piazzi.least_squares_system(
+            lambda p, rows=rows: tuple(o[0] for o in exponential_system(p[None], *rows)),
+            x0[i],
+            value_fun=lambda p, rows=rows: exponential_value(p[None], *rows)[0],
+            x_scale=x_scale[i],
+            **options,
+        )
+        assert path(res.row(i)) == path(single)
+        torch.testing.assert_close(res.x[i], single.x, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_least_squares_batched_x_scale_matches_least_squares(method):
+    """With autodiff, the batched run rescales the Jacobian in x, as least_squares does with jac: same to rounding."""
+    x0, args = exponential_batch(16)
+    x_scale = torch.tensor([3.0, 0.2], dtype=D)
+    res = piazzi.least_squares_batched(exponential, x0, args=args, x_scale=x_scale, method=method)
+    singles = alone(exponential, x0, args, exponential_jac, x_scale=x_scale, method=method)
+    # Including dogleg's row 1, which stalls at its minimiser alone too: the loss rounds by more than its noise bound.
+    assert res.converged.tolist() == [s.converged for s in singles]
+    torch.testing.assert_close(res.x, torch.stack([s.x for s in singles]), rtol=0, atol=1e-8)

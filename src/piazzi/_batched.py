@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.utils._pytree as pytree
@@ -23,7 +23,7 @@ from ._batch import _slice_tree
 from ._dogleg import dogleg_requests
 from ._gauss_newton import gauss_newton_requests
 from ._losses import Loss, check_loss, rho_and_derivatives
-from ._manifolds import Manifold
+from ._manifolds import Euclidean, Manifold, Scaled, XScale
 from ._progress import with_progress
 from ._requests import SYSTEM, Requests
 from ._results import Callback, IterationInfo, OptimizeResult
@@ -280,6 +280,60 @@ def _row_callback(callback: Callback | None, i: int, device: torch.device):
     return notify
 
 
+def _with_x_scale(
+    x_scale: XScale,
+    manifold: Manifold | None,
+    batch: int,
+    system: Callable,
+    value_fun: Callable | None,
+    args: tuple,
+) -> tuple[list[Manifold | None], Callable, Callable | None, tuple]:
+    """Each problem's scaled manifold, and the system that rescales the ``g`` and ``H`` of a call for its problems.
+
+    ``x_scale`` is shared (a float, or a tensor of shape ``(n,)``) or per problem (shape ``(B, n)``), in which case the
+    scales travel with ``args`` as their last entry, so that a call's rows get their own, and ``system`` and
+    ``value_fun`` are called without it. ``g`` and ``H`` are rescaled as :meth:`LocalQuadraticModel._scaled` does a
+    single problem's, ``g * s`` and ``(s H) s``, in the dtype and on the device of ``g``.
+    """
+    if isinstance(x_scale, str):
+        raise ValueError(
+            f"x_scale={x_scale!r} is not supported in a batched run: the scales of x_scale='jac' are observed along "
+            "one run; pass a float or a tensor of scales (shared, or one row per problem)"
+        )
+    base = Euclidean() if manifold is None else manifold
+    per_problem = isinstance(x_scale, torch.Tensor) and x_scale.dim() == 2
+    if per_problem:
+        assert isinstance(x_scale, torch.Tensor)  # per_problem says so
+        if x_scale.shape[0] != batch:
+            raise ValueError(f"x_scale of shape {tuple(x_scale.shape)}: a scale per problem needs ({batch}, n)")
+        manifolds: list[Manifold | None] = [Scaled(base, x_scale[i]) for i in range(batch)]
+    else:
+        shared = Scaled(base, x_scale)  # validates the scale once
+        manifolds = [shared] * batch
+    scales = torch.stack([cast(Scaled, m).scale for m in manifolds]) if per_problem else None
+    fixed = cast(Scaled, manifolds[0]).scale
+
+    def split(chunk_args: tuple) -> tuple[tuple, torch.Tensor]:
+        return (chunk_args[:-1], chunk_args[-1]) if per_problem else (chunk_args, fixed)
+
+    def scaled_system(x, *chunk_args):
+        user_args, scale = split(chunk_args)
+        out = system(x, *user_args)
+        if not isinstance(out, (tuple, list)) or len(out) < 3:
+            return out  # _system_replies reports the problem
+        loss, g, H = out[0], out[1], out[2]
+        s = transfer(scale, g.device, g.dtype)  # a scalar, (n,) shared, or (k, n) for the call's problems
+        rows, cols = (s, s) if s.dim() == 0 else (s[..., :, None], s[..., None, :])
+        return (loss, g * s, (rows * H) * cols, *out[3:])
+
+    def scaled_value(x, *chunk_args):
+        assert value_fun is not None  # only wrapped when given
+        return value_fun(x, *split(chunk_args)[0])
+
+    new_args = (*args, scales) if per_problem else args
+    return manifolds, scaled_system, None if value_fun is None else scaled_value, new_args
+
+
 def least_squares_system_batched(
     system: Callable,
     x0: torch.Tensor,
@@ -288,6 +342,7 @@ def least_squares_system_batched(
     method: str = "lm",
     has_aux: bool = False,
     manifold: Manifold | None = None,
+    x_scale: XScale | None = None,
     bounds: tuple | None = None,
     value_fun: Callable | None = None,
     callback: Callback | None = None,
@@ -331,6 +386,13 @@ def least_squares_system_batched(
         has_aux (bool, optional): whether ``system`` also returns an auxiliary output. Default: ``False``
         manifold (Manifold, optional): keeps each problem's ``x`` on a manifold; ``plus`` is applied to one point at
             a time. Default: ``None``
+        x_scale (float or Tensor, optional): the characteristic size of each variable (each tangent coordinate on a
+            manifold), as in :func:`piazzi.least_squares_system`: a float, a tensor of shape ``(n,)`` shared by all
+            problems, or a tensor of shape ``(B, n)``, one row per problem. Each problem runs in its own scaled
+            coordinates, and the ``g`` and ``H`` of a call are rescaled for the problems in it, as a single run's
+            are. ``system`` stays in the variables ``x``. ``x_scale="jac"`` is not supported in batched runs (its
+            scales are observed along one run), nor is ``x_scale`` with ``method="trf"``, as in single runs.
+            Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, each a float, a tensor of shape ``shape`` shared by all problems, or
             a tensor of shape ``(B, *shape)``, one row per problem. Default: ``None``
         value_fun (Callable, optional): ``value_fun(x, *args) -> loss`` of shape ``(k,)``, the loss alone, for the
@@ -381,6 +443,9 @@ def least_squares_system_batched(
     callback = with_progress(callback, kwargs.pop("verbose", False))
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     args = _check_args(args, batch)
+    manifolds: list[Manifold | None] = [manifold] * batch
+    if x_scale is not None:
+        manifolds, system, value_fun, args = _with_x_scale(x_scale, manifold, batch, system, value_fun, args)
     host = x0.detach().to("cpu")
     solver = dogleg_requests if method == "dogleg" else gauss_newton_requests
     options: dict[str, Any] = dict(kwargs)
@@ -391,7 +456,7 @@ def least_squares_system_batched(
             _not_called,
             host[i],
             has_aux=has_aux,
-            manifold=manifold,
+            manifold=manifolds[i],
             bounds=_row_bounds(bounds, i, batch, shape),
             value_fun=None if value_fun is None else _not_called,
             callback=_row_callback(callback, i, device),
@@ -488,8 +553,10 @@ def least_squares_batched(
             ``info.problem`` its row of ``x0``, as in :func:`piazzi.least_squares_system_batched`. Default: ``None``
         max_batch (int, optional): the most problems in one call (the autodiff call then holds ``n`` times as many
             rows). Default: ``None``
-        **kwargs: other keyword arguments of :func:`piazzi.least_squares_system_batched` and of the method's
-            solver (``max_iter``, ``step_tol``, ``tau``, ``damping``, ``solve_dtype``, ...).
+        **kwargs: other keyword arguments of :func:`piazzi.least_squares_system_batched` (``x_scale``, shared or
+            per problem: the Jacobian is taken in the variables ``x`` and the normal equations rescaled, which a
+            single run does with ``jac``; ``verbose``, ``solve_dtype``, ...) and of the method's solver
+            (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...).
 
     Returns:
         BatchedOptimizeResult: the result of each problem, stacked.
@@ -515,7 +582,7 @@ def least_squares_batched(
     """
     check_loss(loss, f_scale, curvature=curvature)
     robust = loss != "linear"
-    for name in ("x_scale", "jacobian_mode", "value_fun"):
+    for name in ("jacobian_mode", "value_fun"):
         if name in kwargs:
             raise ValueError(f"{name} is not supported by least_squares_batched")
     point_shape = x0.shape[1:] if isinstance(x0, torch.Tensor) else torch.Size()
