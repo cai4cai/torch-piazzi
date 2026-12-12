@@ -18,13 +18,14 @@ from ._evaluation import SystemEvaluator
 from ._line_search import (
     NONMONOTONE_SEARCHES,
     NonmonotoneTracker,
-    backtrack,
+    backtrack_steps,
     check_nonmonotone,
 )
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
 from ._progress import with_progress
+from ._requests import Requests, relay, run
 from ._results import Callback, OptimizeResult, RunReport
 from ._stopping import (
     below_noise,
@@ -363,6 +364,74 @@ def gauss_newton(
         >>> res.x
         tensor([2.0000, 3.0000], dtype=torch.float64)
     """
+    return run(
+        gauss_newton_requests(
+            system,
+            x0,
+            method=method,
+            has_aux=has_aux,
+            manifold=manifold,
+            bounds=bounds,
+            value_fun=value_fun,
+            max_iter=max_iter,
+            max_step=max_step,
+            step_tol=step_tol,
+            ftol=ftol,
+            gtol=gtol,
+            xtol=xtol,
+            c1=c1,
+            max_backtracks=max_backtracks,
+            max_line_search_iter=max_line_search_iter,
+            line_search=line_search,
+            gll_memory=gll_memory,
+            zh_eta=zh_eta,
+            gn_ridge=gn_ridge,
+            tau=tau,
+            max_rejections=max_rejections,
+            damping=damping,
+            solve_dtype=solve_dtype,
+            solve_device=solve_device,
+            linear_solver=linear_solver,
+            inexact_linear=inexact_linear,
+            callback=callback,
+            verbose=verbose,
+        )
+    )
+
+
+def gauss_newton_requests(
+    system: Callable,
+    x0: torch.Tensor,
+    *,
+    method: str = "lm",
+    has_aux: bool = False,
+    manifold: Manifold | None = None,
+    bounds: tuple | torch.Tensor | None = None,
+    value_fun: Callable | None = None,
+    max_iter: int = 100,
+    max_step: float = 1.0,
+    step_tol: float = 1e-5,
+    ftol: float = 0.0,
+    gtol: float = 0.0,
+    xtol: float = 0.0,
+    c1: float = 1e-4,
+    max_backtracks: int = 10,
+    max_line_search_iter: int = 20,
+    line_search: Literal["armijo", "gll", "zh_average"] = "armijo",
+    gll_memory: int = 10,
+    zh_eta: float = 0.85,
+    gn_ridge: float = 1e-6,
+    tau: float = 1e-3,
+    max_rejections: int = 20,
+    damping: str = "identity",
+    solve_dtype: torch.dtype = torch.float64,
+    solve_device: str | torch.device = "cpu",
+    linear_solver: LinearSolver | str | None = None,
+    inexact_linear: bool = False,
+    callback: Callback | None = None,
+    verbose: bool | int = False,
+) -> Requests[OptimizeResult]:
+    """:func:`gauss_newton` as a generator of evaluation requests (:mod:`piazzi._requests`)."""
     if method not in ("gn", "lm"):
         raise ValueError("method must be 'gn' or 'lm'")
     check_choice("damping", damping, ("identity", "marquardt"))
@@ -400,7 +469,7 @@ def gauss_newton(
         solve_dtype=solve_dtype,
         normal=not needs_jacobian,  # a solver that works on J (QR, LSMR) keeps it; the others let it go
     )
-    eval_sys, eval_trial = evaluator.system, evaluator.trial
+    eval_sys, eval_trial = evaluator.request_system, evaluator.request_trial
 
     def short(step_vec, x_at):
         """Whether a step is below ``step_tol`` (max-norm) or ``xtol`` (relative, 2-norm) from ``x_at``."""
@@ -736,28 +805,30 @@ def gauss_newton(
             return counts, None
 
     if method == "lm":
-        return trust_region(
-            LevenbergMarquardt(),
-            run,
-            evaluator,
-            x,
-            manifold=manifold,
-            limits=limits,
-            projected=bounded,
-            max_iter=max_iter,
-            max_rejections=max_rejections,
-            max_line_search_iter=max_line_search_iter,
-            first_trial="system",  # after an accepted step the trial is usually accepted too
-            min_gain=0.0,
-            step_tol=step_tol,
-            ftol=ftol,
-            gtol=gtol,
-            monotone=inexact_linear,
-            solve_device=solve_device,
-            solve_dtype=solve_dtype,
+        return (
+            yield from trust_region(
+                LevenbergMarquardt(),
+                run,
+                evaluator,
+                x,
+                manifold=manifold,
+                limits=limits,
+                projected=bounded,
+                max_iter=max_iter,
+                max_rejections=max_rejections,
+                max_line_search_iter=max_line_search_iter,
+                first_trial="system",  # after an accepted step the trial is usually accepted too
+                min_gain=0.0,
+                step_tol=step_tol,
+                ftol=ftol,
+                gtol=gtol,
+                monotone=inexact_linear,
+                solve_device=solve_device,
+                solve_dtype=solve_dtype,
+            )
         )
 
-    f, aux, mc = eval_sys(x)
+    f, aux, mc = yield from eval_sys(x)
     if (verdict := start_verdict(f, mc.g.numel(), limits)) is not None:
         return result(0, *verdict)
     ms = mc  # the model that the solves use: mc with the active coordinates pinned, with bounds
@@ -816,7 +887,7 @@ def gauss_newton(
             if stationary:
                 return result(it + 1, True, "step below the resolution of x")
             return result(it + 1, False, "line search failed")
-        f_new, aux_new, mc_new = eval_sys(x_new)
+        f_new, aux_new, mc_new = yield from eval_sys(x_new)
         fn = f_new.item()
         full_unmoved = distance and math.isfinite(fn) and unmoved(manifold, x, x_new)
 
@@ -827,7 +898,7 @@ def gauss_newton(
             to_bound: float = to_bound,
             faces: torch.Tensor | None = faces,
             box: Box | None = box_state,
-        ) -> float | None:
+        ) -> Requests[float | None]:
             nonlocal x_new, f_new, aux_new, mc_new
             if box is not None:
                 x_new = box.trial(t_next, dx, faces if t_next == to_bound else None)[0]
@@ -836,18 +907,20 @@ def gauss_newton(
             if torch.equal(x_new, x):  # backtracked to a step that does not change x: failure
                 return None
             mc_new = None  # the model of the trial that failed is let go before the next one is evaluated
-            f_new, aux_new, mc_new = eval_trial(x_new)
+            f_new, aux_new, mc_new = yield from eval_trial(x_new)
             return f_new.item()
 
-        t, fn, ok = backtrack(
-            t,
-            fn,
-            lambda f, t_, f_val=f_val, gtd=gtd, full=full: armijo_ok(f, f_val, t_, gtd, full),
-            # Halving; with bounds, after a trial that a bound cut, first the step to the first bound along d (as
-            # in the projected search of Levenberg-Marquardt and dogleg).
-            lambda t_, _, to_bound=to_bound: to_bound if 0 < to_bound < t_ else 0.5 * t_,
+        t, fn, ok = yield from relay(
+            backtrack_steps(
+                t,
+                fn,
+                lambda f, t_, f_val=f_val, gtd=gtd, full=full: armijo_ok(f, f_val, t_, gtd, full),
+                # Halving; with bounds, after a trial that a bound cut, first the step to the first bound along d (as
+                # in the projected search of Levenberg-Marquardt and dogleg).
+                lambda t_, _, to_bound=to_bound: to_bound if 0 < to_bound < t_ else 0.5 * t_,
+                max_backtracks,
+            ),
             evaluate,
-            max_backtracks,
         )
         if torch.equal(x_new, x) or not ok:
             if full_unmoved:
@@ -867,7 +940,7 @@ def gauss_newton(
                 return result(it + 1, True, "predicted decrease below rounding noise")
             return result(it + 1, False, "line search failed")
         if mc_new is None:
-            f_new, aux_new, mc_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = yield from eval_sys(x_new)
             fn = f_new.item()
             # The bound of a non-monotone search allows a rise: the loss of the full evaluation must keep to it
             # too, or a value_fun that disagrees with the system could take the run uphill without limit.

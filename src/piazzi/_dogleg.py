@@ -20,6 +20,7 @@ from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, rescales_vectors
 from ._progress import with_progress
+from ._requests import Requests, run
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, matvec
 from ._stopping import below_noise, rounding_noise, step_small, unmoved
@@ -333,6 +334,66 @@ def dogleg(
         >>> res.converged, torch.allclose(res.x, torch.tensor([2.0, 3.0], dtype=torch.float64))
         (True, True)
     """
+    return run(
+        dogleg_requests(
+            system,
+            x0,
+            dogleg_type=dogleg_type,
+            region=region,
+            bounds=bounds,
+            has_aux=has_aux,
+            manifold=manifold,
+            value_fun=value_fun,
+            max_iter=max_iter,
+            step_tol=step_tol,
+            ftol=ftol,
+            gtol=gtol,
+            xtol=xtol,
+            initial_radius=initial_radius,
+            max_radius=max_radius,
+            min_gain=min_gain,
+            max_rejections=max_rejections,
+            first_trial=first_trial,
+            max_line_search_iter=max_line_search_iter,
+            damping=damping,
+            solve_dtype=solve_dtype,
+            solve_device=solve_device,
+            linear_solver=linear_solver,
+            callback=callback,
+            verbose=verbose,
+        )
+    )
+
+
+def dogleg_requests(
+    system: Callable,
+    x0: torch.Tensor,
+    *,
+    dogleg_type: str = "traditional",
+    region: str = "ellipsoid",
+    bounds: tuple | torch.Tensor | None = None,
+    has_aux: bool = False,
+    manifold: Manifold | None = None,
+    value_fun: Callable | None = None,
+    max_iter: int = 100,
+    step_tol: float = 1e-5,
+    ftol: float = 0.0,
+    gtol: float = 0.0,
+    xtol: float = 0.0,
+    initial_radius: float = 1.0,
+    max_radius: float = 1e16,
+    min_gain: float = 1e-3,
+    max_rejections: int = 20,
+    first_trial: str = "auto",
+    max_line_search_iter: int = 20,
+    damping: str = "identity",
+    solve_dtype: torch.dtype = torch.float64,
+    solve_device: str | torch.device = "cpu",
+    linear_solver: LinearSolver | str | None = None,
+    callback: Callback | None = None,
+    verbose: bool | int = False,
+) -> Requests[OptimizeResult]:
+    """:func:`dogleg` as a generator of evaluation requests (:mod:`piazzi._requests`)."""
     check_choice("region", region, ("ellipsoid", "box"))
     box_region = region == "box"
     # A manifold that only rescales plain vectors (x_scale) keeps x, where the bounds are: it scales the step alone.
@@ -582,23 +643,25 @@ def dogleg(
                     return True, (True, "predicted decrease below rounding noise")
             return True, None
 
-    return trust_region(
-        DoglegStrategy(),
-        run,
-        evaluator,
-        x,
-        manifold=manifold,
-        limits=limits,
-        projected=projected,
-        max_iter=max_iter,
-        max_rejections=max_rejections,
-        max_line_search_iter=max_line_search_iter,
-        first_trial=first_trial,
-        min_gain=min_gain,
-        step_tol=step_tol,
-        ftol=ftol,
-        gtol=gtol,
-        monotone=False,
-        solve_device=solve_device,
-        solve_dtype=solve_dtype,
+    return (
+        yield from trust_region(
+            DoglegStrategy(),
+            run,
+            evaluator,
+            x,
+            manifold=manifold,
+            limits=limits,
+            projected=projected,
+            max_iter=max_iter,
+            max_rejections=max_rejections,
+            max_line_search_iter=max_line_search_iter,
+            first_trial=first_trial,
+            min_gain=min_gain,
+            step_tol=step_tol,
+            ftol=ftol,
+            gtol=gtol,
+            monotone=False,
+            solve_device=solve_device,
+            solve_dtype=solve_dtype,
+        )
     )
