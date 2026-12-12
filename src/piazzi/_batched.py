@@ -24,6 +24,7 @@ from ._dogleg import dogleg_requests
 from ._gauss_newton import gauss_newton_requests
 from ._losses import Loss, check_loss, rho_and_derivatives
 from ._manifolds import Manifold
+from ._progress import with_progress
 from ._requests import SYSTEM, Requests
 from ._results import Callback, IterationInfo, OptimizeResult
 from ._tensors import quiet_jvp_warnings, split_aux, transfer
@@ -343,7 +344,9 @@ def least_squares_system_batched(
         solve_device (str or torch.device, optional): where the normal equations are solved. Default: ``"cpu"``
         **kwargs: other keyword arguments of the method's solver, :func:`piazzi.gauss_newton` or
             :func:`piazzi.dogleg` (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...), applied to every
-            problem. ``verbose`` is not supported.
+            problem. ``verbose=True`` (or ``verbose=k``) prints each problem's iterations (every ``k``-th) with
+            :func:`piazzi.print_progress`, one header for the batch and the problem's row of ``x0`` in a first
+            column, before ``callback``.
 
     Returns:
         BatchedOptimizeResult: the result of each problem, stacked.
@@ -368,14 +371,14 @@ def least_squares_system_batched(
     """
     if method not in BATCHED_METHODS:
         raise ValueError(f"method must be one of {BATCHED_METHODS} in a batched run, not {method!r}")
-    if kwargs.get("verbose"):
-        raise ValueError("verbose is not supported in a batched run: pass a callback, which gets the problem number")
     if not isinstance(x0, torch.Tensor) or not x0.is_floating_point() or x0.dim() < 1:
         raise TypeError("x0 must be a floating-point tensor of shape (B, *shape), one starting point per row")
     if x0.shape[0] == 0:
         raise ValueError("x0 must hold at least one problem (B >= 1)")
     if max_batch is not None and not (isinstance(max_batch, int) and max_batch >= 1):
         raise ValueError("max_batch must be a positive integer or None")
+    # One printer for the whole batch, so that its header comes once; each problem's rows carry info.problem.
+    callback = with_progress(callback, kwargs.pop("verbose", False))
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     args = _check_args(args, batch)
     host = x0.detach().to("cpu")

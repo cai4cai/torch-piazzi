@@ -383,8 +383,8 @@ def test_invalid_arguments():
         piazzi.least_squares_batched(exponential, x0, args=(t[:2], y))
     with pytest.raises(ValueError, match="method must be one of"):
         piazzi.least_squares_batched(exponential, x0, args=(t, y), method="trf")
-    with pytest.raises(ValueError, match="verbose"):
-        piazzi.least_squares_batched(exponential, x0, args=(t, y), verbose=True)
+    with pytest.raises(ValueError, match="verbose must be"):
+        piazzi.least_squares_batched(exponential, x0, args=(t, y), verbose=-1)
     with pytest.raises(ValueError, match="x_scale"):
         piazzi.least_squares_batched(exponential, x0, args=(t, y), x_scale=2.0)
     with pytest.raises(ValueError, match="jac must return Jacobians of shape"):
@@ -453,4 +453,37 @@ def test_print_progress_works_as_a_batched_callback(capsys):
     x0, args = exponential_batch(2)
     res = piazzi.least_squares_batched(exponential, x0, args=args, callback=piazzi.print_progress())
     assert res.converged.all()
-    assert capsys.readouterr().out.count("accepted") == int(res.n_iter.sum())
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].split()[:2] == ["problem", "iter"] and sum("problem" in line for line in lines) == 1
+    rows = [line.split() for line in lines[1:]]
+    assert len(rows) == int(res.n_iter.sum())
+    for i in range(2):  # each problem's own iterations, in order, with its own counts at the end
+        mine = [r for r in rows if r[0] == str(i)]
+        assert [int(r[1]) for r in mine] == list(range(int(res.n_iter[i])))
+        assert int(mine[-1][-1]) == int(res.n_system[i])
+
+
+@pytest.mark.parametrize("verbose", [True, 2])
+def test_verbose_prints_each_problem_before_the_callback(capsys, verbose):
+    x0, args = exponential_batch(3)
+    order = []
+
+    def callback(info):
+        order.append("callback")
+        return info.problem == 2 and info.iteration == 0
+
+    res = piazzi.least_squares_batched(exponential, x0, args=args, verbose=verbose, callback=callback)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].split()[0] == "problem" and sum("problem" in line for line in lines) == 1
+    every = 1 if verbose is True else verbose
+    expected = sum(len(range(0, int(n), every)) for n in res.n_iter)
+    assert len(lines) - 1 == expected
+    assert res.message[2] == "stopped by callback"  # the callback still runs, after the printer, and still stops
+
+
+def test_print_progress_reprints_its_header_for_a_new_batched_run(capsys):
+    x0, args = exponential_batch(2)
+    printer = piazzi.print_progress()
+    piazzi.least_squares_batched(exponential, x0, args=args, callback=printer)
+    piazzi.least_squares_batched(exponential, x0, args=args, callback=printer)
+    assert sum(line.split()[0] == "problem" for line in capsys.readouterr().out.splitlines()) == 2
