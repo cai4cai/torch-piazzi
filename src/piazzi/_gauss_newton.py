@@ -354,6 +354,8 @@ def gauss_newton(
           residuals with :func:`piazzi.residual_model` and passes its other keyword arguments
           here.
         - :func:`piazzi.dogleg`: a trust-region method on the same systems.
+        - :func:`piazzi.least_squares_batched` and :func:`piazzi.least_squares_system_batched`: many independent
+          problems, each running this method.
 
     Example::
 

@@ -547,7 +547,7 @@ def test_least_squares_batched(device, dtype, placement, method):
         seen.append(p.device.type)
         return p[:, :1] * torch.exp(-p[:, 1:] * t) - y
 
-    def callback(i, info):
+    def callback(info):
         assert info.x.device.type == device and info.fun.device.type == device
 
     x0 = tensor([[1.0, 1.0]] * 3, device, dtype)

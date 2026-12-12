@@ -25,7 +25,7 @@ from ._gauss_newton import gauss_newton_requests
 from ._losses import Loss, check_loss, rho_and_derivatives
 from ._manifolds import Manifold
 from ._requests import SYSTEM, Requests
-from ._results import IterationInfo, OptimizeResult
+from ._results import Callback, IterationInfo, OptimizeResult
 from ._tensors import quiet_jvp_warnings, split_aux, transfer
 
 __all__ = ["BatchedOptimizeResult", "least_squares_batched", "least_squares_system_batched", "run_batched"]
@@ -216,8 +216,10 @@ def _system_replies(out: Any, k: int, has_aux: bool, solve_device, solve_dtype) 
             f"a batched system called on {k} points must return loss of shape ({k},), g of shape ({k}, n) and H of "
             f"shape ({k}, n, n); got {tuple(loss.shape)}, {tuple(g.shape)} and {tuple(H.shape)}"
         )
-    # One transfer each: the losses stay in their dtype (their rounding noise is the objective's), on the CPU.
-    losses = loss.detach().to("cpu").unbind()
+    # One transfer each: the losses stay in their dtype (their rounding noise is the objective's), on the CPU. They are
+    # copied, as g and H are (by the evaluator): a system may write into the same output buffers at every call, and
+    # each problem keeps its current loss across calls.
+    losses = loss.detach().to("cpu", copy=True).unbind()
     gs = transfer(g.detach(), solve_device, solve_dtype).unbind()
     Hs = transfer(H.detach(), solve_device, solve_dtype).unbind()
     if not has_aux:
@@ -233,7 +235,7 @@ def _value_replies(out: Any, k: int) -> list[torch.Tensor]:
     if not isinstance(out, torch.Tensor) or out.shape != (k,):
         shape = tuple(out.shape) if isinstance(out, torch.Tensor) else type(out).__name__
         raise ValueError(f"a batched value_fun called on {k} points must return losses of shape ({k},), not {shape}")
-    return list(out.detach().to("cpu").unbind())
+    return list(out.detach().to("cpu", copy=True).unbind())  # copied: value_fun may reuse its output buffer
 
 
 def _stack(results: list[OptimizeResult], device: torch.device, shape: torch.Size, dtype: torch.dtype):
@@ -262,10 +264,7 @@ def _stack(results: list[OptimizeResult], device: torch.device, shape: torch.Siz
     )
 
 
-BatchedCallback = Callable[[int, IterationInfo], "bool | None"]
-
-
-def _row_callback(callback: BatchedCallback | None, i: int, device: torch.device):
+def _row_callback(callback: Callback | None, i: int, device: torch.device):
     if callback is None:
         return None
 
@@ -274,7 +273,8 @@ def _row_callback(callback: BatchedCallback | None, i: int, device: torch.device
         info.x, info.fun, info.fun_start = info.x.to(device), info.fun.to(device), info.fun_start.to(device)
         if info.best_fun is not None:
             info.best_fun = info.best_fun.to(device)
-        return callback(i, info)
+        info.problem = i
+        return callback(info)
 
     return notify
 
@@ -289,7 +289,7 @@ def least_squares_system_batched(
     manifold: Manifold | None = None,
     bounds: tuple | None = None,
     value_fun: Callable | None = None,
-    callback: BatchedCallback | None = None,
+    callback: Callback | None = None,
     max_batch: int | None = None,
     solve_dtype: torch.dtype = torch.float64,
     solve_device: str | torch.device = "cpu",
@@ -334,9 +334,9 @@ def least_squares_system_batched(
             a tensor of shape ``(B, *shape)``, one row per problem. Default: ``None``
         value_fun (Callable, optional): ``value_fun(x, *args) -> loss`` of shape ``(k,)``, the loss alone, for the
             trial points that are only compared, as in :func:`piazzi.least_squares_system`. Default: ``None``
-        callback (Callable, optional): ``callback(i, info)``, called after every iteration of problem ``i`` with
-            its :class:`piazzi.IterationInfo` (its own iteration and counts); returning ``True`` stops problem ``i``
-            alone (``"stopped by callback"``). Default: ``None``
+        callback (Callable, optional): ``callback(info)``, called after every iteration of each problem with its own
+            :class:`piazzi.IterationInfo` (its iteration and counts), whose ``problem`` is the problem's row of ``x0``;
+            returning ``True`` stops that problem alone (``"stopped by callback"``). Default: ``None``
         max_batch (int, optional): the most points in one call of ``system`` or ``value_fun``: a larger group is
             split into several calls. ``None`` puts every pending problem of a kind in one call. Default: ``None``
         solve_dtype (torch.dtype, optional): the dtype of the normal equations. Default: ``torch.float64``
@@ -351,6 +351,8 @@ def least_squares_system_batched(
     See Also:
         - :func:`piazzi.least_squares_batched`: the same for batched residuals, with autodiff Jacobians.
         - :func:`piazzi.least_squares_system`: one problem.
+        - :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`: the solvers each problem runs, which document the
+          other keyword arguments.
 
     Example::
 
@@ -432,7 +434,7 @@ def least_squares_batched(
     has_aux: bool = False,
     manifold: Manifold | None = None,
     bounds: tuple | None = None,
-    callback: BatchedCallback | None = None,
+    callback: Callback | None = None,
     max_batch: int | None = None,
     **kwargs,
 ) -> BatchedOptimizeResult:
@@ -479,8 +481,8 @@ def least_squares_batched(
             points of a call with one batched ``plus`` (see :class:`piazzi.Manifold`). Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, shared or per problem, as in
             :func:`piazzi.least_squares_system_batched`. Default: ``None``
-        callback (Callable, optional): ``callback(i, info)`` after every iteration of problem ``i``, as in
-            :func:`piazzi.least_squares_system_batched`. Default: ``None``
+        callback (Callable, optional): ``callback(info)`` after every iteration of each problem, with
+            ``info.problem`` its row of ``x0``, as in :func:`piazzi.least_squares_system_batched`. Default: ``None``
         max_batch (int, optional): the most problems in one call (the autodiff call then holds ``n`` times as many
             rows). Default: ``None``
         **kwargs: other keyword arguments of :func:`piazzi.least_squares_system_batched` and of the method's
@@ -492,6 +494,8 @@ def least_squares_batched(
     See Also:
         - :func:`piazzi.least_squares_system_batched`: the same for a batched system that you assemble yourself.
         - :func:`piazzi.least_squares`: one problem.
+        - :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`: the solvers each problem runs, which document the
+          other keyword arguments.
 
     Example::
 

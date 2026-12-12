@@ -24,7 +24,7 @@ res.x, res.converged, res.message  # one row per problem
 
 Without `jac`, the Jacobian comes from forward-mode autodiff in one call of `fun` on the batch repeated `n` times (`n` the number of variables, or of tangent coordinates on a manifold), each copy moving along one coordinate. This relies on the rows being independent and needs no `vmap` of `fun`. On a manifold, the points move with the manifold's batched `plus` (see {class}`~piazzi.Manifold`). `jac(x, *args)` of shape `(k, m, n)` replaces it. {func}`piazzi.least_squares_system_batched` takes a batched system instead, `system(x, *args) -> (loss, g, H)` of shapes `(k,)`, `(k, n)` and `(k, n, n)`, and an optional batched `value_fun`.
 
-Robust losses, bounds (shared, or one row per problem), manifolds, `has_aux` and the keyword arguments of {func}`piazzi.gauss_newton` and {func}`piazzi.dogleg` work as for one problem. `callback(i, info)` is called after every iteration of problem `i` with its own {class}`~piazzi.IterationInfo`, and returning `True` stops that problem alone. `max_batch` caps the problems in one call, for functions whose batch would not fit in memory. Not supported yet: `method="trf"`, `x_scale`, `verbose`, and the generic minimisers (`lbfgs`, `bfgs`, `hzcg`).
+Robust losses, bounds (shared, or one row per problem), manifolds, `has_aux` and the keyword arguments of {func}`piazzi.gauss_newton` and {func}`piazzi.dogleg` work as for one problem. `callback(info)` is called after every iteration of each problem with its own {class}`~piazzi.IterationInfo`, whose `problem` is the problem's row of `x0`, and returning `True` stops that problem alone. `max_batch` caps the problems in one call, for functions whose batch would not fit in memory. Not supported yet: `method="trf"`, `x_scale`, `verbose`, and the generic minimisers (`lbfgs`, `bfgs`, `hzcg`).
 
 ## How it works, and what it costs
 
@@ -52,5 +52,5 @@ The float32 rigid registrations of the slow test `test_float32_registration_swee
 
 | Device | Loop (s) | Batched (s) | Speed-up | Problems not at the minimiser |
 |---|---:|---:|---:|---|
-| CPU | 15.4 to 16.4 | 1.2 to 1.3 | 12.4 to 13.0 | none, either way |
-| MPS | 42.4 to 43.8 | 1.3 to 1.4 | 31.5 to 32.8 | none, either way |
+| CPU | 15.8 to 16.7 | 1.25 to 1.41 | 11.7 to 13.0 | none, either way |
+| MPS | 45.4 to 49.0 | 1.37 to 1.47 | 30.8 to 34.5 | none, either way |

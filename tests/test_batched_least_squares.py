@@ -344,10 +344,10 @@ def test_callback_gets_each_problem_and_stops_it_alone():
     x0, (t, y) = exponential_batch(3)
     seen = []
 
-    def callback(i, info):
-        seen.append((i, info.iteration))
+    def callback(info):
+        seen.append((info.problem, info.iteration))
         info.x.fill_(99.0)  # the callback's own copy
-        return i == 1 and info.iteration == 1
+        return info.problem == 1 and info.iteration == 1
 
     before = x0.clone()
     res = piazzi.least_squares_batched(exponential, x0, args=(t, y), jac=exponential_jac, callback=callback)
@@ -404,3 +404,53 @@ def test_the_request_generators_take_the_arguments_of_the_solvers(public, reques
     """The batched runs call the generators with the solvers' keyword arguments: their signatures must not drift."""
     a, b = inspect.signature(public), inspect.signature(requests)
     assert list(a.parameters.values()) == list(b.parameters.values())
+
+
+def test_a_system_that_reuses_its_output_buffers_does_not_change_kept_losses():
+    """A fused system may write into the same output tensors at every call (AGENTS.md): the losses that the problems
+    keep across calls are copies, as g and H are."""
+    x0, args = exponential_batch(8)
+    x0[3] = torch.tensor([100.0, 10.0], dtype=D)
+    buffers = {}
+
+    def reuse(name, value):
+        if name not in buffers or buffers[name].shape != value.shape:
+            buffers[name] = torch.empty_like(value)
+        return buffers[name].copy_(value)
+
+    def system(p, t, y):
+        loss, g, H = exponential_system(p, t, y)
+        return reuse("loss", loss), reuse("g", g), reuse("H", H)
+
+    def value(p, t, y):
+        return reuse("value", exponential_value(p, t, y))
+
+    options = {"max_iter": 200, "max_step": 10.0}
+    res = piazzi.least_squares_system_batched(system, x0, args=args, value_fun=value, **options)
+    fresh = piazzi.least_squares_system_batched(
+        exponential_system, x0, args=args, value_fun=exponential_value, **options
+    )
+    assert [path(res.row(i)) for i in range(8)] == [path(fresh.row(i)) for i in range(8)]
+    torch.testing.assert_close(res.fun, fresh.fun, rtol=0, atol=0)
+
+
+def test_replies_do_not_alias_the_user_outputs():
+    """The losses sent to the problems are copies: a value_fun (or system) that writes into the same output buffer at
+    the next call must not change a loss a problem keeps, such as a rejected trial's, reused for a repeated point."""
+    from piazzi._batched import _system_replies, _value_replies
+
+    values = torch.tensor([1.0, 2.0, 3.0], dtype=D)
+    replies = _value_replies(values, 3)
+    loss, g, H = values.clone(), torch.ones(3, 2, dtype=D), torch.ones(3, 2, 2, dtype=D)
+    system = _system_replies((loss, g, H), 3, False, "cpu", D)
+    values.fill_(99.0)
+    loss.fill_(99.0)
+    assert [r.item() for r in replies] == [1.0, 2.0, 3.0]
+    assert [r[0].item() for r in system] == [1.0, 2.0, 3.0]
+
+
+def test_print_progress_works_as_a_batched_callback(capsys):
+    x0, args = exponential_batch(2)
+    res = piazzi.least_squares_batched(exponential, x0, args=args, callback=piazzi.print_progress())
+    assert res.converged.all()
+    assert capsys.readouterr().out.count("accepted") == int(res.n_iter.sum())

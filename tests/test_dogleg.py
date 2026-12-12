@@ -452,3 +452,33 @@ def test_box_dogleg_reports_a_non_finite_start_as_the_ellipsoid_does():
     x0 = torch.tensor([math.nan, 0.0], dtype=torch.float64)
     res = piazzi.least_squares(lambda x: x - 1.0, x0, method="dogleg", region="box", bounds=(-1.0, 2.0))
     assert not res.converged and res.message == "objective is not finite at x0"
+
+
+def test_a_repeated_trial_at_a_float64_minimiser_does_not_exhaust_the_rejections():
+    """At this minimiser the Gauss-Newton step (about 1e-9, inside the radius) raises the loss by a little more than
+    its rounding noise and is rejected; every later trial was that point again, until max_rejections ended the run
+    "too many rejected steps in a row", unconverged. The rejected trial is the Gauss-Newton step, below step_tol, and
+    its loss changed within the model's prediction and the noise: the run converges there, with no more evaluations
+    (found by the batched tests of #11)."""
+    gen = torch.Generator().manual_seed(0)
+    t = torch.linspace(0, 2, 24, dtype=torch.float64)
+    true = torch.stack(
+        [
+            1 + torch.rand(64, generator=gen, dtype=torch.float64),
+            0.5 + torch.rand(64, generator=gen, dtype=torch.float64),
+        ]
+    )
+    y = true[0][:, None] * torch.exp(-true[1][:, None] * t) + 0.01 * torch.randn(
+        64, 24, generator=gen, dtype=torch.float64
+    )
+    y1 = y[1]
+
+    def jac(p):
+        decay = torch.exp(-p[1] * t)
+        return torch.stack((decay, -p[0] * t * decay), dim=-1)
+
+    res = piazzi.least_squares(
+        lambda p: p[0] * torch.exp(-p[1] * t) - y1, torch.ones(2, dtype=torch.float64), jac=jac, method="dogleg"
+    )
+    assert (res.converged, res.message) == (True, "step below step_tol")
+    assert res.n_system + res.n_fun == 7  # as before the fix: no evaluation is added

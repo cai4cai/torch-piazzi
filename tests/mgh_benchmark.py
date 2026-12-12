@@ -73,11 +73,30 @@ def run(solver: str, problem: str, start: int) -> dict:
             result = solve(pb, x0, solver, adapter, budget)
         except torch.linalg.LinAlgError as err:  # singular normal equations of lm (issue 97); any other error is a bug
             return {"lre": 0.0, "converged": False, "evals": 0, "error": type(err).__name__}
-    cost = result.fun.item()
+    return score(pb, result.fun.item(), bool(result.converged), result.n_fun_grad + result.n_fun + result.n_system)
+
+
+def problem_and_starts(problem: str, dtype: torch.dtype = torch.float64):
+    """The benchmark problem of a run's name (``mgh.pb3`` or ``mgh.pb3:bounded``) and its three starts.
+
+    With bounds, the paper's starts projected onto them.
+    """
+    name, _, variant = problem.partition(":")
+    bounded = variant == "bounded"
+    # Only the bounded problems take the parameter: some unbounded ones are aliases, which take none.
+    pb = get_problem(name, dtype=dtype, **({"bounded": True} if bounded else {}))
+    starts = [pb.starts[s].clone() for s in STARTS]
+    if bounded:
+        assert pb.bounds is not None  # get_problem(bounded=True) gives the bounds
+        starts = [torch.minimum(torch.maximum(x0, pb.bounds[0]), pb.bounds[1]) for x0 in starts]
+    return pb, starts
+
+
+def score(pb, cost: float, converged: bool, evals: int) -> dict:
+    """A run's entry, as in the baseline: its correct digits of the cost, whether it converged, its evaluations."""
     lre = min(pb.log_relative_error(cost), MAX_DIGITS) if math.isfinite(cost) else 0.0
-    evals = result.n_fun_grad + result.n_fun + result.n_system
     # Rounded down, so that a run just below the threshold (3.96 digits) is unsolved here too.
-    return {"lre": math.floor(max(lre, 0.0) * 10) / 10, "converged": bool(result.converged), "evals": evals}
+    return {"lre": math.floor(max(lre, 0.0) * 10) / 10, "converged": converged, "evals": evals}
 
 
 def key(solver: str, problem: str, start: int) -> str:

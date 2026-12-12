@@ -324,6 +324,8 @@ def dogleg(
         - :func:`piazzi.gauss_newton`: Gauss-Newton and Levenberg-Marquardt on the same systems.
         - :func:`piazzi.least_squares`: the high-level interface, which runs this method with
           ``method="dogleg"``.
+        - :func:`piazzi.least_squares_batched` and :func:`piazzi.least_squares_system_batched`: many independent
+          problems, each running this method, with ``method="dogleg"``.
 
     Example::
 
@@ -641,6 +643,17 @@ def dogleg_requests(
                 assert model.gn_pred is not None  # set with the Gauss-Newton step that d_gn is
                 if below_noise(model.gn_pred, fn, f_val, trial.dtype):
                     return True, (True, "predicted decrease below rounding noise")
+                # The trial was the Gauss-Newton step itself, inside the region, and that step, the estimate of the
+                # distance to the minimiser, is below step_tol: the evidence that ends a run after an accepted step,
+                # here at the current point, which is checked. Its loss changed by no more than the model's own
+                # prediction and the rounding noise, which cannot tell the two points apart. Without this, every later
+                # trial was the same point (it lies inside the shrinking radius) and the run spent max_rejections
+                # there: at a float64 minimiser whose Gauss-Newton step (1e-9) raised the loss by 2.8e-18 against a
+                # noise of 2.6e-18 and a prediction of 3.3e-18, "too many rejected steps in a row", unconverged.
+                gn_trial = not trial.clipped and torch.equal(trial.direction, d_gn)
+                flat = fn - f_val <= rounding_noise(f_val, trial.dtype) + abs(model.gn_pred)
+                if gn_trial and flat and step_small(d_gn, x, manifold, step_tol, xtol):
+                    return True, (True, "step below step_tol")
             return True, None
 
     return (

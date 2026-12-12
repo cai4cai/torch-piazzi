@@ -50,6 +50,9 @@ class IterationInfo:
             ``zh_eta=0`` recover ordinary Armijo and report ``fun``).
             Other solvers and wrappers report ``fun`` (some SciPy methods can be non-monotone).
         n_linear_iter (int): iterations reported by built-in iterative linear solves so far.
+        problem (int or None): in a batched run (:func:`piazzi.least_squares_batched`), the row of ``x0`` of the
+            problem this iteration belongs to, whose own iteration and counts the other fields give; ``None`` for a
+            single problem.
     """
 
     iteration: int
@@ -63,6 +66,7 @@ class IterationInfo:
     n_system: int = 0
     best_fun: torch.Tensor | None = None
     n_linear_iter: int = 0
+    problem: int | None = None
 
     def __post_init__(self):
         if self.best_fun is None:
