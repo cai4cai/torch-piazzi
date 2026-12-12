@@ -40,7 +40,10 @@ def cases():
     for method in METHODS:
         for problem in bench.PROBLEMS + bench.BOUNDED_PROBLEMS:
             keys = [bench.key(method, problem, s) for s in bench.STARTS]
-            fast = all(bench.in_default_run(k, BASELINE[k]) for k in keys)
+            # Only lm's batches run by default (and in CI): the batched reductions round differently with other
+            # PyTorch versions, and a trf batch's path can then part from its single runs' (trf|mgh.pb12|2 took 75
+            # evaluations instead of 30 with the lowest supported PyTorch in CI, converging where the baseline did not).
+            fast = method == "lm" and all(bench.in_default_run(k, BASELINE[k]) for k in keys)
             yield pytest.param(method, problem, id=f"{method}|{problem}", marks=[] if fast else [pytest.mark.slow])
 
 
