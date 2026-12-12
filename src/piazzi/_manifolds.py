@@ -91,6 +91,15 @@ class Manifold:
     (:func:`torch.func.jacfwd`). Points may be passed flattened or in ``ambient_shape``, and
     ``plus`` returns the shape it was given.
 
+    ``plus`` also takes a batch of points: ``delta`` of shape ``(*batch, tangent_size)`` moves ``x`` of shape
+    ``(*batch, ambient_size)`` or ``(*batch, *ambient_shape)``, point by point, so a batched solve
+    (:func:`piazzi.least_squares_batched`) or :class:`piazzi.ResidualBlocks` moves many points in one call. The
+    leading dimensions of ``delta`` say which they are, so a single point is the case of a 1-D ``delta``.
+    :meth:`minus` and :meth:`entry_scale`, where a manifold overrides them, take a batch of points of shape
+    ``(*batch, *ambient_shape)`` or ``(*batch, ambient_size)`` too (:class:`piazzi.ResidualBlocks` calls them on the
+    blocks of a group): the ``ambient_shape`` tells the batch apart from the point, and a manifold without one
+    (:class:`piazzi.Euclidean` without a shape) measures a single point in :meth:`minus`.
+
     Attributes:
         ambient_shape (tuple of int or None): the shape a point is stored in, or ``None`` for
             any shape.
@@ -103,6 +112,20 @@ class Manifold:
         if self.ambient_shape is None:
             raise ValueError(f"{type(self).__name__} has no fixed size; give it a shape")
         return math.prod(self.ambient_shape)
+
+    def _batch_shape(self, x: torch.Tensor) -> tuple[int, ...]:
+        """The leading dimensions of ``x``: a point in ``ambient_shape`` or flattened, or a batch of either."""
+        shape = cast(tuple[int, ...], self.ambient_shape)  # set by every manifold that calls this
+        dims = tuple(x.shape)
+        if len(dims) >= len(shape) and dims[len(dims) - len(shape) :] == shape:
+            return dims[: len(dims) - len(shape)]
+        if dims and dims[-1] == self.ambient_size:
+            return dims[:-1]
+        if x.numel() == self.ambient_size:
+            return ()
+        raise ValueError(
+            f"{type(self).__name__}: a point has shape {shape} or {self.ambient_size} entries, got shape {dims}"
+        )
 
     def tangent_size(self, x: torch.Tensor) -> int:
         """Number of degrees of freedom at ``x``.
@@ -119,11 +142,13 @@ class Manifold:
         """Move ``x`` by a tangent vector (the retraction); a zero vector leaves it unchanged.
 
         Args:
-            x (Tensor): a point on the manifold, flattened or in ``ambient_shape``.
-            delta (Tensor): a tangent vector of shape ``(tangent_size(x),)``.
+            x (Tensor): a point on the manifold, flattened or in ``ambient_shape``, or a batch of points of shape
+                ``(*batch, ambient_size)`` or ``(*batch, *ambient_shape)``.
+            delta (Tensor): a tangent vector of shape ``(tangent_size(x),)``, or one per point, of shape
+                ``(*batch, tangent_size(x))``.
 
         Returns:
-            Tensor: the new point, with the shape of ``x``.
+            Tensor: the new point or points, with the shape of ``x``.
         """
         raise NotImplementedError
 
@@ -135,11 +160,11 @@ class Manifold:
         vector.
 
         Args:
-            y (Tensor): the target point.
-            x (Tensor): the base point.
+            y (Tensor): the target point, or a batch of points, as ``x``.
+            x (Tensor): the base point, or a batch of points, as for :meth:`plus`.
 
         Returns:
-            Tensor: a tangent vector of shape ``(tangent_size(x),)``.
+            Tensor: a tangent vector of shape ``(tangent_size(x),)``, or ``(*batch, tangent_size(x))``.
         """
         raise NotImplementedError
 
@@ -153,7 +178,7 @@ class Manifold:
         rows have norm 1. Optional: override it only for such points.
 
         Args:
-            x (Tensor): a point on the manifold.
+            x (Tensor): a point on the manifold, or a batch of points, as for :meth:`plus`.
 
         Returns:
             Tensor: non-negative sizes, shaped like ``x``.
@@ -199,13 +224,18 @@ class Euclidean(Manifold):
         self.ambient_shape = None if shape is None else ((shape,) if isinstance(shape, int) else tuple(shape))
 
     def tangent_size(self, x):
+        if self.ambient_shape is not None and x.numel() != self.ambient_size:
+            raise ValueError(
+                f"Euclidean{self.ambient_shape} has points of {self.ambient_size} entries, got one of {x.numel()}"
+            )
         return x.numel()
 
     def plus(self, x, delta):
-        return x + delta.reshape(x.shape)
+        return x + delta.reshape(x.shape)  # entry by entry: a batch is no different
 
     def minus(self, y, x):
-        return (y - x).reshape(-1)
+        # Without a shape, a point is the whole of x: a batch needs Euclidean(shape).
+        return (y - x).reshape(-1) if self.ambient_shape is None else (y - x).reshape(*self._batch_shape(x), -1)
 
 
 class Subset(Manifold):
@@ -241,10 +271,11 @@ class Subset(Manifold):
 
     def plus(self, x, delta):
         free = torch.as_tensor(self.free, dtype=torch.long, device=x.device)
-        return x.reshape(-1).index_add(0, free, delta.reshape(-1).to(x.dtype)).reshape(x.shape)
+        points = x.reshape(*delta.shape[:-1], self.ambient_size)
+        return points.index_add(-1, free, delta.to(x.dtype)).reshape(x.shape)
 
     def minus(self, y, x):
-        return (y - x).reshape(-1)[self.free]
+        return (y - x).reshape(*self._batch_shape(x), self.ambient_size)[..., self.free]
 
 
 # Taylor coefficients of A = sin(t)/t, B = (1 - cos t)/t^2, C = (t - sin t)/t^3 in powers of t^2.
@@ -482,9 +513,14 @@ def se3_log(T: torch.Tensor) -> torch.Tensor:
     return torch.cat([rho, omega], -1)
 
 
+def _apply(M: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """``M @ v`` for matrices ``(..., 3, 3)`` and vectors ``(..., 3)``, broadcast over the leading dimensions."""
+    return M @ v if M.dim() == 2 and v.dim() == 1 else (M @ v[..., None])[..., 0]
+
+
 def _rigid_inv(T):
-    Rt = T[:3, :3].T
-    return _make_se3(Rt, -Rt @ T[:3, 3])
+    Rt = T[..., :3, :3].mT
+    return _make_se3(Rt, -_apply(Rt, T[..., :3, 3]))
 
 
 def _make_se3(R, t):
@@ -543,12 +579,13 @@ class SO3(Manifold):
         return 3
 
     def plus(self, x, delta):
-        R, dR = x.reshape(3, 3), so3_exp(delta.reshape(3))
+        R, dR = x.reshape(*delta.shape[:-1], 3, 3), so3_exp(delta)
         return _orthonormalise(R @ dR if self.side == "right" else dR @ R, R).reshape(x.shape)
 
     def minus(self, y, x):
-        Rx, Ry = x.reshape(3, 3), y.reshape(3, 3)
-        return so3_log(Rx.T @ Ry if self.side == "right" else Ry @ Rx.T)
+        batch = self._batch_shape(x)
+        Rx, Ry = x.reshape(*batch, 3, 3), y.reshape(*batch, 3, 3)
+        return so3_log(Rx.mT @ Ry if self.side == "right" else Ry @ Rx.mT)
 
     def project(self, x):
         """The nearest rotation (the polar factor), or ``x`` itself if it is orthogonal to working precision.
@@ -612,30 +649,31 @@ class SE3(Manifold):
         return 6
 
     def plus(self, x, delta):
-        T = x.reshape(4, 4)
-        dR, dt = _se3_exp_parts(delta.reshape(6), screw=self.retraction == "exp")
+        T = x.reshape(*delta.shape[:-1], 4, 4)
+        dR, dt = _se3_exp_parts(delta, screw=self.retraction == "exp")
         if self.pivot is not None:
             c = self.pivot.to(dtype=x.dtype, device=x.device)
-            dt = dt + c - dR @ c
-        R, t = T[:3, :3], T[:3, 3]
+            dt = dt + c - _apply(dR, c)
+        R, t = T[..., :3, :3], T[..., :3, 3]
         if self.side == "right":
-            R_new, t_new = R @ dR, R @ dt + t
+            R_new, t_new = R @ dR, _apply(R, dt) + t
         else:
-            R_new, t_new = dR @ R, dR @ t + dt
+            R_new, t_new = dR @ R, _apply(dR, t) + dt
         R_new = _orthonormalise(R_new, R)
-        return torch.cat([torch.cat([R_new, t_new[:, None]], 1), T[3:]], 0).reshape(x.shape)
+        return torch.cat([torch.cat([R_new, t_new[..., None]], -1), T[..., 3:, :]], -2).reshape(x.shape)
 
     def minus(self, y, x):
-        Tx, Ty = x.reshape(4, 4), y.reshape(4, 4)
+        batch = self._batch_shape(x)
+        Tx, Ty = x.reshape(*batch, 4, 4), y.reshape(*batch, 4, 4)
         inc = _rigid_inv(Tx) @ Ty if self.side == "right" else Ty @ _rigid_inv(Tx)
-        dR, dt = inc[:3, :3], inc[:3, 3]
+        dR, dt = inc[..., :3, :3], inc[..., :3, 3]
         omega = so3_log(dR)
         if self.pivot is not None:
             c = self.pivot.to(dtype=x.dtype, device=x.device)
-            dt = dt - c + dR @ c
+            dt = dt - c + _apply(dR, c)
         if self.retraction == "exp":
-            dt = torch.linalg.solve(_se3_V(omega), dt)
-        return torch.cat([dt, omega])
+            dt = torch.linalg.solve(_se3_V(omega), dt[..., None])[..., 0]
+        return torch.cat([dt, omega], -1)
 
     def project(self, x):
         """``x`` with its rotation block replaced by the nearest rotation and its last row by ``[0, 0, 0, 1]``.
@@ -655,11 +693,12 @@ class SE3(Manifold):
     def entry_scale(self, x):
         # Rotation entries (and the constant bottom row) at 1; the translation at the size of
         # the vectors it is computed from: t itself, and the pivot it rotates about.
-        scale = torch.ones_like(x).reshape(4, 4)
-        size = x.reshape(4, 4)[:3, 3].norm()
+        batch = self._batch_shape(x)
+        scale = torch.ones_like(x).reshape(*batch, 4, 4)
+        size = x.reshape(*batch, 4, 4)[..., :3, 3].norm(dim=-1, keepdim=True)
         if self.pivot is not None:
             size = torch.maximum(size, self.pivot.to(dtype=x.dtype, device=x.device).norm())
-        scale[:3, 3] = size
+        scale[..., :3, 3] = size
         return scale.reshape(x.shape)
 
 
@@ -727,16 +766,28 @@ class Product(Manifold):
                 raise ValueError(f"block for {type(m).__name__} has {b.numel()} elements, expected {n}")
         return torch.cat([b.reshape(-1) for b in blocks])
 
+    def _batched_blocks(self, x, batch):
+        return x.reshape(*batch, self.ambient_size).split(self.sizes, dim=-1)
+
+    def _tangent_sizes(self, blocks):
+        """The tangent size of one point of each factor, from blocks of shape ``(*batch, size)``."""
+
+        def one(b, n):
+            return b.reshape(-1, n)[0] if b.numel() else b.new_zeros(n)
+
+        return [m.tangent_size(one(b, n)) for m, b, n in zip(self.manifolds, blocks, self.sizes, strict=True)]
+
     def plus(self, x, delta):
-        blocks = self._blocks(x)
-        tangent = [m.tangent_size(b) for m, b in zip(self.manifolds, blocks, strict=True)]
-        deltas = delta.reshape(-1).split(tangent)
+        batch = delta.shape[:-1]
+        blocks = self._batched_blocks(x, batch)
+        deltas = delta.split(self._tangent_sizes(blocks), dim=-1)
         out = [m.plus(b, d) for m, b, d in zip(self.manifolds, blocks, deltas, strict=True)]
-        return torch.cat(out).reshape(x.shape)
+        return torch.cat(out, -1).reshape(x.shape)
 
     def minus(self, y, x):
-        pairs = zip(self.manifolds, self._blocks(y), self._blocks(x), strict=True)
-        return torch.cat([m.minus(by, bx).reshape(-1) for m, by, bx in pairs])
+        batch = self._batch_shape(x)
+        pairs = zip(self.manifolds, self._batched_blocks(y, batch), self._batched_blocks(x, batch), strict=True)
+        return torch.cat([m.minus(by, bx).reshape(*batch, -1) for m, by, bx in pairs], -1)
 
     def project(self, x):
         # x is one flat point or a batch (n, ambient_size): project each factor's block over the batch.
@@ -750,8 +801,9 @@ class Product(Manifold):
         return torch.cat(out, -1).reshape(x.shape)
 
     def entry_scale(self, x):
-        blocks = zip(self.manifolds, self._blocks(x), strict=True)
-        return torch.cat([m.entry_scale(b).reshape(-1) for m, b in blocks]).reshape(x.shape)
+        batch = self._batch_shape(x)
+        blocks = zip(self.manifolds, self._batched_blocks(x, batch), strict=True)
+        return torch.cat([m.entry_scale(b).reshape(*batch, -1) for m, b in blocks], -1).reshape(x.shape)
 
 
 XScale = float | torch.Tensor | Sequence[float]
@@ -836,18 +888,16 @@ class Scaled(Manifold):
         self.ambient_shape = manifold.ambient_shape
 
     def _scale_for(self, x: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+        """The scale in the dtype and on the device of ``like``, a tangent vector (or a batch of them, ``(..., t)``)."""
         scale = self.scale.to(dtype=like.dtype, device=like.device)
-        if scale.ndim == 1 and scale.numel() != self.manifold.tangent_size(x):
-            raise ValueError(
-                f"scale has {scale.numel()} entries, the tangent space has {self.manifold.tangent_size(x)}"
-            )
+        if scale.ndim == 1 and scale.numel() != like.shape[-1]:
+            raise ValueError(f"scale has {scale.numel()} entries, the tangent space has {like.shape[-1]}")
         return scale
 
     def tangent_size(self, x):
         return self.manifold.tangent_size(x)
 
     def plus(self, x, delta):
-        delta = delta.reshape(-1)
         return self.manifold.plus(x, self._scale_for(x, delta) * delta)
 
     def minus(self, y, x):
@@ -875,7 +925,8 @@ class JacobianScaled(Manifold):
 
     Only a few points are remembered: the latest ones, and the point that the last step moved from (the solver's
     current point), which stays however many rejected trials are evaluated from it. A step from a point that was
-    never evaluated raises a :class:`ValueError`.
+    never evaluated raises a :class:`ValueError`. Its scale belongs to one run, so it moves one point at a time: it
+    takes no batch.
     """
 
     _KEEP = 4

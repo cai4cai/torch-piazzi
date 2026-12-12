@@ -5,6 +5,7 @@
 
 solvers
 least-squares
+batched
 separable
 manifolds
 sparse

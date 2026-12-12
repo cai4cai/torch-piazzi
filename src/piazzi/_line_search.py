@@ -3,9 +3,10 @@
 Provides:
 
 - :func:`cubic_interp`: cubic Hermite minimiser used by :func:`wolfe_search`.
-- :func:`backtrack` and :func:`quadratic_step`: the backtracking loop of the Armijo searches, here and in
-  :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`, and its quadratic interpolation; :func:`ceres_step`, the
-  interpolation of Ceres Solver's Armijo search, which the projected search of :func:`piazzi.dogleg` uses.
+- :func:`backtrack_steps` (run by :func:`backtrack`) and :func:`quadratic_step`: the backtracking loop of the Armijo
+  searches, here and in :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`, and its quadratic interpolation;
+  :func:`ceres_step`, the interpolation of Ceres Solver's Armijo search, which the projected search of
+  :func:`piazzi.dogleg` uses.
 - :func:`armijo_search`: cheap Armijo backtracking (one forward pass per rejected trial).
 - :func:`wolfe_search`: strong Wolfe bracketing and zoom with cubic interpolation.
 - :func:`hager_zhang_search`: the Hager-Zhang search of CG_DESCENT, with approximate Wolfe conditions.
@@ -28,13 +29,14 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 from ._arguments import check_integer
+from ._requests import Requests, drive, relay
 from ._stopping import rounding_noise, unmoved, within
 from ._tensors import detach_tree, host_scalars
 
@@ -161,14 +163,9 @@ def ceres_armijo(f: float, f0: float, t: float, slope: float) -> bool:
     return math.isfinite(f) and f < f0 and f <= f0 + CERES_SUFFICIENT_DECREASE * t * slope
 
 
-def projected_armijo_search(
-    f0: float,
-    slope: float,
-    f_first: float,
-    to_bound: float,
-    evaluate: Callable[[float], float | None],
-    max_evaluations: int,
-) -> tuple[float, float]:
+def projected_armijo_steps(
+    f0: float, slope: float, f_first: float, to_bound: float, max_evaluations: int
+) -> Generator[float, float | None, tuple[float, float]]:
     """Ceres's projected Armijo line search along ``a -> P(x + a s)``, from a first trial at ``a = 1``.
 
     The projected search of :func:`piazzi.dogleg` and :func:`piazzi.gauss_newton` with bounds. The test is
@@ -176,8 +173,9 @@ def projected_armijo_search(
     :func:`ceres_step`, except after a trial that a bound cut (``a > to_bound``, the step to the first bound along
     ``s``): then it is ``to_bound``, whose point is not projected, so that it keeps the direction of ``s`` and the next
     point can pin that bound. Ceres backtracks along the projected path alone, which from near a bound creeps towards
-    it in tiny steps (MGH 18 with bounds). ``evaluate(a)`` returns the loss at ``a``, or ``None`` to stop without
-    evaluating; ``max_evaluations`` counts the first trial (Ceres's ``max_num_line_search_step_size_iterations``).
+    it in tiny steps (MGH 18 with bounds). A generator of the steps (:func:`backtrack_steps`): it yields each step
+    ``a`` and receives its loss, or ``None`` to stop without evaluating; ``max_evaluations`` counts the first trial
+    (Ceres's ``max_num_line_search_step_size_iterations``).
 
     Returns:
         tuple: ``(a, f_a)``, the step and loss of the last trial evaluated.
@@ -186,8 +184,8 @@ def projected_armijo_search(
     def next_step(a: float, f_a: float) -> float:
         return to_bound if 0 < to_bound < a else ceres_step(a, f0, slope, f_a)
 
-    a, f_a, _ = backtrack(
-        1.0, f_first, lambda f, a: ceres_armijo(f, f0, a, slope), next_step, evaluate, max_evaluations - 1
+    a, f_a, _ = yield from backtrack_steps(
+        1.0, f_first, lambda f, a: ceres_armijo(f, f0, a, slope), next_step, max_evaluations - 1
     )
     return a, f_a
 
@@ -219,31 +217,70 @@ def projected_search(
     to_bound: float,
     faces: torch.Tensor | None,
     predict: Callable[[torch.Tensor], float],
-    evaluate_point: Callable[[torch.Tensor], tuple[torch.Tensor, Any, Any]],
+    evaluate_point: Callable[[torch.Tensor], Requests[tuple[torch.Tensor, Any, Any]]],
     max_evaluations: int,
-) -> tuple[float, float]:
-    """:func:`projected_armijo_search` along ``a -> P(x + a s)``, from the first trial in ``trial``.
+) -> Requests[tuple[float, float]]:
+    """:func:`projected_armijo_steps` along ``a -> P(x + a s)``, from the first trial in ``trial``.
 
     The projected search of :func:`piazzi.dogleg` and of Levenberg-Marquardt in :func:`piazzi.gauss_newton` with
-    bounds. Each point after the first is :meth:`Box.trial <piazzi._bounds.Box.trial>`, evaluated by
-    ``evaluate_point`` (a value-only evaluation where the solver has one), unless the model puts its change of the
-    loss (``predict`` of its step) within ``noise`` or rounding does not tell it apart from the last point or from
-    ``x``: the search then stops without evaluating. ``trial`` is updated to the last point evaluated.
+    bounds, as a generator of evaluation requests (:mod:`piazzi._requests`). Each point after the first is
+    :meth:`Box.trial <piazzi._bounds.Box.trial>`, evaluated by the requests of ``evaluate_point`` (a value-only
+    evaluation where the solver has one), unless the model puts its change of the loss (``predict`` of its step)
+    within ``noise`` or rounding does not tell it apart from the last point or from ``x``: the search then stops
+    without evaluating. ``trial`` is updated to the last point evaluated.
 
     Returns:
         tuple: ``(a, f_a)``, the step and loss of the last trial evaluated.
     """
 
-    def evaluate(a: float) -> float | None:
+    def evaluate(a: float) -> Requests[float | None]:
         x_a, s_a, clipped_a = box.trial(a, step_x, faces if a == to_bound else None)
         pred_a = predict(s_a)
         if abs(pred_a) <= noise or torch.equal(x_a, trial.x) or torch.equal(x_a, box.x):
             return None
         trial.x, trial.s, trial.clipped, trial.pred = x_a, s_a, clipped_a, pred_a
-        trial.f, trial.aux, trial.model = evaluate_point(x_a)
+        trial.f, trial.aux, trial.model = yield from evaluate_point(x_a)
         return trial.f.item()
 
-    return projected_armijo_search(f0, slope, trial.f.item(), to_bound, evaluate, max_evaluations)
+    steps = projected_armijo_steps(f0, slope, trial.f.item(), to_bound, max_evaluations)
+    return (yield from relay(steps, evaluate))
+
+
+def backtrack_steps(
+    t: float,
+    f_t: float,
+    sufficient: Callable[[float, float], bool],
+    next_step: Callable[[float, float], float],
+    max_backtracks: int,
+) -> Generator[float, float | None, tuple[float, float, bool]]:
+    """Backtrack from a first trial at step ``t`` with loss ``f_t`` until ``sufficient(f, t)`` holds.
+
+    The loop shared by the Armijo searches: :func:`armijo_search`, the Armijo backtracking of
+    :func:`piazzi.gauss_newton` and the projected search of :func:`piazzi.dogleg`. Each of them evaluates the first
+    trial itself, and keeps the points, auxiliary outputs and evaluation counts in its own evaluation. A generator: it
+    yields each step to try and receives its loss, or ``None`` to end the search without evaluating (a point that
+    rounding does not tell apart from one already seen, for example), after which the trial that failed remains the
+    last one. :func:`backtrack` runs it with a function, :func:`piazzi._requests.relay` inside a solver's requests.
+
+    Args:
+        t (float): the step of the first trial.
+        f_t (float): its loss.
+        sufficient (Callable): ``sufficient(f, t)``, the acceptance test of a trial.
+        next_step (Callable): ``next_step(t, f_t)``, the step to try after ``t`` failed.
+        max_backtracks (int): most evaluations after the first.
+
+    Returns:
+        tuple: ``(t, f_t, ok)``, the last trial evaluated and whether it passed ``sufficient``.
+    """
+    n = 0
+    while not sufficient(f_t, t) and n < max_backtracks:
+        t_next = next_step(t, f_t)
+        f_next = yield t_next
+        if f_next is None:
+            break
+        t, f_t = t_next, f_next
+        n += 1
+    return t, f_t, sufficient(f_t, t)
 
 
 def backtrack(
@@ -254,34 +291,8 @@ def backtrack(
     evaluate: Callable[[float], float | None],
     max_backtracks: int,
 ) -> tuple[float, float, bool]:
-    """Backtrack from a first trial at step ``t`` with loss ``f_t`` until ``sufficient(f, t)`` holds.
-
-    The loop shared by the Armijo searches: :func:`armijo_search`, the Armijo backtracking of
-    :func:`piazzi.gauss_newton` and the projected search of :func:`piazzi.dogleg`. Each of them evaluates the first
-    trial itself, and keeps the points, auxiliary outputs and evaluation counts in its own ``evaluate``.
-
-    Args:
-        t (float): the step of the first trial.
-        f_t (float): its loss.
-        sufficient (Callable): ``sufficient(f, t)``, the acceptance test of a trial.
-        next_step (Callable): ``next_step(t, f_t)``, the step to try after ``t`` failed.
-        evaluate (Callable): ``evaluate(t)``, the loss at step ``t``, or ``None`` to end the search without
-            evaluating (a point that rounding does not tell apart from one already seen, for example). The trial
-            that failed remains the last one.
-        max_backtracks (int): most evaluations after the first.
-
-    Returns:
-        tuple: ``(t, f_t, ok)``, the last trial evaluated and whether it passed ``sufficient``.
-    """
-    n = 0
-    while not sufficient(f_t, t) and n < max_backtracks:
-        t_next = next_step(t, f_t)
-        f_next = evaluate(t_next)
-        if f_next is None:
-            break
-        t, f_t = t_next, f_next
-        n += 1
-    return t, f_t, sufficient(f_t, t)
+    """:func:`backtrack_steps`, with ``evaluate(t)`` giving the loss at step ``t`` (or ``None`` to stop)."""
+    return drive(backtrack_steps(t, f_t, sufficient, next_step, max_backtracks), evaluate)
 
 
 NONMONOTONE_SEARCHES = ("gll", "zh_average")

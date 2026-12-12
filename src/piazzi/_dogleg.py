@@ -20,6 +20,7 @@ from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, rescales_vectors
 from ._progress import with_progress
+from ._requests import Requests, run
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, matvec
 from ._stopping import below_noise, rounding_noise, step_small, unmoved
@@ -323,6 +324,8 @@ def dogleg(
         - :func:`piazzi.gauss_newton`: Gauss-Newton and Levenberg-Marquardt on the same systems.
         - :func:`piazzi.least_squares`: the high-level interface, which runs this method with
           ``method="dogleg"``.
+        - :func:`piazzi.least_squares_batched` and :func:`piazzi.least_squares_system_batched`: many independent
+          problems, each running this method, with ``method="dogleg"``.
 
     Example::
 
@@ -333,6 +336,66 @@ def dogleg(
         >>> res.converged, torch.allclose(res.x, torch.tensor([2.0, 3.0], dtype=torch.float64))
         (True, True)
     """
+    return run(
+        dogleg_requests(
+            system,
+            x0,
+            dogleg_type=dogleg_type,
+            region=region,
+            bounds=bounds,
+            has_aux=has_aux,
+            manifold=manifold,
+            value_fun=value_fun,
+            max_iter=max_iter,
+            step_tol=step_tol,
+            ftol=ftol,
+            gtol=gtol,
+            xtol=xtol,
+            initial_radius=initial_radius,
+            max_radius=max_radius,
+            min_gain=min_gain,
+            max_rejections=max_rejections,
+            first_trial=first_trial,
+            max_line_search_iter=max_line_search_iter,
+            damping=damping,
+            solve_dtype=solve_dtype,
+            solve_device=solve_device,
+            linear_solver=linear_solver,
+            callback=callback,
+            verbose=verbose,
+        )
+    )
+
+
+def dogleg_requests(
+    system: Callable,
+    x0: torch.Tensor,
+    *,
+    dogleg_type: str = "traditional",
+    region: str = "ellipsoid",
+    bounds: tuple | torch.Tensor | None = None,
+    has_aux: bool = False,
+    manifold: Manifold | None = None,
+    value_fun: Callable | None = None,
+    max_iter: int = 100,
+    step_tol: float = 1e-5,
+    ftol: float = 0.0,
+    gtol: float = 0.0,
+    xtol: float = 0.0,
+    initial_radius: float = 1.0,
+    max_radius: float = 1e16,
+    min_gain: float = 1e-3,
+    max_rejections: int = 20,
+    first_trial: str = "auto",
+    max_line_search_iter: int = 20,
+    damping: str = "identity",
+    solve_dtype: torch.dtype = torch.float64,
+    solve_device: str | torch.device = "cpu",
+    linear_solver: LinearSolver | str | None = None,
+    callback: Callback | None = None,
+    verbose: bool | int = False,
+) -> Requests[OptimizeResult]:
+    """:func:`dogleg` as a generator of evaluation requests (:mod:`piazzi._requests`)."""
     check_choice("region", region, ("ellipsoid", "box"))
     box_region = region == "box"
     # A manifold that only rescales plain vectors (x_scale) keeps x, where the bounds are: it scales the step alone.
@@ -580,25 +643,38 @@ def dogleg(
                 assert model.gn_pred is not None  # set with the Gauss-Newton step that d_gn is
                 if below_noise(model.gn_pred, fn, f_val, trial.dtype):
                     return True, (True, "predicted decrease below rounding noise")
+                # The trial was the Gauss-Newton step itself, inside the region, and that step, the estimate of the
+                # distance to the minimiser, is below step_tol: the evidence that ends a run after an accepted step,
+                # here at the current point, which is checked. Its loss changed by no more than the model's own
+                # prediction and the rounding noise, which cannot tell the two points apart. Without this, every later
+                # trial was the same point (it lies inside the shrinking radius) and the run spent max_rejections
+                # there: at a float64 minimiser whose Gauss-Newton step (1e-9) raised the loss by 2.8e-18 against a
+                # noise of 2.6e-18 and a prediction of 3.3e-18, "too many rejected steps in a row", unconverged.
+                gn_trial = not trial.clipped and torch.equal(trial.direction, d_gn)
+                flat = fn - f_val <= rounding_noise(f_val, trial.dtype) + abs(model.gn_pred)
+                if gn_trial and flat and step_small(d_gn, x, manifold, step_tol, xtol):
+                    return True, (True, "step below step_tol")
             return True, None
 
-    return trust_region(
-        DoglegStrategy(),
-        run,
-        evaluator,
-        x,
-        manifold=manifold,
-        limits=limits,
-        projected=projected,
-        max_iter=max_iter,
-        max_rejections=max_rejections,
-        max_line_search_iter=max_line_search_iter,
-        first_trial=first_trial,
-        min_gain=min_gain,
-        step_tol=step_tol,
-        ftol=ftol,
-        gtol=gtol,
-        monotone=False,
-        solve_device=solve_device,
-        solve_dtype=solve_dtype,
+    return (
+        yield from trust_region(
+            DoglegStrategy(),
+            run,
+            evaluator,
+            x,
+            manifold=manifold,
+            limits=limits,
+            projected=projected,
+            max_iter=max_iter,
+            max_rejections=max_rejections,
+            max_line_search_iter=max_line_search_iter,
+            first_trial=first_trial,
+            min_gain=min_gain,
+            step_tol=step_tol,
+            ftol=ftol,
+            gtol=gtol,
+            monotone=False,
+            solve_device=solve_device,
+            solve_dtype=solve_dtype,
+        )
     )

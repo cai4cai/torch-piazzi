@@ -21,6 +21,7 @@ from ._evaluation import SystemEvaluator
 from ._line_search import ProjectedTrial, ceres_armijo, projected_search
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold
+from ._requests import Requests
 from ._results import OptimizeResult, RunReport
 from ._stopping import function_change_small, gradient_verdict, rounding_noise, start_verdict
 from ._tensors import retract, transfer
@@ -181,7 +182,7 @@ def trust_region(
     monotone: bool,
     solve_device: str | torch.device,
     solve_dtype: torch.dtype,
-) -> OptimizeResult:
+) -> Requests[OptimizeResult]:
     """Run a trust-region method from ``x`` (already checked against ``limits``) with ``strategy``.
 
     ``limits`` are the bounds (lower and upper, of the shape of ``x``) or None; ``projected`` says that the loop
@@ -193,10 +194,12 @@ def trust_region(
     ``"value"``, or ``"auto"`` (the full system after a first trial that was accepted at ``a = 1``, without
     backtracking). A trial point equal to the last rejected one reuses its loss and is never accepted itself; the
     projected search still runs from it unless the direction repeats too.
+
+    A generator of evaluation requests (:mod:`piazzi._requests`), which returns the result.
     """
-    eval_sys, eval_trial = evaluator.system, evaluator.trial
+    eval_sys, eval_trial = evaluator.request_system, evaluator.request_trial
     bounded = limits is not None
-    f, aux, mc = eval_sys(x)
+    f, aux, mc = yield from eval_sys(x)
 
     def result(n_iter: int, converged: bool, message: str) -> OptimizeResult:
         return run.result(x, f, aux, n_iter, converged, message)
@@ -275,9 +278,9 @@ def trust_region(
             assert rejected is not None
             f_new, mc_new = rejected[1], None
         elif rejections == 0 and full_first:
-            f_new, aux_new, mc_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = yield from eval_sys(x_new)
         else:
-            f_new, aux_new, mc_new = eval_trial(x_new)
+            f_new, aux_new, mc_new = yield from eval_trial(x_new)
         fn = f_new.item()
         trial_point = (x_new, f_new, d)  # before the line search: what a later trial is compared with
         searched = projected and moved and not identical and max_line_search_iter > 0 and slope < 0
@@ -285,7 +288,7 @@ def trust_region(
             assert box is not None and d_x is not None  # set above whenever projected is
             # Ceres's projected Armijo search from the trial above (a = 1): every further point is a value evaluation.
             trial = ProjectedTrial(x_new, s, clipped, pred, f_new, aux_new, mc_new)
-            a, fn = projected_search(
+            a, fn = yield from projected_search(
                 trial,
                 box,
                 f_val,
@@ -327,7 +330,7 @@ def trust_region(
             accept = accept and fn <= f_val
         fn_tested = fn
         if accept and bounded and mc_new is None:
-            f_new, aux_new, mc_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = yield from eval_sys(x_new)
             fn = f_new.item()
             # The system computes the loss on another code path than value_fun: within the rounding noise it is the
             # same decrease, and rejecting it would throw away the evaluation of the system.
@@ -337,7 +340,7 @@ def trust_region(
             full_first = accept and a == 1.0
         f_next = fn
         if accept and mc_new is None:
-            f_new, aux_new, mc_new = eval_sys(x_new)
+            f_new, aux_new, mc_new = yield from eval_sys(x_new)
             f_next = f_new.item()
         outcome = Trial(
             x=x_new,

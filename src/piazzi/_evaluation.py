@@ -8,7 +8,11 @@ from typing import Any
 import torch
 
 from ._local_quadratic_model import LocalQuadraticModel
+from ._requests import SYSTEM, VALUE, Evaluation, Requests
 from ._results import RunReport
+
+Evaluated = tuple[torch.Tensor, Any, LocalQuadraticModel]
+Trial = tuple[torch.Tensor, Any, LocalQuadraticModel | None]
 
 
 class SystemEvaluator:
@@ -23,6 +27,12 @@ class SystemEvaluator:
     model the solver keeps if it accepts the trial, rather than evaluating the system a second time at the same point.
     Every user function gets its own copy of the point, and every evaluation is recorded in the report
     (:meth:`RunReport.record`).
+
+    :meth:`request_system` and :meth:`request_trial` are the same evaluations for a solver written as a generator of
+    requests (:mod:`piazzi._requests`): they yield an :class:`~piazzi._requests.Evaluation`, and turn the raw output
+    that the driver sends back into ``(loss, aux, model)`` as :meth:`system` and :meth:`trial` do. In a batched run
+    the driver calls the batched functions, and ``system`` and ``value_fun`` are never called (``value_fun`` only
+    says whether there is one).
     """
 
     def __init__(
@@ -52,10 +62,16 @@ class SystemEvaluator:
         # User functions get their own copy: one that writes into its argument must not change the solver's point.
         return xv.reshape(self._shape).clone()
 
-    def system(self, xv: torch.Tensor) -> tuple[torch.Tensor, Any, LocalQuadraticModel]:
-        """Evaluate the system at ``xv``: its loss, aux and model on the solve side (one ``n_system``)."""
+    def call(self, request: Evaluation) -> Any:
+        """The raw output of the user's function for ``request``: the answer of a single-problem run."""
         with torch.no_grad():
-            out = self._system(self._point(xv))
+            if request.kind == SYSTEM:
+                return self._system(self._point(request.x))
+            assert self._value_fun is not None  # a value request is only made with a value_fun
+            return self._value_fun(self._point(request.x))
+
+    def finish_system(self, xv: torch.Tensor, out: Any) -> Evaluated:
+        """``(loss, aux, model)`` from the system's output ``out`` at ``xv``, counted and recorded."""
         self._counts.n_system += 1
         m = LocalQuadraticModel._from_system_output(out, self._has_aux, copy=False)
         if self._require_h is not None:
@@ -66,14 +82,32 @@ class SystemEvaluator:
         self._report.record(xv, m.loss)
         return m.loss, m.aux, model
 
-    def trial(self, xv: torch.Tensor) -> tuple[torch.Tensor, Any, LocalQuadraticModel | None]:
-        """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known."""
-        if self._value_fun is None:
-            return self.system(xv)
-        with torch.no_grad():
-            loss = self._value_fun(self._point(xv))
+    def finish_value(self, xv: torch.Tensor, loss: Any) -> Trial:
+        """``(loss, None, None)`` from ``value_fun``'s output at ``xv``, counted and recorded."""
         if isinstance(loss, tuple):  # a value_fun that also returns aux
             loss = loss[0]
         self._counts.n_fun += 1
         self._report.record(xv, loss)
         return loss.detach(), None, None
+
+    def system(self, xv: torch.Tensor) -> Evaluated:
+        """Evaluate the system at ``xv``: its loss, aux and model on the solve side (one ``n_system``)."""
+        return self.finish_system(xv, self.call(Evaluation(SYSTEM, xv, self)))
+
+    def trial(self, xv: torch.Tensor) -> Trial:
+        """Evaluate a trial point that is only compared: ``(loss, aux, model)``, the model None if not known."""
+        if self._value_fun is None:
+            return self.system(xv)
+        return self.finish_value(xv, self.call(Evaluation(VALUE, xv, self)))
+
+    def request_system(self, xv: torch.Tensor) -> Requests[Evaluated]:
+        """:meth:`system`, as a request."""
+        out = yield Evaluation(SYSTEM, xv, self)
+        return self.finish_system(xv, out)
+
+    def request_trial(self, xv: torch.Tensor) -> Requests[Trial]:
+        """:meth:`trial`, as a request."""
+        if self._value_fun is None:
+            return (yield from self.request_system(xv))
+        loss = yield Evaluation(VALUE, xv, self)
+        return self.finish_value(xv, loss)

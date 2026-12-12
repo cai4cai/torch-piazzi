@@ -18,6 +18,8 @@ SciPy-style entry points: give residuals or a scalar objective, choose the metho
 
    least_squares
    least_squares_system
+   least_squares_batched
+   least_squares_system_batched
    minimize
    finite_difference
 
@@ -64,6 +66,7 @@ to :func:`least_squares`.
 
    OptimizeResult
    IterationInfo
+   BatchedOptimizeResult
    print_progress
 
 :doc:`Robust losses <losses>`

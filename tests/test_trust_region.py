@@ -7,6 +7,7 @@ import torch
 
 import piazzi
 from piazzi._evaluation import SystemEvaluator
+from piazzi._requests import run as run_requests
 from piazzi._results import RunReport
 from piazzi._trust_region import Step, trust_region
 from piazzi.benchmark import get_problem
@@ -72,25 +73,27 @@ def test_an_identical_trial_is_neither_evaluated_nor_searched_again(bounded):
     run = RunReport(x0.shape, None)
     evaluator = SystemEvaluator(system, None, run, has_aux=False, solve_device="cpu", solve_dtype=D)
     strategy = FixedStep(torch.tensor([-1.0, -1.0], dtype=D))
-    res = trust_region(
-        strategy,
-        run,
-        evaluator,
-        x0,
-        manifold=None,
-        limits=bounds,
-        projected=bounds is not None,
-        max_iter=100,
-        max_rejections=5,
-        max_line_search_iter=20,
-        first_trial="system",
-        min_gain=0.0,
-        step_tol=1e-8,
-        ftol=0.0,
-        gtol=0.0,
-        monotone=False,
-        solve_device="cpu",
-        solve_dtype=D,
+    res = run_requests(
+        trust_region(
+            strategy,
+            run,
+            evaluator,
+            x0,
+            manifold=None,
+            limits=bounds,
+            projected=bounds is not None,
+            max_iter=100,
+            max_rejections=5,
+            max_line_search_iter=20,
+            first_trial="system",
+            min_gain=0.0,
+            step_tol=1e-8,
+            ftol=0.0,
+            gtol=0.0,
+            monotone=False,
+            solve_device="cpu",
+            solve_dtype=D,
+        )
     )
     assert (res.message, res.n_iter, strategy.rejections) == ("too many rejected steps in a row", 5, 5)
     assert res.n_system == len(points) == 2  # x0 and the one trial point
@@ -118,7 +121,7 @@ def run_loop(strategy, system, x0, bounds=None, **options):
         "solve_dtype": D,
     }
     settings.update(options)
-    return trust_region(strategy, run, evaluator, x0, **settings)
+    return run_requests(trust_region(strategy, run, evaluator, x0, **settings))
 
 
 class Steps:
