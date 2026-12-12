@@ -535,8 +535,9 @@ def test_varpro_and_correlation(device, dtype, jacobian, jacobian_mode):
 
 @device_dtype
 @placement
-@pytest.mark.parametrize("method", ["lm", "gn", "dogleg"])
-@pytest.mark.parametrize("x_scale", [None, "per-problem"])
+@pytest.mark.parametrize(
+    ("method", "x_scale"), [(m, xs) for m in ("lm", "gn", "dogleg") for xs in (None, "per-problem")] + [("trf", None)]
+)
 def test_least_squares_batched(device, dtype, placement, method, x_scale):
     """Each problem's state is on the CPU; the calls run on the device of x0, and the results come back to it."""
     t = torch.linspace(0, 4, 40, dtype=dtype, device=device)

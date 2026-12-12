@@ -2,7 +2,7 @@
 
 ``least_squares_batched`` runs the solvers of ``least_squares`` problem by problem, so on the MGH benchmark it must
 do as well as they do: each problem's three starts (``tests/mgh_benchmark.py``) form one batch, solved with
-``lm``, ``gn`` or ``dogleg`` and the settings of the MGH benchmark, and each row is held to the rules of
+``lm``, ``gn``, ``dogleg`` or ``trf`` and the settings of the MGH benchmark, and each row is held to the rules of
 ``tests/test_mgh_benchmark.py`` against the baseline entry of the same run (``tests/mgh_baseline.json``). The
 residuals of a batch are those of the benchmark problem, point by point, so a row differs from its single run only
 by the batched reductions of the loss and the normal equations: a few runs that depend abruptly on rounding
@@ -21,7 +21,7 @@ from test_mgh_benchmark import BASELINE, DIGITS_SLACK, EVALS_SLACK
 
 import piazzi
 
-METHODS = ("lm", "gn", "dogleg")
+METHODS = ("lm", "gn", "dogleg", "trf")
 BUDGET = 1000  # MGH_RESIDUAL_BUDGET, the iterations of the residual solvers in the MGH benchmark
 
 # Runs whose single and batched paths part on the last bits of the loss, where the path depends abruptly on rounding:
@@ -30,6 +30,9 @@ BUDGET = 1000  # MGH_RESIDUAL_BUDGET, the iterations of the residual solvers in 
 BATCH_SENSITIVE = {
     "lm|mgh.pb9|3",  # Gaussian from 100 x0: 251 evaluations batched; 112 to 606 alone from starts one ulp apart
     "lm|mgh.pb26|1",  # trigonometric from x0: 59 batched; 37 to 49 alone from starts one ulp apart (unsolved both ways)
+    # Brown almost-linear from 100 x0 has two minimisers: batched, trf ends at the local one (cost 0.5, converged, as
+    # the benchmark accepts for it); alone, starts one ulp apart end at the optimum (4 of 8) or there (3 of 8).
+    "trf|mgh.pb27|3",
 }
 
 

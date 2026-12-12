@@ -13,9 +13,12 @@ import torch
 import piazzi
 from piazzi._dogleg import dogleg_requests
 from piazzi._gauss_newton import gauss_newton_requests
+from piazzi._trf import trf_requests
 
 D = torch.float64
-METHODS = ["lm", "gn", "dogleg"]
+METHODS = ["lm", "gn", "dogleg", "trf"]
+NO_MAX_STEP = ("dogleg", "trf")  # methods without max_step
+SCALABLE = ["lm", "gn", "dogleg"]  # methods that take x_scale
 
 
 def exponential(p, t, y):
@@ -89,7 +92,7 @@ def test_each_problem_follows_its_single_problem_path(method):
     point, bit for bit, when the batched functions compute each row as a call of one row does (here, on the CPU)."""
     x0, args = exponential_batch(64)
     x0[3] = torch.tensor([100.0, 10.0], dtype=D)  # a far start, with rejected trials
-    options = {"method": method, "max_iter": 200, **({} if method == "dogleg" else {"max_step": 10.0})}
+    options = {"method": method, "max_iter": 200, **({} if method in NO_MAX_STEP else {"max_step": 10.0})}
     res = piazzi.least_squares_system_batched(exponential_system, x0, args=args, value_fun=exponential_value, **options)
     singles = alone_system(exponential_system, x0, args, exponential_value, **options)
     assert [path(res.row(i)) for i in range(64)] == [path(s) for s in singles]
@@ -165,7 +168,7 @@ def test_a_finished_problem_is_never_evaluated_again(method):
         value_fun=value,
         method=method,
         max_iter=200,
-        **({} if method == "dogleg" else {"max_step": 10.0}),
+        **({} if method in NO_MAX_STEP else {"max_step": 10.0}),
     )
     assert torch.equal(calls["system"], res.n_system)
     assert torch.equal(calls["value"], res.n_fun)
@@ -337,7 +340,9 @@ def test_bounds_shared_and_per_problem(method):
     assert [path(res.row(i)) for i in range(6)] == [path(s) for s in singles]
     torch.testing.assert_close(res.x, torch.stack([s.x for s in singles]), rtol=0, atol=0)
     assert bool((res.x <= ub).all()) and bool((res.x >= lb).all())
-    assert bool((res.x[::2, 1] == 0.8).any())  # the tight bound is active
+    # The tight bound is active (trf's iterates stay strictly inside the box: within rounding of it).
+    on_bound = (res.x[::2, 1] - 0.8).abs() <= (1e-8 if method == "trf" else 0)
+    assert bool(on_bound.any())
 
 
 def test_callback_gets_each_problem_and_stops_it_alone():
@@ -382,7 +387,9 @@ def test_invalid_arguments():
     with pytest.raises(ValueError, match="leading dimension of size 3"):
         piazzi.least_squares_batched(exponential, x0, args=(t[:2], y))
     with pytest.raises(ValueError, match="method must be one of"):
-        piazzi.least_squares_batched(exponential, x0, args=(t, y), method="trf")
+        piazzi.least_squares_batched(exponential, x0, args=(t, y), method="dogbox")
+    with pytest.raises(ValueError, match="x_scale is not supported by method='trf'"):
+        piazzi.least_squares_batched(exponential, x0, args=(t, y), method="trf", x_scale=2.0)
     with pytest.raises(ValueError, match="verbose must be"):
         piazzi.least_squares_batched(exponential, x0, args=(t, y), verbose=-1)
     with pytest.raises(ValueError, match="x_scale='jac' is not supported in a batched run"):
@@ -400,7 +407,8 @@ def test_invalid_arguments():
 
 
 @pytest.mark.parametrize(
-    ("public", "requests"), [(piazzi.gauss_newton, gauss_newton_requests), (piazzi.dogleg, dogleg_requests)]
+    ("public", "requests"),
+    [(piazzi.gauss_newton, gauss_newton_requests), (piazzi.dogleg, dogleg_requests), (piazzi.trf, trf_requests)],
 )
 def test_the_request_generators_take_the_arguments_of_the_solvers(public, requests):
     """The batched runs call the generators with the solvers' keyword arguments: their signatures must not drift."""
@@ -498,14 +506,14 @@ X_SCALES = {
 }
 
 
-@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("method", SCALABLE)
 @pytest.mark.parametrize("kind", list(X_SCALES))
 def test_x_scale_gives_each_problem_its_single_problem_path(method, kind):
     """Each problem runs in its own scaled coordinates, exactly as least_squares_system with that problem's x_scale."""
     x0, args = exponential_batch(12)
     x0[3] = torch.tensor([100.0, 10.0], dtype=D)
     x_scale = X_SCALES[kind](12)
-    options = {"method": method, "max_iter": 200, **({} if method == "dogleg" else {"max_step": 10.0})}
+    options = {"method": method, "max_iter": 200, **({} if method in NO_MAX_STEP else {"max_step": 10.0})}
     res = piazzi.least_squares_system_batched(
         exponential_system, x0, args=args, value_fun=exponential_value, x_scale=x_scale, **options
     )
@@ -530,7 +538,7 @@ def test_x_scale_gives_each_problem_its_single_problem_path(method, kind):
     assert [path(res.row(i)) for i in range(12)] != [path(unscaled.row(i)) for i in range(12)]  # the scale acts
 
 
-@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("method", SCALABLE)
 def test_x_scale_with_bounds(method):
     x0, (t, y) = exponential_batch(6)
     x0[:, 1] = 0.5
@@ -553,7 +561,7 @@ def test_x_scale_with_bounds(method):
         torch.testing.assert_close(res.x[i], single.x, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("method", SCALABLE)
 def test_least_squares_batched_x_scale_matches_least_squares(method):
     """With autodiff, the batched run rescales the Jacobian in x, as least_squares does with jac: same to rounding."""
     x0, args = exponential_batch(16)

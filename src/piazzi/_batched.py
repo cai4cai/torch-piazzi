@@ -1,13 +1,13 @@
 """Batched runs: many independent problems, each with its own solver state, evaluated together.
 
 Each problem runs its own copy of a solver written as a generator of evaluation requests (:mod:`piazzi._requests`):
-:func:`piazzi.gauss_newton` (``method="lm"`` or ``"gn"``) or :func:`piazzi.dogleg`, the same code as a single problem
-runs, with its own damping or radius, acceptance, line search, stopping rules, counts and message. :func:`run_batched`
-collects the pending request of every unfinished problem, groups them by kind, and answers each group with one call
-of the user's batched function on just those rows. Each problem's state lives on the CPU, in the dtype of ``x0``; the
-points of a call move to the device of ``x0`` together, and the losses, gradients and curvatures of a call come back
-together (``g`` and ``H`` to the solve device in the solve dtype), so that the solver's per-problem decisions never
-wait on the device row by row.
+:func:`piazzi.gauss_newton` (``method="lm"`` or ``"gn"``), :func:`piazzi.dogleg` or :func:`piazzi.trf`, the same code as
+a single problem runs, with its own damping or radius, acceptance, line search, stopping rules, counts and message.
+:func:`run_batched` collects the pending request of every unfinished problem, groups them by kind, and answers each
+group with one call of the user's batched function on just those rows. Each problem's state lives on the CPU, in the
+dtype of ``x0``; the points of a call move to the device of ``x0`` together, and the losses, gradients and curvatures of
+a call come back together (``g`` and ``H`` to the solve device in the solve dtype), so that the solver's per-problem
+decisions never wait on the device row by row.
 """
 
 from __future__ import annotations
@@ -28,10 +28,11 @@ from ._progress import with_progress
 from ._requests import SYSTEM, Requests
 from ._results import Callback, IterationInfo, OptimizeResult
 from ._tensors import quiet_jvp_warnings, split_aux, transfer
+from ._trf import trf_requests
 
 __all__ = ["BatchedOptimizeResult", "least_squares_batched", "least_squares_system_batched", "run_batched"]
 
-BATCHED_METHODS = ("lm", "gn", "dogleg")
+BATCHED_METHODS = ("lm", "gn", "dogleg", "trf")
 
 
 @dataclass
@@ -354,8 +355,9 @@ def least_squares_system_batched(
     """Solve many independent problems given as one batched system, each with its own solver state.
 
     :func:`piazzi.least_squares_system` for ``B`` independent problems at once. Problem ``i`` starts from ``x0[i]``
-    and runs its own copy of the method (:func:`piazzi.gauss_newton` or :func:`piazzi.dogleg`): its own damping or
-    radius, step acceptance, line search, stopping rules, evaluation counts and message, as if it were solved alone.
+    and runs its own copy of the method (:func:`piazzi.gauss_newton`, :func:`piazzi.dogleg` or :func:`piazzi.trf`):
+    its own damping or radius, step acceptance, line search, stopping rules, evaluation counts and message, as if it
+    were solved alone.
     A problem that has stopped is never evaluated again, and no problem's progress waits for another's: each round,
     the problems that need a full evaluation are evaluated by one call of ``system`` on just their rows, and those
     that need a value-only evaluation by one call of ``value_fun``.
@@ -381,7 +383,8 @@ def least_squares_system_batched(
             of size ``B``, passed to ``system`` and ``value_fun`` with the rows of the problems in the call, in the
             same order as ``x``. Data shared by all problems belongs in a closure. A caller that needs each row's
             problem number passes ``torch.arange(B)`` here. Default: ``()``
-        method (str, optional): ``"lm"``, ``"gn"`` or ``"dogleg"``, as in :func:`piazzi.least_squares_system`.
+        method (str, optional): ``"lm"``, ``"gn"``, ``"dogleg"`` or ``"trf"``, as in
+            :func:`piazzi.least_squares_system`.
             Default: ``"lm"``
         has_aux (bool, optional): whether ``system`` also returns an auxiliary output. Default: ``False``
         manifold (Manifold, optional): keeps each problem's ``x`` on a manifold; ``plus`` is applied to one point at
@@ -404,11 +407,11 @@ def least_squares_system_batched(
             split into several calls. ``None`` puts every pending problem of a kind in one call. Default: ``None``
         solve_dtype (torch.dtype, optional): the dtype of the normal equations. Default: ``torch.float64``
         solve_device (str or torch.device, optional): where the normal equations are solved. Default: ``"cpu"``
-        **kwargs: other keyword arguments of the method's solver, :func:`piazzi.gauss_newton` or
-            :func:`piazzi.dogleg` (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...), applied to every
-            problem. ``verbose=True`` (or ``verbose=k``) prints each problem's iterations (every ``k``-th) with
-            :func:`piazzi.print_progress`, one header for the batch and the problem's row of ``x0`` in a first
-            column, before ``callback``.
+        **kwargs: other keyword arguments of the method's solver, :func:`piazzi.gauss_newton`,
+            :func:`piazzi.dogleg` or :func:`piazzi.trf` (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...),
+            applied to every problem. ``verbose=True`` (or ``verbose=k``) prints each problem's iterations (every
+            ``k``-th) with :func:`piazzi.print_progress`, one header for the batch and the problem's row of ``x0`` in
+            a first column, before ``callback``.
 
     Returns:
         BatchedOptimizeResult: the result of each problem, stacked.
@@ -416,8 +419,8 @@ def least_squares_system_batched(
     See Also:
         - :func:`piazzi.least_squares_batched`: the same for batched residuals, with autodiff Jacobians.
         - :func:`piazzi.least_squares_system`: one problem.
-        - :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`: the solvers each problem runs, which document the
-          other keyword arguments.
+        - :func:`piazzi.gauss_newton`, :func:`piazzi.dogleg` and :func:`piazzi.trf`: the solvers each problem runs,
+          which document the other keyword arguments.
 
     Example::
 
@@ -433,6 +436,8 @@ def least_squares_system_batched(
     """
     if method not in BATCHED_METHODS:
         raise ValueError(f"method must be one of {BATCHED_METHODS} in a batched run, not {method!r}")
+    if method == "trf" and x_scale is not None:
+        raise ValueError("x_scale is not supported by method='trf'; it scales its variables itself (see damping)")
     if not isinstance(x0, torch.Tensor) or not x0.is_floating_point() or x0.dim() < 1:
         raise TypeError("x0 must be a floating-point tensor of shape (B, *shape), one starting point per row")
     if x0.shape[0] == 0:
@@ -447,9 +452,9 @@ def least_squares_system_batched(
     if x_scale is not None:
         manifolds, system, value_fun, args = _with_x_scale(x_scale, manifold, batch, system, value_fun, args)
     host = x0.detach().to("cpu")
-    solver = dogleg_requests if method == "dogleg" else gauss_newton_requests
+    solver = {"dogleg": dogleg_requests, "trf": trf_requests}.get(method, gauss_newton_requests)
     options: dict[str, Any] = dict(kwargs)
-    if method != "dogleg":
+    if method in ("lm", "gn"):
         options["method"] = method
     rows = [
         solver(
@@ -543,7 +548,7 @@ def least_squares_batched(
             Default: ``1.0``
         curvature (str, optional): ``"irls"`` or ``"scipy"``, as in :func:`piazzi.residual_model`.
             Default: ``"irls"``
-        method (str, optional): ``"lm"``, ``"gn"`` or ``"dogleg"``. Default: ``"lm"``
+        method (str, optional): ``"lm"``, ``"gn"``, ``"dogleg"`` or ``"trf"``. Default: ``"lm"``
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output. Default: ``False``
         manifold (Manifold, optional): keeps each problem's ``x`` on a manifold; the autodiff Jacobian moves the
             points of a call with one batched ``plus`` (see :class:`piazzi.Manifold`). Default: ``None``
@@ -564,8 +569,8 @@ def least_squares_batched(
     See Also:
         - :func:`piazzi.least_squares_system_batched`: the same for a batched system that you assemble yourself.
         - :func:`piazzi.least_squares`: one problem.
-        - :func:`piazzi.gauss_newton` and :func:`piazzi.dogleg`: the solvers each problem runs, which document the
-          other keyword arguments.
+        - :func:`piazzi.gauss_newton`, :func:`piazzi.dogleg` and :func:`piazzi.trf`: the solvers each problem runs,
+          which document the other keyword arguments.
 
     Example::
 
