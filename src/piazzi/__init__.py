@@ -4,6 +4,7 @@ Named after Giuseppe Piazzi, who discovered Ceres in 1801; Gauss recovered it fr
 Piazzi's observations with the method of least squares.
 """
 
+from ._batched import BatchedOptimizeResult, least_squares_batched, least_squares_system_batched
 from ._dogleg import dogleg
 from ._finite_difference import finite_difference
 from ._gauss_newton import gauss_newton, levenberg_marquardt
@@ -45,6 +46,7 @@ __all__ = [
     "MINIMIZE_METHODS",
     "SE3",
     "SO3",
+    "BatchedOptimizeResult",
     "Euclidean",
     "IterationInfo",
     "LinearSolver",
@@ -66,7 +68,9 @@ __all__ = [
     "iterative_schur_solver",
     "lbfgs",
     "least_squares",
+    "least_squares_batched",
     "least_squares_system",
+    "least_squares_system_batched",
     "levenberg_marquardt",
     "lsmr_solver",
     "minimize",

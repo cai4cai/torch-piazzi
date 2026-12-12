@@ -11,6 +11,8 @@ setting.
 
 .. autofunction:: least_squares
 .. autofunction:: least_squares_system
+.. autofunction:: least_squares_batched
+.. autofunction:: least_squares_system_batched
 .. autofunction:: minimize
 .. autofunction:: finite_difference
 

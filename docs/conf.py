@@ -147,6 +147,8 @@ napoleon_type_aliases = {
     "ResidualBlocks": ":class:`piazzi.ResidualBlocks`",
     "BenchmarkProblem": ":class:`piazzi.benchmark.BenchmarkProblem`",
     "OptimizeResult": ":class:`piazzi.OptimizeResult`",
+    "BatchedOptimizeResult": ":class:`piazzi.BatchedOptimizeResult`",
+    "list of str": ":class:`list` of :class:`str`",
     "LinearSolver": ":data:`piazzi.LinearSolver`",
     "ModelPreconditioner": ":class:`piazzi.ModelPreconditioner`",
     "torch.dtype": ":class:`torch.dtype`",
