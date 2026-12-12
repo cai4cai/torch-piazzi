@@ -36,21 +36,27 @@ Batched products and reductions can round differently from one problem at a time
 
 ## Timings
 
-Fits of `a exp(-b t)` to 24 noisy samples, two parameters, from `(1, 1)`, with Levenberg-Marquardt: a loop over {func}`piazzi.least_squares` against one call of {func}`piazzi.least_squares_batched`. Medians of five runs after a warm-up, one CPU thread, an Apple M2 Pro, PyTorch 2.15.
+Fits of `a exp(-b t)` to 24 noisy samples, two parameters, from `(1, 1)`, with Levenberg-Marquardt (`lm`) and Trust Region Reflective (`trf`): a loop over {func}`piazzi.least_squares` against one call of {func}`piazzi.least_squares_batched`. Medians of five runs after a warm-up (three for the loops of 512 problems or more), one CPU thread, an Apple M2 Pro, PyTorch 2.15.
 
-| Device, dtype | Jacobian | Problems | Loop (ms) | Batched (ms) | Speed-up |
-|---|---|---:|---:|---:|---:|
-| CPU, float64 | analytic | 512 | 234 | 198 | 1.2 |
-| CPU, float64 | autodiff | 512 | 1,265 | 227 | 5.6 |
-| CPU, float64 | autodiff | 2,048 | 5,036 | 944 | 5.3 |
-| MPS, float32 | analytic | 512 | 3,548 | 282 | 12.6 |
-| MPS, float32 | autodiff | 2,048 | 20,408 | 1,150 | 17.7 |
+| Method | Device, dtype | Jacobian | Problems | Loop (ms) | Batched (ms) | Speed-up |
+|---|---|---|---:|---:|---:|---:|
+| `lm` | CPU, float64 | analytic | 512 | 234 | 198 | 1.2 |
+| `lm` | CPU, float64 | autodiff | 512 | 1,265 | 227 | 5.6 |
+| `lm` | CPU, float64 | autodiff | 2,048 | 5,036 | 944 | 5.3 |
+| `lm` | MPS, float32 | analytic | 512 | 3,548 | 282 | 12.6 |
+| `lm` | MPS, float32 | autodiff | 2,048 | 20,408 | 1,150 | 17.7 |
+| `trf` | CPU, float64 | analytic | 512 | 420 | 352 | 1.2 |
+| `trf` | CPU, float64 | autodiff | 2,048 | 5,751 | 1,552 | 3.7 |
+| `trf` | MPS, float32 | analytic | 512 | 4,606 | 436 | 10.6 |
+| `trf` | MPS, float32 | autodiff | 2,048 | 23,808 | 1,657 | 14.4 |
 
-With an analytic Jacobian on the CPU, the evaluation is so cheap that the per-problem work dominates either way. With autodiff, one batched forward-mode call replaces a `jacfwd` per problem. On MPS, where every small operation of the loop waits on the device, the batch moves that work to the CPU.
+With an analytic Jacobian on the CPU, the evaluation is so cheap that the per-problem work dominates either way (about 0.4 ms per problem for `lm` and 0.7 ms for `trf`, which does more work per iteration). With autodiff, one batched forward-mode call replaces a `jacfwd` per problem. On MPS, where every small operation of the loop waits on the device, the batch moves that work to the CPU.
 
-The float32 rigid registrations of the slow test `test_float32_registration_sweep_converges` (30 points on SE(3), 1,000 seeds for each of four ways of computing the residual), with Levenberg-Marquardt and autodiff, in one call of 1,000 problems per order against a loop:
+The float32 rigid registrations of the slow test `test_float32_registration_sweep_converges` (30 points on SE(3), 1,000 seeds for each of four ways of computing the residual), with autodiff, in one call of 1,000 problems per order against a loop (the ranges are over the four orders):
 
-| Device | Loop (s) | Batched (s) | Speed-up | Problems not at the minimiser |
-|---|---:|---:|---:|---|
-| CPU | 15.8 to 16.7 | 1.25 to 1.41 | 11.7 to 13.0 | none, either way |
-| MPS | 45.4 to 49.0 | 1.37 to 1.47 | 30.8 to 34.5 | none, either way |
+| Method | Device | Loop (s) | Batched (s) | Speed-up | Problems not at the minimiser |
+|---|---|---:|---:|---:|---|
+| `lm` | CPU | 15.8 to 16.7 | 1.25 to 1.41 | 11.7 to 13.0 | none, either way |
+| `lm` | MPS | 45.4 to 49.0 | 1.37 to 1.47 | 30.8 to 34.5 | none, either way |
+| `trf` | CPU | 27.2 to 28.7 | 2.87 to 3.08 | 9.2 to 9.7 | none, either way |
+| `trf` | MPS | 73.8 to 75.9 | 2.84 to 2.96 | 25.3 to 26.4 | none, either way |
