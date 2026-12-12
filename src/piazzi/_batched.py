@@ -475,8 +475,8 @@ def least_squares_batched(
             Default: ``"irls"``
         method (str, optional): ``"lm"``, ``"gn"`` or ``"dogleg"``. Default: ``"lm"``
         has_aux (bool, optional): whether ``fun`` also returns an auxiliary output. Default: ``False``
-        manifold (Manifold, optional): keeps each problem's ``x`` on a manifold; the autodiff Jacobian maps its
-            ``plus`` over the batch with :func:`torch.func.vmap`. Default: ``None``
+        manifold (Manifold, optional): keeps each problem's ``x`` on a manifold; the autodiff Jacobian moves the
+            points of a call with one batched ``plus`` (see :class:`piazzi.Manifold`). Default: ``None``
         bounds (tuple, optional): ``(lb, ub)``, shared or per problem, as in
             :func:`piazzi.least_squares_system_batched`. Default: ``None``
         callback (Callable, optional): ``callback(i, info)`` after every iteration of problem ``i``, as in
@@ -539,12 +539,12 @@ def least_squares_batched(
         eye = torch.eye(n, dtype=x.dtype, device=x.device)
         tangent = eye.repeat_interleave(k, dim=0)  # (n * k, n): row j * k + i is e_j
 
-        plus = None if manifold is None else torch.func.vmap(manifold.plus)
-        # Euclidean: the points themselves move; on a manifold, the tangent steps from them (zero, moving).
-        primal = repeated if plus is None else repeated.new_zeros(n * k, n)
+        # Euclidean: the points themselves move; on a manifold, the tangent steps from them (zero, moving), one per
+        # point of the batch through the manifold's batched plus.
+        primal = repeated if manifold is None else repeated.new_zeros(n * k, n)
 
         def at(p):
-            return (p if plus is None else plus(repeated, p)).reshape(n * k, *point_shape)
+            return (p if manifold is None else manifold.plus(repeated, p)).reshape(n * k, *point_shape)
 
         # jvp carries only tensors through has_aux: aux is split into its tensor leaves and the rest, kept here.
         static: dict[str, Any] = {}

@@ -515,3 +515,94 @@ def test_entry_scale():
     M = piazzi.Product(piazzi.SO3(), piazzi.Euclidean(2))
     x = M.join(T[:3, :3], v)
     assert torch.equal(M.entry_scale(x), torch.cat([torch.ones(9, dtype=D), v.abs()]))
+
+
+BATCHED_MANIFOLDS = {
+    "euclidean": lambda: piazzi.Euclidean(3),
+    "subset": lambda: piazzi.Subset(4, constant=[1, 3]),
+    "so3-right": lambda: piazzi.SO3(),
+    "so3-left": lambda: piazzi.SO3(side="left"),
+    "se3": lambda: piazzi.SE3(),
+    "se3-left-exp-pivot": lambda: piazzi.SE3(side="left", retraction="exp", pivot=[1.0, -2.0, 0.5]),
+    "product": lambda: piazzi.Product(piazzi.SE3(pivot=[0.0, 1.0, 0.0]), piazzi.Subset(2, constant=[0]), piazzi.SO3()),
+}
+
+
+def _random_points(M, batch, gen):
+    """Points of M for a batch: built point by point with plus from a base point."""
+    t = M.tangent_size(torch.zeros(M.ambient_size, dtype=torch.float64))
+    base = torch.zeros(M.ambient_size, dtype=torch.float64)
+    if isinstance(M, piazzi.Product):
+        base = M.join(
+            *[
+                torch.eye(4)
+                if isinstance(f, piazzi.SE3)
+                else torch.eye(3)
+                if isinstance(f, piazzi.SO3)
+                else torch.zeros(f.ambient_size)
+                for f in M.manifolds
+            ]
+        ).double()
+    elif isinstance(M, (piazzi.SO3, piazzi.SE3)):
+        base = torch.eye(math.isqrt(M.ambient_size), dtype=torch.float64).reshape(-1)
+    steps = torch.randn(*batch, t, generator=gen, dtype=torch.float64)
+    return torch.stack([M.plus(base, d) for d in steps.reshape(-1, t)]).reshape(*batch, M.ambient_size), t
+
+
+@pytest.mark.parametrize("name", list(BATCHED_MANIFOLDS))
+@pytest.mark.parametrize("batch", [(5,), (2, 3)])
+@pytest.mark.parametrize("ambient", [False, True])
+def test_batched_operations_match_one_point_at_a_time(name, batch, ambient):
+    """plus, minus and entry_scale on a batch, flat or in ambient_shape, give what they give point by point."""
+    M = BATCHED_MANIFOLDS[name]()
+    gen = torch.Generator().manual_seed(0)
+    x, t = _random_points(M, batch, gen)
+    y, _ = _random_points(M, batch, gen)
+    shape = M.ambient_shape if ambient else (M.ambient_size,)
+    x, y = x.reshape(*batch, *shape), y.reshape(*batch, *shape)
+    delta = 0.3 * torch.randn(*batch, t, generator=gen, dtype=torch.float64)
+    flat_x, flat_y = x.reshape(-1, *shape), y.reshape(-1, *shape)
+
+    moved = M.plus(x, delta)
+    assert moved.shape == x.shape
+    one = torch.stack([M.plus(a, d) for a, d in zip(flat_x, delta.reshape(-1, t), strict=True)])
+    torch.testing.assert_close(moved.reshape(-1, *shape), one, rtol=0, atol=1e-14)
+
+    diff = M.minus(y, x)
+    assert diff.shape == (*batch, t)
+    one = torch.stack([M.minus(b, a) for a, b in zip(flat_x, flat_y, strict=True)])
+    torch.testing.assert_close(diff.reshape(-1, t), one, rtol=0, atol=1e-12)
+    torch.testing.assert_close(M.plus(x, diff), y, rtol=0, atol=1e-12)  # minus inverts plus, point by point
+
+    scale = M.entry_scale(x)
+    one = torch.stack([M.entry_scale(a) for a in flat_x])
+    torch.testing.assert_close(scale.reshape(-1, *shape), one, rtol=0, atol=0)
+
+
+def test_batched_plus_has_the_derivative_of_one_point():
+    """Forward-mode autodiff through a batched plus, as least_squares_batched uses it, gives each point's Jacobian,
+    and no point depends on another's tangent vector."""
+    M = piazzi.SE3(pivot=[0.5, 0.0, -1.0])
+    gen = torch.Generator().manual_seed(1)
+    x, t = _random_points(M, (4,), gen)
+    zero = torch.zeros(4 * t, dtype=torch.float64)
+    with quiet_jvp_warnings():
+        J = torch.func.jacfwd(lambda d: M.plus(x, d.reshape(4, t)))(zero).reshape(4, M.ambient_size, 4, t)
+        for i in range(4):
+            Ji = torch.func.jacfwd(lambda d, i=i: M.plus(x[i], d))(torch.zeros(t, dtype=torch.float64))
+            torch.testing.assert_close(J[i, :, i], Ji, rtol=0, atol=1e-14)
+            others = [k for k in range(4) if k != i]
+            assert J[i][:, others].abs().max().item() == 0
+
+
+def test_euclidean_without_a_shape_moves_a_batch_but_measures_one_point():
+    M = piazzi.Euclidean()
+    x = torch.zeros(3, 2)
+    torch.testing.assert_close(M.plus(x, torch.ones(3, 2)), torch.ones(3, 2))
+    assert M.minus(torch.ones(3, 2), x).shape == (6,)  # one point: a batched minus needs Euclidean(shape)
+    assert piazzi.Euclidean(2).minus(torch.ones(3, 2), x).shape == (3, 2)
+
+
+def test_euclidean_with_a_shape_refuses_a_point_of_another_size():
+    with pytest.raises(ValueError, match=r"points of 3 entries, got one of 2"):
+        piazzi.least_squares(lambda x: x - 1, torch.zeros(2), manifold=piazzi.Euclidean(3))

@@ -25,7 +25,7 @@ class _Group(NamedTuple):
 
 
 class _BlockManifold(Manifold):
-    """The groups of blocks as one manifold, with ``plus`` batched over the blocks of a group (not a Python loop)."""
+    """The groups of blocks as one manifold; each group's blocks move together, by its manifold's batched ``plus``."""
 
     def __init__(self, groups: list[_Group]):
         self.groups = groups
@@ -36,6 +36,7 @@ class _BlockManifold(Manifold):
         return self._tangent
 
     def _apply(self, fn: Callable, x: torch.Tensor, *others: torch.Tensor, tangent: bool = False) -> torch.Tensor:
+        # Each group's blocks as one batch, (n, *shape), through the manifold's batched operations.
         out, offset, t_offset = [], 0, 0
         for g in self.groups:
             xb = x.reshape(-1)[offset : offset + g.n * g.size].reshape(g.n, *g.shape)
@@ -45,7 +46,7 @@ class _BlockManifold(Manifold):
                     extra.append(o.reshape(-1)[t_offset : t_offset + g.n * g.tangent].reshape(g.n, g.tangent))
                 else:  # the second point of minus
                     extra.append(o.reshape(-1)[offset : offset + g.n * g.size].reshape(g.n, *g.shape))
-            out.append(torch.vmap(fn(g.manifold))(xb, *extra).reshape(-1))
+            out.append(fn(g.manifold)(xb, *extra).reshape(-1))
             offset += g.n * g.size
             t_offset += g.n * g.tangent
         return torch.cat(out)
@@ -58,7 +59,7 @@ class _BlockManifold(Manifold):
         return self._apply(lambda m: m.minus, y, x)
 
     def project(self, x):
-        # Once per solve, outside vmap: each group's manifold projects its blocks as one batch (n, *shape).
+        # Once per solve: each group's manifold projects its blocks as one batch (n, *shape).
         out, offset = [], 0
         for g in self.groups:
             xb = x.reshape(-1)[offset : offset + g.n * g.size].reshape(g.n, *g.shape)
@@ -96,7 +97,8 @@ class ResidualBlocks:
             the ambient shape of its manifold (or flat if the manifold has none), and ``data`` is one slice of
             each tensor of ``data``.
         groups (sequence of tuple): ``(manifold, count)`` for each group of parameter blocks: the
-            :class:`piazzi.Manifold` of one block, with a fixed ``ambient_shape`` (for example
+            :class:`piazzi.Manifold` of one block, with a fixed ``ambient_shape`` and a ``plus`` (and, if overridden,
+            ``minus`` and ``entry_scale``) that take a batch of blocks (see :class:`piazzi.Manifold`; for example
             ``Product(SE3(), Euclidean(3))`` for a camera with its intrinsics, or :class:`piazzi.Subset` to keep
             some entries of a block fixed), and the number of blocks.
         index (sequence of Tensor): for each argument of ``residual``, an integer tensor of shape ``(n_obs,)`` with
