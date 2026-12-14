@@ -110,7 +110,6 @@ def move_slices(stack: Stack, motion: Tensor) -> Stack:
     rotation, shift = motion[:, :3, :3], motion[:, :3, 3]
     moved.slice_direction = rotation @ stack.slice_direction
     moved.slice_origin = (rotation @ (stack.slice_origin - centre)[..., None])[..., 0] + centre + shift
-    moved.reset_slice_affines()
     return moved
 
 
@@ -143,7 +142,6 @@ def acquire(
     motion: Sequence[Tensor],
     noise: float,
     generator: torch.Generator,
-    exact: bool = True,
 ) -> tuple[list[Stack], list[Stack]]:
     """Acquire each slice of ``stacks`` from ``volume`` at its pose moved by ``motion``, with Gaussian noise.
 
@@ -153,19 +151,18 @@ def acquire(
         motion (list of Tensor): per stack, the motion of each slice, of shape ``(nz, 4, 4)``.
         noise (float): the standard deviation of the noise, in the volume's intensities.
         generator (torch.Generator): the noise's generator, on the CPU.
-        exact (bool, optional): glibc's ``exp`` in the operator (:class:`SliceOperator`). Default: ``True``
 
     Returns:
-        tuple: the acquired stacks at the planned geometry, as read (:meth:`Stack.copied`), and the stacks with their
+        tuple: the acquired stacks at the planned geometry, as read, and the stacks with their
         slices at the true poses.
     """
     acquired, truth = [], []
     for stack, m in zip(stacks, motion, strict=True):
         moved = move_slices(stack, m)
-        data = SliceOperator([moved], volume, exact=exact).forward(volume.data)[0]
+        data = SliceOperator([moved], volume).forward(volume.data)[0]
         data = data + noise * torch.randn(data.shape, generator=generator, dtype=torch.float64).to(data.device)
         image = Image(data, stack.image.origin.clone(), stack.image.spacing.clone(), stack.image.direction.clone())
-        acquired.append(Stack(stack.name, image, stack.mask.clone(), stack.thickness, list(stack.numbers)).copied())
+        acquired.append(Stack(stack.name, image, stack.mask.clone(), stack.thickness, list(stack.numbers)))
         truth.append(moved)
     return acquired, truth
 

@@ -23,7 +23,7 @@ from torch import Tensor
 
 from ..._common import quiet_jvp_warnings
 from ._image import Image, sample_linear, sample_linear_gradient
-from ._itk_registration import Moving, RegistrationList, SliceBatch, _transform, euler_matrix, slice_batch
+from ._itk_registration import Moving, RegistrationList, SliceBatch, _transform, slice_batch
 from ._stacks import Stack
 
 if TYPE_CHECKING:
@@ -115,8 +115,7 @@ def register_piazzi(
         picks = [i for i, (si, _) in enumerate(rows) if si == s]
         if picks:
             planes = torch.tensor([rows[i][1] for i in picks], device=stack.image.data.device)
-            matrix = euler_matrix(transform[picks, :3, :3])  # simplereg's Euler3DTransform, as for NiftyMIC's
-            stack.move_slices(planes, matrix, result.x[picks, 3:], batch.centre[picks])
+            stack.move_slices(planes, transform[picks, :3, :3], result.x[picks, 3:], batch.centre[picks])
     del piazzi
     return out
 

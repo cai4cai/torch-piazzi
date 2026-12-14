@@ -4,19 +4,15 @@ Transcribed from ``itkRecursiveGaussianImageFilter.hxx``, ``itkRecursiveSeparabl
 ``itkRecursiveLineYvvGaussianImageFilter.hxx``, ``itkSmoothingRecursiveGaussianImageFilter.hxx``,
 ``itkSmoothingRecursiveYvvGaussianImageFilter.hxx`` and ``itkGradientRecursiveGaussianImageFilter.hxx`` (ITK is
 under the Apache License 2.0). Sigma is in mm; each pass filters every line along one axis of a ``(nz, ny, nx)``
-volume, with the recursions written in ITK's order of operations. ITK's axis ``d`` (x, y, z) is the tensor's
-dimension ``2 - d``.
+volume, in float64. ITK's axis ``d`` (x, y, z) is the tensor's dimension ``2 - d``.
 """
 
 from __future__ import annotations
 
 import math
-import struct
 
 import torch
 from torch import Tensor
-
-from . import _libm
 
 
 def _lines(volume: Tensor, axis: int) -> tuple[Tensor, int]:
@@ -117,135 +113,78 @@ def deriche(volume: Tensor, axis: int, sigma: float, spacing: float, order: int 
     return out.movedim(-1, dim)
 
 
-def _float32(volume: Tensor) -> Tensor:
-    """``volume`` stored in an ITK image of ``float`` and read back in ``double``."""
-    return volume.to(torch.float32).to(volume.dtype)
-
-
 def smoothing_recursive_gaussian(volume: Tensor, sigma: float, spacing: Tensor) -> Tensor:
-    """``SmoothingRecursiveGaussianImageFilter`` (order 0, no normalisation across scale): passes z, x, y.
-
-    Each pass computes in double, but ITK stores the images between passes, and the result, as
-    ``NumericTraits<double>::FloatType``, float32: so does this.
-    """
-    out = _float32(deriche(volume, 2, sigma, float(spacing[2])))
-    out = _float32(deriche(out, 0, sigma, float(spacing[0])))
-    return _float32(deriche(out, 1, sigma, float(spacing[1])))
+    """``SmoothingRecursiveGaussianImageFilter`` (order 0, no normalisation across scale): passes z, x, y."""
+    out = deriche(volume, 2, sigma, float(spacing[2]))
+    out = deriche(out, 0, sigma, float(spacing[0]))
+    return deriche(out, 1, sigma, float(spacing[1]))
 
 
-def gradient_recursive_gaussian(
-    volume: Tensor, sigma: float, spacing: Tensor, direction: Tensor, *, float_output: bool = False
-) -> Tensor:
+def gradient_recursive_gaussian(volume: Tensor, sigma: float, spacing: Tensor, direction: Tensor) -> Tensor:
     """``GradientRecursiveGaussianImageFilter`` with ``NormalizeAcrossScale`` and ``UseImageDirection``.
 
-    For each ITK axis ``d``: the first-order filter along ``d``, then order 0 along the other axes in increasing
-    order, each pass computed in double and stored in float32 (ITK's ``InternalRealType``); the last is divided by the
-    spacing along ``d`` in double. The vector of the three is then rotated into world axes as
-    ``TransformLocalVectorToPhysicalVector`` does, one product at a time.
-
-    With ``float_output``, the output image is ``VectorImage<float>``, as SimpleITK's ``GradientRecursiveGaussian``
-    returns it: the components are stored in float32 before the rotation, which sums in double, and after it.
-    (ITK's registration metrics use an image of double vectors, the default.)
+    For each ITK axis ``d``: the first-order filter along ``d``, then order 0 along the other axes, divided by the
+    spacing along ``d``; the vector of the three is then rotated into world axes
+    (``TransformLocalVectorToPhysicalVector``).
 
     Returns:
         Tensor: the world gradient (times sigma), of shape ``(nz, ny, nx, 3)``.
     """
     local = []
     for d in range(3):
-        g = _float32(deriche(volume, d, sigma, float(spacing[d]), order=1, normalize=True))
+        g = deriche(volume, d, sigma, float(spacing[d]), order=1, normalize=True)
         for a in range(3):
             if a != d:
-                g = _float32(deriche(g, a, sigma, float(spacing[a]), order=0, normalize=True))
-        local.append(_libm.divide(g, float(spacing[d])))
-    if float_output:
-        local = [_float32(g) for g in local]
-    world = []
-    for i in range(3):
-        acc = local[0] * float(direction[i, 0])
-        acc = acc + local[1] * float(direction[i, 1])
-        world.append(acc + local[2] * float(direction[i, 2]))
-    out = torch.stack(world, -1)
-    return _float32(out) if float_output else out
-
-
-def _f32(x: float) -> float:
-    """``x`` rounded to the nearest float32, as a C++ assignment to ``float`` does.
-
-    A float32 ``+``, ``-``, ``*`` or ``/`` of float32 operands, computed in double and rounded once to float32, is the
-    correctly rounded float32 result, so ``_f32(a * b)`` is C++'s ``float`` product of ``a`` and ``b``.
-    """
-    return struct.unpack("f", struct.pack("f", x))[0]
+                g = deriche(g, a, sigma, float(spacing[a]), order=0, normalize=True)
+        local.append(g / float(spacing[d]))
+    return torch.stack(local, -1) @ direction.to(torch.float64).T
 
 
 def _yvv_coefficients(sigma: float, spacing: float) -> tuple[float, float, float, float, list[list[float]]]:
-    """``RecursiveLineYvvGaussianImageFilter::SetUp``: ``B``, ``B1``, ``B2``, ``B3`` and Triggs-Sdika's matrix.
-
-    ITK 4.13 builds the module without ``WITH_DOUBLE``, so its scalar type is ``NumericTraits<double>::FloatType``,
-    float32: the sigma, the spacing, the coefficients and the matrix are float32 and every operation between them is
-    a float32 operation (the literals in ``q`` are double, so ``q`` is computed in double and rounded once).
-    """
-    f = _f32
-    sigmad = f(f(sigma) / f(spacing))
-    if sigmad >= 3.556:
-        q = f(0.9804 * (sigmad - 3.556) + 2.5091)
-    else:
-        q = f(0.0561 * sigmad * sigmad + 0.5784 * sigmad - 0.2568)
-    m0, m1, m2 = f(1.16680), f(1.10783), f(1.40586)
-    scale = f(f(m0 + q) * f(f(f(f(m1 * m1) + f(m2 * m2)) + f(f(2 * m1) * q)) + f(q * q)))
-    inner = f(f(f(f(f(2 * m0) * m1) + f(m1 * m1)) + f(m2 * m2)) + f(f(f(2 * m0) + f(4 * m1)) * q))
-    inner = f(inner + f(f(3 * q) * q))
-    b1 = f(f(q * inner) / scale)
-    b2 = f(f(f(-q * q) * f(f(m0 + f(2 * m1)) + f(3 * q))) / scale)
-    b3 = f(f(f(q * q) * q) / scale)
-    base = f(f(m0 * f(f(m1 * m1) + f(m2 * m2))) / scale)
-    b = f(base * base)
+    """``RecursiveLineYvvGaussianImageFilter::SetUp``: ``B``, ``B1``, ``B2``, ``B3`` and Triggs-Sdika's matrix."""
+    sigmad = sigma / spacing
+    q = 0.9804 * (sigmad - 3.556) + 2.5091 if sigmad >= 3.556 else 0.0561 * sigmad * sigmad + 0.5784 * sigmad - 0.2568
+    m0, m1, m2 = 1.16680, 1.10783, 1.40586
+    scale = (m0 + q) * (m1 * m1 + m2 * m2 + 2 * m1 * q + q * q)
+    b1 = q * (2 * m0 * m1 + m1 * m1 + m2 * m2 + (2 * m0 + 4 * m1) * q + 3 * q * q) / scale
+    b2 = -q * q * (m0 + 2 * m1 + 3 * q) / scale
+    b3 = q * q * q / scale
+    base = m0 * (m1 * m1 + m2 * m2) / scale
+    b = base * base
     mm = [
+        [-b3 * b1 + 1 - b3 * b3 - b2, (b3 + b1) * (b2 + b3 * b1), b3 * (b1 + b3 * b2)],
+        [b1 + b3 * b2, (1 - b2) * (b2 + b3 * b1), -b3 * (b3 * b1 + b3 * b3 + b2 - 1)],
         [
-            f(f(f(f(-b3 * b1) + 1) - f(b3 * b3)) - b2),
-            f(f(b3 + b1) * f(b2 + f(b3 * b1))),
-            f(b3 * f(b1 + f(b3 * b2))),
-        ],
-        [
-            f(b1 + f(b3 * b2)),
-            f(f(1 - b2) * f(b2 + f(b3 * b1))),
-            f(-b3 * f(f(f(f(b3 * b1) + f(b3 * b3)) + b2) - 1)),
-        ],
-        [
-            f(f(f(f(b3 * b1) + b2) + f(b1 * b1)) - f(b2 * b2)),
-            f(f(f(f(f(f(b1 * b2) + f(f(b3 * b2) * b2)) - f(f(b1 * b3) * b3)) - f(f(b3 * b3) * b3)) - f(b3 * b2)) + b3),
-            f(b3 * f(b1 + f(b3 * b2))),
+            b3 * b1 + b2 + b1 * b1 - b2 * b2,
+            b1 * b2 + b3 * b2 * b2 - b1 * b3 * b3 - b3 * b3 * b3 - b3 * b2 + b3,
+            b3 * (b1 + b3 * b2),
         ],
     ]
-    div = f(f(f(f(f(1 + b1) - b2) + b3) * f(f(f(1 - b1) - b2) - b3)) * f(f(1 + b2) + f(f(b1 - b3) * b3)))
-    mm = [[f(v / div) for v in row] for row in mm]
-    return b, b1, b2, b3, mm
+    div = (1 + b1 - b2 + b3) * (1 - b1 - b2 - b3) * (1 + b2 + (b1 - b3) * b3)
+    return b, b1, b2, b3, [[v / div for v in row] for row in mm]
 
 
 def yvv(volume: Tensor, axis: int, sigma: float, spacing: float) -> Tensor:
-    """``RecursiveLineYvvGaussianImageFilter`` along ITK axis ``axis``, in float32 as ITK 4.13 runs it.
-
-    The input is rounded to float32 and the recursion runs in float32 (see :func:`_yvv_coefficients`); the borders'
-    ``x / (1.0 - B1 - B2 - B3)`` divide by a double and round the quotient to float32, as C++ promotes them.
+    """``RecursiveLineYvvGaussianImageFilter`` along ITK axis ``axis``, in float64.
 
     Returns:
-        Tensor: the filtered volume, float32.
+        Tensor: the filtered volume, float64.
     """
-    lines, dim = _lines(volume.to(torch.float32), axis)
+    lines, dim = _lines(volume.to(torch.float64), axis)
     length = lines.shape[-1]
     if length < 4:
         raise ValueError("ITK's YVV Gaussian needs at least 4 voxels along each filtered axis")
     b, b1, b2, b3, mm = _yvv_coefficients(sigma, spacing)
-    den = ((1.0 - b1) - b2) - b3  # double
+    den = 1.0 - b1 - b2 - b3
     x = [lines[..., i] for i in range(length)]
-    out_v1 = _libm.divide(x[0].double(), den).float()
-    s0 = s1 = s2 = out_v1
+    s0 = s1 = s2 = x[0] / den
     causal = []
     for i in range(length):
-        value = ((x[i] + s0 * b1) + s1 * b2) + s2 * b3
+        value = x[i] + s0 * b1 + s1 * b2 + s2 * b3
         causal.append(value)
         s2, s1, s0 = s1, s0, value
-    u_p = _libm.divide(x[length - 1].double(), den).float()
-    v_p = _libm.divide(u_p.double(), den).float()
+    u_p = x[length - 1] / den
+    v_p = u_p / den
     vn0 = vn1 = vn2 = v_p
     for i in range(3):
         diff = causal[length - 1 - i] - u_p
@@ -255,14 +194,14 @@ def yvv(volume: Tensor, axis: int, sigma: float, spacing: float) -> Tensor:
     vn0, vn1, vn2 = vn0 * b, vn1 * b, vn2 * b
     out: list[Tensor] = [vn0] * length
     for i in range(length - 2, -1, -1):
-        value = ((causal[i] * b + vn0 * b1) + vn1 * b2) + vn2 * b3
+        value = causal[i] * b + vn0 * b1 + vn1 * b2 + vn2 * b3
         out[i] = value
         vn2, vn1, vn0 = vn1, vn0, value
     return torch.stack(out, -1).movedim(-1, dim)
 
 
 def smoothing_recursive_yvv(volume: Tensor, sigma: float, spacing: Tensor) -> Tensor:
-    """``SmoothingRecursiveYvvGaussianImageFilter[D, D]``: passes z, x, y in float32, the result cast to double."""
+    """``SmoothingRecursiveYvvGaussianImageFilter``: passes z, x, y."""
     out = yvv(volume, 2, sigma, float(spacing[2]))
     out = yvv(out, 0, sigma, float(spacing[0]))
     return yvv(out, 1, sigma, float(spacing[1])).to(volume.dtype)

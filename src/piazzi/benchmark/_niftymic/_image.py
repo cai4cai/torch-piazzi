@@ -21,8 +21,6 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from . import _libm
-
 # NIfTI's RAS world and ITK's LPS world differ by the sign of their first two axes.
 LPS = (-1.0, -1.0, 1.0)
 
@@ -189,59 +187,27 @@ def sample_linear_gradient(volume: Tensor, c: Tensor) -> Tensor:
     return torch.stack([gx, gy, gz], -1) * live.to(c.dtype)
 
 
-def resample(
-    source: Image, target: Image, interpolator: str = "nearest", default: float = 0.0, threads: int | None = None
-) -> Tensor:
+def resample(source: Image, target: Image, interpolator: str = "nearest", default: float = 0.0) -> Tensor:
     """``sitk.Resample(source, target, Euler3DTransform(), interpolator, default)``: ``source`` on ``target``'s grid.
 
-    As ITK 4.13's ``ResampleImageFilter`` computes it for a linear transform (``LinearThreadedGenerateData``): the
-    output is split into ``threads`` bands along its slowest axis of size above 1; each thread takes ``delta``, the
-    difference of the continuous indices in ``source`` of its first pixel and of the next one along x, and along each
-    row adds it to the continuous index of the row's first pixel, one pixel after the other. A pixel is inside if
-    ``-0.5 <= c < n - 0.5`` (``IsInsideBuffer``); nearest neighbour rounds with ``RoundHalfIntegerUp``. The identity
-    transform maps every point to itself exactly. The indices and points are ITK's
-    (:class:`~piazzi.benchmark._niftymic._itk_geometry.ItkGeometry`).
+    Each voxel of ``target`` is mapped to its continuous index ``c`` in ``source``; it is inside if
+    ``-0.5 <= c < n - 0.5`` (ITK's ``IsInsideBuffer``), and nearest neighbour rounds halves up (``RoundHalfIntegerUp``).
 
     Args:
         source (Image): the image to resample.
         target (Image): the grid, whose voxels are ignored.
         interpolator (str, optional): ``"nearest"`` or ``"linear"``. Default: ``"nearest"``
         default (float, optional): the value outside ``source``'s buffer. Default: ``0.0``
-        threads (int, optional): ITK's number of threads. Default: ITK's default
 
     Returns:
         Tensor: the resampled voxels, of shape ``target.data.shape``, in ``source.data``'s dtype.
     """
     from ._itk_geometry import ItkGeometry, round_half_integer_up
-    from ._itk_registration import itk_default_threads
 
-    threads = itk_default_threads() if threads is None else threads
-    device = target.data.device
     nx, ny, nz = target.size
-    t_geometry, s_geometry = ItkGeometry.of(target), ItkGeometry.of(source)
-
-    def to_source(index: Tensor) -> Tensor:
-        return s_geometry.point_to_continuous_index(t_geometry.index_to_point(index.to(torch.float64)))
-
-    # the first pixel of every row, (nz, ny, 3), and each row's thread's delta
-    k, j = torch.meshgrid(torch.arange(nz, device=device), torch.arange(ny, device=device), indexing="ij")
-    first = torch.stack([torch.zeros_like(k), j, k], -1)
-    axis = 2 if nz > 1 else (1 if ny > 1 else 0)
-    length = (nx, ny, nz)[axis]
-    per = math.ceil(length / threads)
-    band_start = (first[..., axis] // per) * per if axis > 0 else torch.zeros_like(k)
-    thread_first = first.clone()
-    if axis > 0:
-        thread_first[..., axis] = band_start
-        thread_first[..., :axis] = 0
-    step = thread_first.clone()
-    step[..., 0] += 1
-    delta = to_source(step) - to_source(thread_first)
-    start = to_source(first)
-    # c_i = c_{i-1} + delta, one addition after the other: cumsum on the CPU adds in order from the first term
-    terms = torch.cat([start[..., None, :], delta[..., None, :].expand(nz, ny, nx - 1, 3)], 2)
-    c = terms.cpu().cumsum(2).to(device)  # (nz, ny, nx, 3)
-    n = torch.tensor(source.size, dtype=torch.float64, device=device)
+    index = index_grid((nx, ny, nz), target.data.device)  # (nz, ny, nx, 3)
+    c = ItkGeometry.of(source).point_to_continuous_index(ItkGeometry.of(target).index_to_point(index))
+    n = torch.tensor(source.size, dtype=torch.float64, device=c.device)
     inside = ((c >= -0.5) & (c < n - 0.5)).all(-1)
     if interpolator == "nearest":
         index = torch.where(inside[..., None], round_half_integer_up(c).long(), torch.zeros_like(c, dtype=torch.long))
@@ -367,7 +333,7 @@ def read_nifti_itk(path: str | Path, pixel: str = "float64") -> Image:
         matrix = torch.tensor(struct.unpack_from("<12f", raw, 280), dtype=torch.float64).reshape(3, 4)
     pixdim = struct.unpack_from("<8f", raw, 76)
     spacing = torch.tensor([float(p) for p in pixdim[1:4]], dtype=torch.float64)
-    rotation = matrix[:, :3] / _libm.sqrt(matrix[:, :3].square().sum(0))
+    rotation = matrix[:, :3] / matrix[:, :3].square().sum(0).sqrt()
     translation = matrix[:, 3]
     flip = torch.tensor(LPS, dtype=torch.float64)
     return Image(data, flip * translation, spacing, flip[:, None] * rotation)

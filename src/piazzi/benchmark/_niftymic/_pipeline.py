@@ -69,7 +69,7 @@ def read_stacks(paths: Sequence[str | Path], masks: Sequence[str | Path], device
 def preprocess(stacks: Sequence[Stack]) -> tuple[list[Stack], Stack]:
     """Crop each stack to its mask (10, 10, 0 mm) and copy the first as the reference."""
     cropped = [crop_to_mask(s) for s in stacks]
-    return cropped, cropped[0].copied()  # reconstruct_volume.py: reference = Stack.from_stack(stacks[0])
+    return cropped, cropped[0].clone()  # reconstruct_volume.py: reference = Stack.from_stack(stacks[0])
 
 
 def register_volumes(stacks: Sequence[Stack], reference: Stack) -> list[Tensor]:
@@ -84,8 +84,6 @@ def register_volumes(stacks: Sequence[Stack], reference: Stack) -> list[Tensor]:
         t = lps_transform(t_ras)
         stack.move(t[:3, :3], t[:3, 3], torch.zeros_like(t[:3, 3]))  # an AffineTransform about the origin
         out.append(t)
-    for stack in stacks:  # VolumeToVolumeRegistration.get_stacks copies them: Slice.from_slice
-        stack.reset_slice_affines()
     return out
 
 
@@ -94,9 +92,7 @@ def reconstruct_volume(
     *,
     registration: str = "niftymic",
     registration_options: dict | None = None,
-    threads: int | None = None,
     srr_solver: str = "scipy",
-    exact: bool = True,
     record: bool = False,
     callback: Callable[[str, dict], None] | None = None,
 ) -> Reconstruction:
@@ -110,14 +106,9 @@ def reconstruct_volume(
             a golden-section line search, as NiftyMIC) or ``"piazzi"`` (:func:`piazzi.least_squares_batched`).
             Default: ``"niftymic"``
         registration_options (dict, optional): keyword arguments of the piazzi registration. Default: ``None``
-        threads (int, optional): ITK's number of threads, which sets the order of the sums of the registration's
-            metric, the adjoint operator and the resampling (ITK's default, as NiftyMIC runs it, if ``None``).
-            Default: ``None``
-        srr_solver (str, optional): the LSMR of the reconstructions: ``"scipy"`` (SciPy 1.3.0's, to the last bit,
-            as NiftyMIC) or ``"piazzi"`` (:func:`piazzi.lsmr_solver`). Default: ``"scipy"``
-        exact (bool, optional): glibc 2.28's ``exp`` in the acquisition operator, as NiftyMIC's image computes it
-            (its tables are downloaded once); ``False`` uses :func:`torch.exp`, and the results then differ from
-            NiftyMIC's in the last bits. Default: ``True``
+        srr_solver (str, optional): the LSMR of the reconstructions: ``"scipy"`` (:func:`scipy.sparse.linalg.lsmr`
+            on the CPU, as NiftyMIC) or ``"piazzi"`` (:func:`piazzi.lsmr_solver`, on the stacks' device).
+            Default: ``"scipy"``
         record (bool, optional): keep the intermediate volumes, masks and poses in ``steps``. Default: ``False``
         callback (Callable, optional): ``callback(step, info)`` after each step. Default: ``None``
 
@@ -154,7 +145,7 @@ def reconstruct_volume(
         batch, _ = slice_batch(stacks)  # the slices before they move, to measure where each optimiser ends
         clock[0] = time.perf_counter()  # not NiftyMIC's work: left out of the steps' times
         if registration == "niftymic":
-            result = register_itk(stacks, volume, mask, threads).result
+            result = register_itk(stacks, volume, mask).result
             evaluations = result.evaluations
         else:
             result = register_piazzi(stacks, volume, mask, **(registration_options or {})).result
@@ -169,29 +160,18 @@ def reconstruct_volume(
         )
         steps["correlation"][f"registration_{cycle + 1}"] = correlation(batch, Moving.of(volume, mask), result.x).cpu()
         clock[0] = time.perf_counter()
-        ncc = slice_ncc(stacks, volume, mask, threads, exact)
+        ncc = slice_ncc(stacks, volume, mask)
         stacks = reject_outliers(list(stacks), ncc, THRESHOLDS[cycle])
         if not stacks:
             raise RuntimeError("outlier rejection removed every slice")
         done(f"rejection_{cycle + 1}", ncc=ncc, deleted=[s.deleted.clone() for s in stacks])
         if cycle < 2:
-            data = tikhonov(
-                stacks,
-                grid,
-                ALPHA_CYCLES[cycle],
-                ITERATIONS_CYCLES,
-                x_scale,
-                threads=threads,
-                solver=srr_solver,
-                exact=exact,
-            )
+            data = tikhonov(stacks, grid, ALPHA_CYCLES[cycle], ITERATIONS_CYCLES, x_scale, solver=srr_solver)
             volume = grid.with_data(data)
             mask = sda_mask(stacks, grid, SIGMA)
             done(f"reconstruction_{cycle + 1}", volume=volume.data.clone(), mask=mask.clone())
     x_scale = float(volume.data.max())
-    data = tikhonov(
-        stacks, grid, ALPHA_FINAL, ITERATIONS_FINAL, x_scale, threads=threads, solver=srr_solver, exact=exact
-    )
+    data = tikhonov(stacks, grid, ALPHA_FINAL, ITERATIONS_FINAL, x_scale, solver=srr_solver)
     volume = grid.with_data(data)
     mask = sda_mask(stacks, grid, SIGMA)
     done("final", volume=volume.data.clone(), mask=mask.clone())
