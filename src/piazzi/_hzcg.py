@@ -11,7 +11,7 @@ import torch
 
 from ._arguments import check_choice, check_tolerances
 from ._evaluation import ScalarEvaluator
-from ._line_search import HZ_RESOLVED, curvature_steps, hager_zhang_lengths
+from ._line_search import HZ_RESOLVED, curvature_lengths, curvature_steps
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
 from ._requests import FUN_GRAD, Requests, relay, solver
@@ -379,7 +379,7 @@ _START, _ITERATE, _EVALUATE, _SEARCH = range(4)
 
 
 class ConjugateGradientPhases(ScalarPhases):
-    """The loop of :func:`hzcg` with the Hager-Zhang search as vectorised phases (a batched run's fast path).
+    """The loop of :func:`hzcg` with either curvature search as vectorised phases (a batched run's fast path).
 
     The problems at the same stage advance together on tensors with one row per problem (a
     :class:`piazzi._batch_driver.PhaseProgram`): the start of each iteration (its slope, step cap and first length), the
@@ -387,8 +387,9 @@ class ConjugateGradientPhases(ScalarPhases):
     the reuse of points already evaluated, the stopping rules, the cycle test and the direction update, with the rules
     of a single run written once (:func:`initial_length`, :func:`stationary_verdict`, :func:`hz_beta`,
     :func:`descends`). Each problem's line search runs the rules of a single run's,
-    :func:`piazzi._line_search.hager_zhang_lengths`, a generator on numbers whose questions (the loss and slope at a
-    step, whether two steps' points are told apart) the phases answer for all problems at once. Every rule of these
+    :func:`piazzi._line_search.curvature_lengths` (the Hager-Zhang or the strong Wolfe search), a generator on numbers
+    whose questions (the loss and slope at a step, whether two steps' points are told apart) the phases answer for all
+    problems at once. Every rule of these
     runs is implemented, so no problem is handed to its generator. The state is on the CPU, points and gradients in
     the dtype of ``x0``, decisions in float64.
     """
@@ -396,14 +397,13 @@ class ConjugateGradientPhases(ScalarPhases):
     @staticmethod
     def refuses(settings: dict[str, Any]) -> str | None:
         """Why the phases do not cover a run with these ``settings``, or None if they do."""
-        if settings["line_search"] != "hager_zhang":
-            return f"line_search={settings['line_search']!r}: they cover 'hager_zhang'"
         return None
 
     def __init__(self, driver, x: torch.Tensor, *, manifold, settings: dict[str, Any]):
         super().__init__(driver, x, manifold=manifold)
         self.max_iter, self.lr, self.eta = settings["max_iter"], settings["lr"], settings["eta"]
         self.c1, self.c2, self.hz_epsilon = settings["c1"], settings["c2"], settings["hz_epsilon"]
+        self.line_search = settings["line_search"]
         self.max_ls, self.max_step = settings["max_backtracks"], settings["max_step"]
         self.ftol, self.gtol, self.xtol = settings["ftol"], settings["gtol"], settings["xtol"]
         batch, dtype = x.shape[0], x.dtype
@@ -513,8 +513,17 @@ class ConjugateGradientPhases(ScalarPhases):
         f, slope, length, cap = (searching.take(t).tolist() for t in (self.f, self.slope, self.length, self.cap))
         dtype_eps = self.eps
         for k, i in enumerate(searching.tolist()):
-            self.rules[i] = hager_zhang_lengths(
-                f[k], slope[k], length[k], cap[k], self.c1, self.c2, self.hz_epsilon, self.max_ls, dtype_eps
+            self.rules[i] = curvature_lengths(
+                self.line_search,
+                f[k],
+                slope[k],
+                length[k],
+                cap[k],
+                self.c1,
+                self.c2,
+                self.hz_epsilon,
+                self.max_ls,
+                dtype_eps,
             )
         self._drive(dict.fromkeys(searching.tolist()))
 

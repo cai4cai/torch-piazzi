@@ -9,9 +9,11 @@ Provides:
   :func:`piazzi.dogleg` uses.
 - :func:`armijo_search`: cheap Armijo backtracking (one forward pass per rejected trial), a generator of evaluation
   requests that relays :func:`backtrack_steps`.
-- :func:`wolfe_steps`: strong Wolfe bracketing and zoom with cubic interpolation.
-- :func:`hager_zhang_steps`: the Hager-Zhang search of CG_DESCENT, with approximate Wolfe conditions.
-- :func:`curvature_steps`: one of the two, by name.
+- :func:`wolfe_lengths`, :func:`wolfe_steps`: strong Wolfe bracketing and zoom with cubic interpolation, as rules on
+  numbers and as steps.
+- :func:`hager_zhang_lengths`, :func:`hager_zhang_steps`: the Hager-Zhang search of CG_DESCENT, with approximate Wolfe
+  conditions.
+- :func:`curvature_lengths`, :func:`curvature_steps`: one of the two, by name.
 
 Evaluation counting and graph management stay in the solver: :func:`armijo_search` takes the solver's
 :class:`~piazzi._evaluation.ScalarEvaluator`, whose evaluations are generators of requests, and :func:`wolfe_steps` and
@@ -440,6 +442,193 @@ def armijo_search(
     return x_new, f_new, aux_new, g_new, t, x_first, False, True
 
 
+class _SearchEnded(Exception):
+    """Ends the Hager-Zhang search early; the search then falls back to its best point.
+
+    Raised once the trial budget is spent, or when a bracket end that must descend does not (the gradient is
+    inconsistent with the values).
+    """
+
+
+# The questions of the searches' rules on numbers (:func:`wolfe_lengths`, :func:`hager_zhang_lengths`): a trial step,
+# and whether two steps' points are told apart.
+HZ_TRIAL = "trial"
+HZ_RESOLVED = "resolved"
+
+
+def wolfe_lengths(
+    f_val: float,
+    gtd: float,
+    t_init: float,
+    t_max: float,
+    c1: float,
+    c2: float,
+    max_ls: int,
+) -> Generator[tuple, Any, tuple[int, float, bool]]:
+    """The rules of the strong Wolfe search on numbers: the step lengths to try, and which point it accepts.
+
+    A generator of questions about the line, which :func:`wolfe_steps` answers for one problem and the vectorised
+    phases of :func:`piazzi.hzcg` for each problem of a batch (``piazzi._hzcg.ConjugateGradientPhases``): it yields
+    ``(HZ_TRIAL, t)``, answered with the loss and the slope ``g_t^T d`` at the step ``t`` (floats), and
+    ``(HZ_RESOLVED, a, b)``, answered with whether the points at the steps ``a`` and ``b`` are within the resolution of
+    ``x``. It returns ``(i, t, ok)``: the index of the point it ends at (``0`` for ``x``, ``k`` for its ``k``-th
+    trial), its step, and whether it is acceptable. See :func:`wolfe_steps` for the rules.
+    """
+    # Every evaluated point; index 0 is the start.
+    alphas, values, slopes = [0.0], [f_val], [gtd]
+
+    def evaluate(t: float) -> Generator[tuple, Any, int]:
+        f_value, slope = yield HZ_TRIAL, t
+        alphas.append(t)
+        values.append(f_value)
+        slopes.append(slope)
+        return len(alphas) - 1
+
+    def armijo(i: int) -> bool:
+        return math.isfinite(values[i]) and values[i] <= f_val + c1 * alphas[i] * gtd
+
+    # ---- bracketing phase (Algorithm 3.5) ----
+    i_prev, ls_iter = 0, 0
+    bracket: list[int] = []  # the indices of the bracket's ends
+    done = False
+    t = t_init
+    i = yield from evaluate(t)
+    while ls_iter < max_ls:
+        f_new_v, gtd_new = values[i], slopes[i]
+        # Violation of Armijo, or the function went back up (monotone bracketing).
+        if not math.isfinite(f_new_v) or f_new_v > f_val + c1 * t * gtd or (ls_iter > 0 and f_new_v >= values[i_prev]):
+            bracket = [i_prev, i]
+            break
+        if abs(gtd_new) <= -c2 * gtd:
+            # Strong Wolfe conditions already satisfied.
+            bracket = [i]
+            done = True
+            break
+        if gtd_new >= 0:
+            # Derivative turned positive: bracket is [t, t_prev].
+            bracket = [i, i_prev]
+            break
+        if t >= t_max:
+            # Cannot expand beyond max_step: take this point (Armijo holds, curvature may not).
+            return i, t, True
+        # Expand: interpolate a new trial step in [t + 0.01*(t-t_prev), min(10*t, t_max)].
+        t_prev, f_prev, gtd_prev = alphas[i_prev], values[i_prev], slopes[i_prev]
+        min_step = min(t + 0.01 * (t - t_prev), t_max)
+        max_step = min(t * 10.0, t_max)
+        t_new = cubic_interp(t_prev, f_prev, gtd_prev, t, f_new_v, gtd_new, min_step, max_step)
+        i_prev = i
+        t = t_new
+        i = yield from evaluate(t)
+        ls_iter += 1
+
+    if ls_iter == max_ls and not done and not bracket:
+        # Budget exhausted during expansion without bracketing. The last trial was never put
+        # through the tests above: if it went back up (or is not finite), the previous trial,
+        # which satisfied Armijo with a descending slope, is the better point.
+        ok = t > 0 and armijo(i)
+        if alphas[i_prev] > 0 and (not ok or values[i] >= values[i_prev]):
+            return i_prev, alphas[i_prev], True
+        return i, t, ok
+
+    if done:
+        return bracket[0], alphas[bracket[0]], True
+
+    # ---- zoom phase (Algorithm 3.6) ----
+    low_pos = _lower_end(values[bracket[0]], values[bracket[-1]])
+    high_pos = 1 - low_pos
+    insuf_progress = False
+    while ls_iter < max_ls:
+        ends = [alphas[k] for k in bracket]
+        # Bracket collapsed below the resolution of x.
+        if (yield HZ_RESOLVED, ends[0], ends[1]):
+            break
+        # Cubic interpolation within the current bracket.
+        t = cubic_interp(
+            ends[0],
+            values[bracket[0]],
+            slopes[bracket[0]],
+            ends[1],
+            values[bracket[1]],
+            slopes[bracket[1]],
+            min(ends),
+            max(ends),
+        )
+        # Guard against insufficient progress (t lands too close to a boundary).
+        eps_bracket = 0.1 * (max(ends) - min(ends))
+        if min(max(ends) - t, t - min(ends)) < eps_bracket:
+            if insuf_progress or t >= max(ends) or t <= min(ends):
+                t = max(ends) - eps_bracket if abs(t - max(ends)) < abs(t - min(ends)) else min(ends) + eps_bracket
+                insuf_progress = False
+            else:
+                insuf_progress = True
+        else:
+            insuf_progress = False
+
+        i = yield from evaluate(t)
+        ls_iter += 1
+        f_new_v, gtd_new = values[i], slopes[i]
+
+        if not math.isfinite(f_new_v) or f_new_v > f_val + c1 * t * gtd or f_new_v >= values[bracket[low_pos]]:
+            # Armijo failed or not better than the current low: update the high end.
+            bracket[high_pos] = i
+            low_pos = _lower_end(values[bracket[0]], values[bracket[1]])
+            high_pos = 1 - low_pos
+        else:
+            if abs(gtd_new) <= -c2 * gtd:
+                # Strong Wolfe conditions satisfied.
+                return i, t, True
+            if gtd_new * (alphas[bracket[high_pos]] - alphas[bracket[low_pos]]) >= 0:
+                # Old high becomes new low.
+                bracket[high_pos] = bracket[low_pos]
+            # New point becomes the new low.
+            bracket[low_pos] = i
+
+    # Return the best Armijo-satisfying point found (strong Wolfe may not have been met).
+    best = bracket[low_pos]
+    return best, alphas[best], alphas[best] > 0 and armijo(best)
+
+
+def _steps_of(
+    rules: Generator[tuple, Any, tuple[int, float, bool]],
+    x: torch.Tensor,
+    f_val: float,
+    g: torch.Tensor,
+    aux,
+    d: torch.Tensor,
+    used_memory: bool,
+    manifold,
+    retract,
+) -> Generator[torch.Tensor, tuple[torch.Tensor, Any, torch.Tensor], tuple]:
+    """Answer the questions of a search's ``rules`` for one problem: the steps that :func:`wolfe_steps` yields.
+
+    Each trial is a point to evaluate; the points are kept to return the one the rules end at, with
+    ``(x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok)``.
+    """
+    pts_x, pts_f, pts_aux, pts_g = [x], [torch.tensor(f_val, dtype=g.dtype, device=g.device)], [aux], [g]
+    x_first: torch.Tensor | None = None
+    first_unmoved = False
+    answer: Any = None
+    while True:
+        try:
+            question = rules.send(answer)
+        except StopIteration as stop:
+            i, t, ok = stop.value
+            return pts_x[i], pts_f[i], pts_aux[i], pts_g[i], t, x_first, first_unmoved, ok
+        if question[0] == HZ_RESOLVED:
+            answer = _bracket_resolved(manifold, retract, x, d, question[1], question[2])
+            continue
+        x_t = retract(manifold, x, question[1] * d)
+        f_t, aux_t, g_t = yield x_t
+        answer = f_value, _ = host_scalars(f_t, dot(g_t, d))
+        pts_x.append(x_t)
+        pts_f.append(f_t)
+        pts_aux.append(aux_t)
+        pts_g.append(g_t)
+        if len(pts_x) == 2:  # the first trial
+            x_first = x_t if math.isfinite(f_value) else None
+            first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
+
+
 def wolfe_steps(
     x: torch.Tensor,
     f_val: float,
@@ -460,7 +649,8 @@ def wolfe_steps(
 
     A generator of plain steps: it yields each trial point and receives ``(f, aux, g)`` there, the value-and-gradient
     evaluation that the caller counts. A test drives it with a function; a solver relays it
-    (:func:`piazzi._requests.relay`) inside its requests.
+    (:func:`piazzi._requests.relay`) inside its requests. The rules are those of :func:`wolfe_lengths`, which works on
+    numbers: this generator answers its questions for one problem.
 
     Implements Nocedal and Wright (2006) Algorithms 3.5 and 3.6.  Every trial point requires
     a gradient evaluation (the curvature condition needs it), so all evaluations are counted
@@ -495,194 +685,8 @@ def wolfe_steps(
     Returns:
         tuple: ``(x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok)``
     """
-    # ---- bracketing phase (Algorithm 3.5) ----
-    t_prev, f_prev, gtd_prev = 0.0, f_val, gtd
-    g_prev: torch.Tensor = g
-    aux_prev = aux
-    x_prev: torch.Tensor = x
-    t = t_init
-    ls_iter = 0
-    bracket: list[float] = []
-    bracket_f: list[float] = []
-    bracket_x: list[torch.Tensor] = []
-    bracket_aux: list = []
-    bracket_g: list[torch.Tensor] = []
-    bracket_gtd: list[float] = []
-    done = False
-
-    x_new = retract(manifold, x, t * d)
-    f_new, aux_new, g_new = yield x_new
-    g_new_v: torch.Tensor = g_new
-    f_new_v, gtd_new = host_scalars(f_new, dot(g_new_v, d))
-    x_first = x_new if math.isfinite(f_new_v) else None
-    first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
-
-    while ls_iter < max_ls:
-        # Violation of Armijo, or the function went back up (monotone bracketing).
-        if not math.isfinite(f_new_v) or f_new_v > f_val + c1 * t * gtd or (ls_iter > 0 and f_new_v >= f_prev):
-            bracket = [t_prev, t]
-            bracket_f = [f_prev, f_new_v]
-            bracket_g = [g_prev, g_new_v]
-            bracket_aux = [aux_prev, aux_new]
-            bracket_x = [x_prev, x_new]
-            bracket_gtd = [gtd_prev, gtd_new]
-            break
-        if abs(gtd_new) <= -c2 * gtd:
-            # Strong Wolfe conditions already satisfied.
-            bracket = [t]
-            bracket_f = [f_new_v]
-            bracket_g = [g_new_v]
-            bracket_aux = [aux_new]
-            bracket_x = [x_new]
-            done = True
-            break
-        if gtd_new >= 0:
-            # Derivative turned positive: bracket is [t, t_prev].
-            bracket = [t, t_prev]
-            bracket_f = [f_new_v, f_prev]
-            bracket_g = [g_new_v, g_prev]
-            bracket_aux = [aux_new, aux_prev]
-            bracket_x = [x_new, x_prev]
-            bracket_gtd = [gtd_new, gtd_prev]
-            break
-        if t >= t_max:
-            # Cannot expand beyond max_step: take this point (Armijo holds, curvature may not).
-            return x_new, f_new, aux_new, g_new_v, t, x_first, first_unmoved, True
-        # Expand: interpolate a new trial step in [t + 0.01*(t-t_prev), min(10*t, t_max)].
-        min_step = min(t + 0.01 * (t - t_prev), t_max)
-        max_step = min(t * 10.0, t_max)
-        t_new = cubic_interp(t_prev, f_prev, gtd_prev, t, f_new_v, gtd_new, min_step, max_step)
-        t_prev, f_prev, gtd_prev = t, f_new_v, gtd_new
-        g_prev = g_new_v
-        aux_prev = aux_new
-        x_prev = x_new
-        t = t_new
-        x_new = retract(manifold, x, t * d)
-        f_new, aux_new, g_new = yield x_new
-        g_new_v = g_new
-        f_new_v, gtd_new = host_scalars(f_new, dot(g_new_v, d))
-        ls_iter += 1
-
-    if ls_iter == max_ls and not done and not bracket:
-        # Budget exhausted during expansion without bracketing. The last trial was never put
-        # through the tests above: if it went back up (or is not finite), the previous trial,
-        # which satisfied Armijo with a descending slope, is the better point.
-        ok = t > 0 and math.isfinite(f_new_v) and f_new_v <= f_val + c1 * t * gtd
-        if t_prev > 0 and (not ok or f_new_v >= f_prev):
-            return (
-                x_prev,
-                torch.tensor(f_prev, dtype=g.dtype, device=g.device),
-                aux_prev,
-                g_prev,
-                t_prev,
-                x_first,
-                first_unmoved,
-                True,
-            )
-        return x_new, f_new, aux_new, g_new_v, t, x_first, first_unmoved, ok
-
-    if done:
-        return (
-            bracket_x[0],
-            torch.tensor(bracket_f[0], dtype=g.dtype, device=g.device),
-            bracket_aux[0],
-            bracket_g[0],
-            bracket[0],
-            x_first,
-            first_unmoved,
-            True,
-        )
-
-    # ---- zoom phase (Algorithm 3.6) ----
-    low_pos = _lower_end(bracket_f[0], bracket_f[-1])
-    high_pos = 1 - low_pos
-    insuf_progress = False
-    while ls_iter < max_ls:
-        # Bracket collapsed below the resolution of x.
-        if _bracket_resolved(manifold, retract, x, d, bracket[0], bracket[1]):
-            break
-        # Cubic interpolation within the current bracket.
-        t = cubic_interp(
-            bracket[0],
-            bracket_f[0],
-            bracket_gtd[0],
-            bracket[1],
-            bracket_f[1],
-            bracket_gtd[1],
-            min(bracket),
-            max(bracket),
-        )
-        # Guard against insufficient progress (t lands too close to a boundary).
-        eps_bracket = 0.1 * (max(bracket) - min(bracket))
-        if min(max(bracket) - t, t - min(bracket)) < eps_bracket:
-            if insuf_progress or t >= max(bracket) or t <= min(bracket):
-                if abs(t - max(bracket)) < abs(t - min(bracket)):
-                    t = max(bracket) - eps_bracket
-                else:
-                    t = min(bracket) + eps_bracket
-                insuf_progress = False
-            else:
-                insuf_progress = True
-        else:
-            insuf_progress = False
-
-        x_new = retract(manifold, x, t * d)
-        f_new, aux_new, g_new = yield x_new
-        g_new_v = g_new
-        f_new_v, gtd_new = host_scalars(f_new, dot(g_new_v, d))
-        ls_iter += 1
-
-        if not math.isfinite(f_new_v) or f_new_v > f_val + c1 * t * gtd or f_new_v >= bracket_f[low_pos]:
-            # Armijo failed or not better than the current low: update the high end.
-            bracket[high_pos] = t
-            bracket_f[high_pos] = f_new_v
-            bracket_g[high_pos] = g_new_v
-            bracket_aux[high_pos] = aux_new
-            bracket_x[high_pos] = x_new
-            bracket_gtd[high_pos] = gtd_new
-            low_pos = _lower_end(bracket_f[0], bracket_f[1])
-            high_pos = 1 - low_pos
-        else:
-            if abs(gtd_new) <= -c2 * gtd:
-                # Strong Wolfe conditions satisfied.
-                return x_new, f_new, aux_new, g_new_v, t, x_first, first_unmoved, True
-            if gtd_new * (bracket[high_pos] - bracket[low_pos]) >= 0:
-                # Old high becomes new low.
-                bracket[high_pos] = bracket[low_pos]
-                bracket_f[high_pos] = bracket_f[low_pos]
-                bracket_g[high_pos] = bracket_g[low_pos]
-                bracket_aux[high_pos] = bracket_aux[low_pos]
-                bracket_x[high_pos] = bracket_x[low_pos]
-                bracket_gtd[high_pos] = bracket_gtd[low_pos]
-            # New point becomes the new low.
-            bracket[low_pos] = t
-            bracket_f[low_pos] = f_new_v
-            bracket_g[low_pos] = g_new_v
-            bracket_aux[low_pos] = aux_new
-            bracket_x[low_pos] = x_new
-            bracket_gtd[low_pos] = gtd_new
-
-    # Return the best Armijo-satisfying point found (strong Wolfe may not have been met).
-    t = bracket[low_pos]
-    x_new = bracket_x[low_pos]
-    f_new_v = bracket_f[low_pos]
-    g_new_v = bracket_g[low_pos]
-    aux_new = bracket_aux[low_pos]
-    f_new = torch.tensor(f_new_v, dtype=g.dtype, device=g.device)
-    search_ok = t > 0 and math.isfinite(f_new_v) and f_new_v <= f_val + c1 * t * gtd
-    return x_new, f_new, aux_new, g_new_v, t, x_first, first_unmoved, search_ok
-
-
-class _SearchEnded(Exception):
-    """Ends the Hager-Zhang search early; the search then falls back to its best point.
-
-    Raised once the trial budget is spent, or when a bracket end that must descend does not (the gradient is
-    inconsistent with the values).
-    """
-
-
-HZ_TRIAL = "trial"
-HZ_RESOLVED = "resolved"
+    rules = wolfe_lengths(f_val, gtd, t_init, t_max, c1, c2, max_ls)
+    return (yield from _steps_of(rules, x, f_val, g, aux, d, used_memory, manifold, retract))
 
 
 def hager_zhang_lengths(
@@ -941,30 +945,30 @@ def hager_zhang_steps(
     Returns:
         tuple: ``(x_new, f_new, aux_new, g_new, t, x_first, first_unmoved, search_ok)``
     """
-    pts_x, pts_f, pts_aux, pts_g = [x], [torch.tensor(f_val, dtype=g.dtype, device=g.device)], [aux], [g]
-    x_first: torch.Tensor | None = None
-    first_unmoved = False
     rules = hager_zhang_lengths(f_val, gtd, t_init, t_max, c1, c2, epsilon, max_ls, torch.finfo(g.dtype).eps)
-    answer: Any = None
-    while True:
-        try:
-            question = rules.send(answer)
-        except StopIteration as stop:
-            i, t, ok = stop.value
-            return pts_x[i], pts_f[i], pts_aux[i], pts_g[i], t, x_first, first_unmoved, ok
-        if question[0] == HZ_RESOLVED:
-            answer = _bracket_resolved(manifold, retract, x, d, question[1], question[2])
-            continue
-        x_t = retract(manifold, x, question[1] * d)
-        f_t, aux_t, g_t = yield x_t
-        answer = f_value, _ = host_scalars(f_t, dot(g_t, d))
-        pts_x.append(x_t)
-        pts_f.append(f_t)
-        pts_aux.append(aux_t)
-        pts_g.append(g_t)
-        if len(pts_x) == 2:  # the first trial
-            x_first = x_t if math.isfinite(f_value) else None
-            first_unmoved = used_memory and x_first is not None and unmoved(manifold, x, x_first)
+    return (yield from _steps_of(rules, x, f_val, g, aux, d, used_memory, manifold, retract))
+
+
+def curvature_lengths(
+    line_search: str,
+    f_val: float,
+    gtd: float,
+    t_init: float,
+    t_max: float,
+    c1: float,
+    c2: float,
+    epsilon: float,
+    max_ls: int,
+    dtype_eps: float,
+) -> Generator[tuple, Any, tuple[int, float, bool]]:
+    """The rules on numbers of the search that needs a gradient at every trial, by name.
+
+    ``line_search`` is ``"hager_zhang"`` (:func:`hager_zhang_lengths`) or ``"strong_wolfe"`` (:func:`wolfe_lengths`,
+    which ignores ``epsilon`` and ``dtype_eps``). The questions and the result are those of both.
+    """
+    if line_search == "hager_zhang":
+        return hager_zhang_lengths(f_val, gtd, t_init, t_max, c1, c2, epsilon, max_ls, dtype_eps)
+    return wolfe_lengths(f_val, gtd, t_init, t_max, c1, c2, max_ls)
 
 
 def curvature_steps(

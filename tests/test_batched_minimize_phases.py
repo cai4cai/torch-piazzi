@@ -86,6 +86,9 @@ HZCG_OPTIONS = [
     {"max_backtracks": 1},
     {"lr": 4.0, "max_step": math.inf},
     {"eta": 0.5},
+    {"line_search": "strong_wolfe"},
+    {"line_search": "strong_wolfe", "max_backtracks": 3},
+    {"line_search": "strong_wolfe", "c2": 0.1, "max_step": 0.05},
 ]
 
 
@@ -301,7 +304,6 @@ def test_auto_uses_the_phases_from_16_problems(method, program, monkeypatch):
     ("kwargs", "reason"),
     [
         ({"options": {"line_search": "strong_wolfe"}}, "line_search='strong_wolfe': they cover 'armijo'"),
-        ({"method": "hzcg", "options": {"line_search": "strong_wolfe"}}, "they cover 'hager_zhang'"),
         ({"bounds": (-1.0, 1.0)}, "bounds"),
         ({"callback": lambda info: False}, "a callback"),
         ({"verbose": True}, "a callback or verbose"),
