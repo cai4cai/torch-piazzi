@@ -20,14 +20,12 @@ from ._scalar_phases import ScalarPhases
 from ._stopping import (
     function_change_small,
     gradient_small,
-    maximum,
-    minimum,
     over,
     relative_step_small,
     start_verdict,
     within,
 )
-from ._tensors import check_x0, dot, host_scalars, lane, per_row, retract
+from ._tensors import check_x0, dot, flag, host_scalars, lane, num, per_row, retract
 
 __all__ = ["ConjugateGradientPhases", "hzcg"]
 
@@ -45,26 +43,20 @@ STATIONARY = {1: "gradient is zero", 2: "gradient below gtol", 3: "gradient belo
 
 
 def initial_length(lr: float, g_sum: Any, tiny: float) -> Any:
-    """The first step length at the start or a restart: ``lr * min(1, 1 / norm(g, 1))`` (numbers or tensors)."""
-    return lr * minimum(1.0, over(1.0, maximum(g_sum, tiny)))
+    """The first step length at the start or a restart: ``lr * min(1, 1 / norm(g, 1))`` (float64 tensors)."""
+    return lr * over(1.0, g_sum.clamp(min=tiny)).clamp(max=1.0)
 
 
 def stationary_verdict(g_max: Any, tolerance: Any, by_gtol: bool, near: Any) -> Any:
-    """The code in :data:`STATIONARY` of the gradient test (numbers or tensors, one entry per problem).
+    """The code in :data:`STATIONARY` of the gradient test (float64 and boolean tensors, one entry per problem).
 
     A zero gradient always stops. A gradient max-norm ``g_max`` at most ``tolerance`` (never for a tolerance of zero)
     stops on ``gtol`` when the user gave it (``by_gtol``), else only when the latest uncapped accepted move was within
     the resolution of ``x`` (``near``).
     """
-    if isinstance(g_max, torch.Tensor):
-        small = (tolerance > 0) & (g_max <= tolerance)
-        code = torch.where(small, 2 if by_gtol else torch.where(near, 3, 0), 0)
-        return torch.where(g_max == 0, 1, code)
-    if g_max == 0:
-        return 1
-    if gradient_small(tolerance, g_max):
-        return 2 if by_gtol else (3 if near else 0)
-    return 0
+    small = (tolerance > 0) & (g_max <= tolerance)
+    code = torch.where(small, 2 if by_gtol else torch.where(near, 3, 0), 0)
+    return torch.where(g_max == 0, 1, code)
 
 
 def hz_beta(dy: Any, d_norm: Any, y_norm: Any, g_norm: Any, yg: Any, yy: Any, dg: Any, eta: float, eps: float) -> Any:
@@ -76,10 +68,10 @@ def hz_beta(dy: Any, d_norm: Any, y_norm: Any, g_norm: Any, yg: Any, yy: Any, dg
     positive relative to ``norm(d) norm(y)``, when the lower bound is undefined, or when ``beta`` is not finite.
     """
     degenerate = ~torch.isfinite(dy) | (dy <= eps * d_norm * y_norm)
-    lower_den = d_norm * minimum(eta, g_norm)
+    lower_den = d_norm * g_norm.clamp(max=eta)
     degenerate |= ~(lower_den > 0)
     beta = (yg - 2 * (yy / dy) * dg) / dy
-    beta = maximum(beta, over(-1.0, lower_den))
+    beta = torch.maximum(beta, over(-1.0, lower_den))
     return torch.where(degenerate | ~torch.isfinite(beta), math.nan, beta)
 
 
@@ -288,10 +280,10 @@ def hzcg(
             and gradient_small(tolerance, g_max)
             and within(manifold, previous, x, resolution)
         )
-        return STATIONARY.get(stationary_verdict(g_max, tolerance, gtol is not None, near))
+        return STATIONARY.get(int(stationary_verdict(num(g_max), num(tolerance), gtol is not None, flag(near))))
 
     def first_length():
-        return initial_length(lr, g.abs().sum().item(), torch.finfo(g.dtype).tiny)
+        return float(initial_length(lr, num(g.abs().sum().item()), torch.finfo(g.dtype).tiny))
 
     f, aux, g = yield from evaluate(x)
     f_val = f.item()
@@ -369,7 +361,7 @@ def hzcg(
             # converging, at the lowest point of the cycle, all already evaluated.
             x, f, aux, g = min(points[repeat:], key=lambda point: point[1].item())
             return result(it + 1, False, "iterates cycle")
-        if length < cap and function_change_small(ftol, f_val, f_new_val):
+        if length < cap and bool(function_change_small(ftol, num(f_val), num(f_new_val))):
             return result(it + 1, False, "function change below ftol")
         f_val = f_new_val
         if relative_step_small(xtol, x_start, x):
@@ -506,7 +498,7 @@ class ConjugateGradientPhases(ScalarPhases):
         self.driver.finish(rows.where(bad), False, "no finite descent direction", rows.where(bad).take(self.it) + 1)
         rows, slope, d_max = rows.keep(~bad, slope, d_max)
         cap = over(self.max_step, d_max)
-        length = minimum(rows.take(self.length), cap)
+        length = torch.minimum(rows.take(self.length), cap)
         rows.put(self.slope, slope)
         rows.put(self.cap, cap)
         rows.put(self.length, length)

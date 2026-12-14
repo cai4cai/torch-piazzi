@@ -3,7 +3,7 @@
 Modelled on Ceres Solver's ``DoglegStrategy`` (``internal/ceres/dogleg_strategy.cc``), with its traditional
 (:func:`_traditional_step`) and subspace (:class:`piazzi._trust_region.Subspace`) variants of the step. Like Ceres's, it
 is a strategy (``DoglegStrategy``) of the shared trust-region loop of :mod:`piazzi._trust_region`. The rules of the
-step, of the radius and of the verdicts are functions of numbers or tensors with one entry per problem
+step, of the radius and of the verdicts are functions of tensors with one entry per problem
 (:func:`ridge_units`, :func:`cauchy_length`, :func:`dogleg_case`, :func:`boundary_stride`, :func:`radius_after_accept`,
 :func:`radius_after_reject`, :func:`rejection_verdict`, ...), shared with the vectorised phases of batched runs
 (:class:`DoglegPhases`), which hand a problem that meets a rule they do not implement to its generator, resumed from a
@@ -30,8 +30,8 @@ from ._progress import with_progress
 from ._requests import Requests, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, matvec
-from ._stopping import below_noise, maximum, minimum, rounding_noise, step_small, unmoved
-from ._tensors import check_x0, lane, per_row, retract, transfer
+from ._stopping import below_noise, rounding_noise, step_small, unmoved
+from ._tensors import check_x0, flag, lane, num, per_row, retract, transfer
 from ._trust_region import Resume, Step, Subspace, Trial, trust_region
 from ._trust_region_phases import TrustRegionPhases
 
@@ -67,17 +67,11 @@ def radius_after_accept(radius: Any, rho: Any, step_norm: Any, max_radius: float
     """Dog-leg's trust radius after a trial accepted with gain ratio ``rho`` and a step of scaled norm ``step_norm``.
 
     Halved for ``rho < 0.25``, raised to at least ``3 * step_norm`` for ``rho > 0.75`` (where ``may_expand``), and at
-    most ``max_radius``, as in Ceres Solver. Floats or tensors of shape ``(B,)``, as the rules of
+    most ``max_radius``, as in Ceres Solver. Tensors of shape ``(B,)``, as the rules of
     :mod:`piazzi._stopping`.
     """
-    if isinstance(rho, torch.Tensor):
-        grown = torch.where((rho > 0.75) & may_expand, maximum(radius, 3.0 * step_norm), radius)
-        return minimum(torch.where(rho < 0.25, radius * 0.5, grown), max_radius)
-    if rho < 0.25:
-        radius *= 0.5
-    elif rho > 0.75 and may_expand:
-        radius = max(radius, 3.0 * step_norm)
-    return min(radius, max_radius)
+    grown = torch.where((rho > 0.75) & may_expand, torch.maximum(radius, 3.0 * step_norm), radius)
+    return torch.where(rho < 0.25, radius * 0.5, grown).clamp(max=max_radius)
 
 
 def radius_after_reject(radius: Any, inside: Any, step_norm: Any) -> Any:
@@ -87,24 +81,18 @@ def radius_after_reject(radius: Any, inside: Any, step_norm: Any) -> Any:
     trial step of every radius at least its norm: halving once would only repeat that point, which counts as a
     rejection. The radius is halved as many times as it takes to fall below ``step_norm``, at once: the next trial is
     the one that the repeated halvings would have reached. An infinite radius, which no halving brings below the step,
-    starts from the step's norm instead. Floats or tensors of shape ``(B,)``, as the rules of :mod:`piazzi._stopping`.
+    starts from the step's norm instead. Tensors of shape ``(B,)``, as the rules of :mod:`piazzi._stopping`.
     """
-    if isinstance(radius, torch.Tensor):
-        inside = inside & (step_norm > 0)
-        radius = torch.where(inside & torch.isinf(radius), step_norm, radius) * 0.5
-        while bool((again := inside & (radius >= step_norm)).any()):
-            radius = torch.where(again, radius * 0.5, radius)
-        return radius
-    inside = inside and step_norm > 0
-    radius = (step_norm if inside and math.isinf(radius) else radius) * 0.5
-    while inside and radius >= step_norm:
-        radius *= 0.5
+    inside = inside & (step_norm > 0)
+    radius = torch.where(inside & torch.isinf(radius), step_norm, radius) * 0.5
+    while bool((again := inside & (radius >= step_norm)).any()):
+        radius = torch.where(again, radius * 0.5, radius)
     return radius
 
 
 def ridge_after_accept(mu: Any) -> Any:
     """The ridge of the Gauss-Newton solve after an accepted step: lowered, but not below ``MIN_MU``."""
-    return maximum(MIN_MU, 2.0 * mu / MU_FACTOR)
+    return (2.0 * mu / MU_FACTOR).clamp(min=MIN_MU)
 
 
 def trial_stalled(small: Any, fn_tested: Any, pred: Any, noise: Any) -> Any:
@@ -113,23 +101,18 @@ def trial_stalled(small: Any, fn_tested: Any, pred: Any, noise: Any) -> Any:
     Its loss ``fn_tested`` is finite and the model predicts a decrease ``pred`` of at most the rounding noise ``noise``:
     no step at that scale can improve the loss.
     """
-    if isinstance(fn_tested, torch.Tensor):
-        return small & torch.isfinite(fn_tested) & (pred <= noise)
-    return small and math.isfinite(fn_tested) and pred <= noise
+    return small & torch.isfinite(fn_tested) & (pred <= noise)
 
 
 def boundary_stride(c: Any, ba2: Any, a2: Any, radius: Any) -> Any:
     """The stride ``beta`` at which ``a + beta (b - a)`` leaves the ball of ``radius``, from a point ``a`` inside it.
 
-    ``c = a^T (b - a)``, ``ba2 = |b - a|^2`` and ``a2 = |a|^2``; the form of the root that does not cancel. Floats or
-    tensors of shape ``(B,)``.
+    ``c = a^T (b - a)``, ``ba2 = |b - a|^2`` and ``a2 = |a|^2``; the form of the root that does not
+    cancel. Tensors of shape ``(B,)``.
     """
     r2 = radius * radius
-    if isinstance(c, torch.Tensor):
-        d = torch.sqrt((c * c + ba2 * (r2 - a2)).clamp(min=0.0))
-        return torch.where(c <= 0, (d - c) / ba2, (r2 - a2) / (d + c))
-    d = math.sqrt(max(c * c + ba2 * (r2 - a2), 0.0))
-    return (d - c) / ba2 if c <= 0 else (r2 - a2) / (d + c)
+    d = torch.sqrt((c * c + ba2 * (r2 - a2)).clamp(min=0.0))
+    return torch.where(c <= 0, (d - c) / ba2, (r2 - a2) / (d + c))
 
 
 def ridge_units(diag: torch.Tensor, marquardt: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -148,9 +131,9 @@ def ridge_units(diag: torch.Tensor, marquardt: bool) -> tuple[torch.Tensor, torc
         floor: Any = max(1e-12 * magnitude.max().item(), tiny)
         mean: Any = max(magnitude.mean().item(), floor)
     else:
-        floor_rows = maximum(1e-12 * lane(magnitude.amax(-1)), tiny)
+        floor_rows = (1e-12 * lane(magnitude.amax(-1))).clamp(min=tiny)
         floor = transfer(floor_rows, diag.device, diag.dtype)[:, None]
-        mean = transfer(maximum(lane(magnitude.mean(-1)), floor_rows), diag.device, diag.dtype)[:, None]
+        mean = transfer(torch.maximum(lane(magnitude.mean(-1)), floor_rows), diag.device, diag.dtype)[:, None]
     # A ridge of mu * mean(diag H) for every variable would swamp the curvature of a weakly curved one next to a stiff
     # one, and shorten every Gauss-Newton step along it. A ridge large enough for a negative entry that dominates the
     # diagonal would over-damp its step: measured, a unit of 20 * abs(diag_i) cost up to twice the evaluations of the
@@ -168,9 +151,7 @@ def ridge_after_failure(mu: Any) -> Any:
 
 def cauchy_length(g_norm2: Any, curvature: Any) -> Any:
     """The Cauchy step length ``|g|^2 / (g^T H g)`` (scaled), or ``inf`` for a direction of non-positive curvature."""
-    if isinstance(curvature, torch.Tensor):
-        return torch.where(curvature > 0, g_norm2 / curvature, math.inf)
-    return g_norm2 / curvature if curvature > 0 else math.inf
+    return torch.where(curvature > 0, g_norm2 / curvature, math.inf)
 
 
 # The trial steps of traditional dog-leg (see dogleg_case).
@@ -186,16 +167,10 @@ def dogleg_case(has_gn: Any, gn_norm: Any, alpha: Any, g_norm: Any, radius: Any)
     from the Cauchy point to the Gauss-Newton point crosses the boundary (:func:`boundary_stride`). Floats or tensors
     of shape ``(B,)``.
     """
-    if isinstance(alpha, torch.Tensor):
-        inside = has_gn & (gn_norm <= radius)
-        cut = ~inside & (alpha * g_norm >= radius)
-        case = torch.where(has_gn, SEGMENT, CAUCHY_POINT)
-        return torch.where(inside, GAUSS_NEWTON, torch.where(cut, CAUCHY_CUT, case))
-    if has_gn and gn_norm <= radius:
-        return GAUSS_NEWTON
-    if alpha * g_norm >= radius:
-        return CAUCHY_CUT
-    return SEGMENT if has_gn else CAUCHY_POINT
+    inside = has_gn & (gn_norm <= radius)
+    cut = ~inside & (alpha * g_norm >= radius)
+    case = torch.where(has_gn, SEGMENT, CAUCHY_POINT)
+    return torch.where(inside, GAUSS_NEWTON, torch.where(cut, CAUCHY_CUT, case))
 
 
 # The verdicts of a rejected trial at the current point, by the code that rejection_verdict gives (0: none).
@@ -228,20 +203,14 @@ def noise_after_rejection(
     at ``t`` has ``c > 0``: its rise per unit length, ``a + c t / 2``, falls as the step shrinks, and a loss with a
     kink at ``x`` along the ray (a rise linear in ``t``) keeps it. A sample shorter than the last whose rise per unit
     length at least doubled shows two rises that neither gives: they are rounding, and the smaller of the two
-    measures it. Floats or tensors of shape ``(B,)``.
+    measures it. Tensors of shape ``(B,)``.
     """
     seen, last_t, last_rise = measure
     rise = fn - f_val
-    if isinstance(fn, torch.Tensor):
-        sample = cut & (step_max < step_tol) & (pred <= noise) & torch.isfinite(fn) & (rise > noise)
-        confirmed = sample & (t < last_t) & (rise * last_t >= 2 * last_rise * t)
-        seen = torch.where(confirmed, maximum(seen, minimum(rise, last_rise)), seen)
-        return seen, torch.where(sample, t, last_t), torch.where(sample, rise, last_rise)
-    if not (cut and step_max < step_tol and pred <= noise and math.isfinite(fn) and rise > noise):
-        return measure
-    if t < last_t and rise * last_t >= 2 * last_rise * t:
-        seen = max(seen, min(rise, last_rise))
-    return seen, t, rise
+    sample = cut & (step_max < step_tol) & (pred <= noise) & torch.isfinite(fn) & (rise > noise)
+    confirmed = sample & (t < last_t) & (rise * last_t >= 2 * last_rise * t)
+    seen = torch.where(confirmed, torch.maximum(seen, torch.minimum(rise, last_rise)), seen)
+    return seen, torch.where(sample, t, last_t), torch.where(sample, rise, last_rise)
 
 
 def rejection_verdict(
@@ -264,7 +233,7 @@ def rejection_verdict(
     below ``step_tol`` or ``xtol`` (``gn_small``), and its loss changed by no more than the model's own prediction and
     the rounding noise, which cannot tell the two points apart; or that step predicts a decrease of at most the
     rounding of the loss that the rejected trials measured (``noise_seen``, ``0`` for none, see
-    :func:`noise_after_rejection`). Every verdict ends the run as converged. Floats or tensors of shape ``(B,)``.
+    :func:`noise_after_rejection`). Every verdict ends the run as converged. Tensors of shape ``(B,)``.
     """
     below = below_noise(gn_pred, fn, f_val, dtype)
     flat = fn - f_val <= rounding_noise(f_val, dtype) + abs(gn_pred)
@@ -277,12 +246,10 @@ def rejection_verdict(
         measured & gn_trial & flat & gn_small,
         measured & seen,
     )
-    if isinstance(fn, torch.Tensor):
-        code = torch.zeros_like(fn, dtype=torch.long)
-        for which in range(len(verdicts), 0, -1):
-            code = torch.where(verdicts[which - 1], which, code)
-        return code
-    return next((which for which, holds in enumerate(verdicts, 1) if holds), 0)
+    code = torch.zeros_like(fn, dtype=torch.long)
+    for which in range(len(verdicts), 0, -1):
+        code = torch.where(verdicts[which - 1], which, code)
+    return code
 
 
 @dataclass
@@ -340,7 +307,7 @@ def _traditional_step(
     """
     g_norm = gs.norm().item()
     gn_norm = math.inf if gns is None else gns.norm().item()
-    case = dogleg_case(gns is not None, gn_norm, alpha, g_norm, radius)
+    case = int(dogleg_case(flag(gns is not None), num(gn_norm), num(alpha), num(g_norm), num(radius)))
     if case == CAUCHY_CUT:
         return -(radius / g_norm) * gs, case
     if case == CAUCHY_POINT:
@@ -350,8 +317,10 @@ def _traditional_step(
         return gns, case
     a = -alpha * gs
     ba = gns - a
-    beta = boundary_stride(torch.dot(a, ba).item(), torch.dot(ba, ba).item(), torch.dot(a, a).item(), radius)
-    return a + beta * ba, case
+    beta = boundary_stride(
+        num(torch.dot(a, ba).item()), num(torch.dot(ba, ba).item()), num(torch.dot(a, a).item()), num(radius)
+    )
+    return a + float(beta) * ba, case
 
 
 @solver
@@ -670,7 +639,9 @@ def dogleg(
             ridge_unit, self.scale = ridge_units(mc.diag(), damping == "marquardt")  # in box mode, of the pinned model
             self.gs = gc / self.scale
             u = self.gs / self.scale
-            self.alpha = cauchy_length(torch.dot(self.gs, self.gs).item(), torch.dot(u, product(u)).item())
+            self.alpha = float(
+                cauchy_length(num(torch.dot(self.gs, self.gs).item()), num(torch.dot(u, product(u)).item()))
+            )
             self.gn = self.gn_pred = self.gns = None
             self.case: int | None = None  # the dog-leg case of the last step(), None for a subspace step
             self.mu_used = math.inf
@@ -806,7 +777,14 @@ def dogleg(
             return (
                 (not box_region or self.step_norm >= BOX_RADIUS_HIT * self.radius)
                 and not trial.clipped
-                and trial_stalled(trial.small, trial.fn_tested, trial.pred, rounding_noise(trial.f_val, trial.dtype))
+                and bool(
+                    trial_stalled(
+                        flag(trial.small),
+                        num(trial.fn_tested),
+                        num(trial.pred),
+                        num(rounding_noise(trial.f_val, trial.dtype)),
+                    )
+                )
             )
 
         def step_accepted(self, trial):
@@ -814,8 +792,12 @@ def dogleg(
             model, x = self.model, self.x
             assert model is not None  # set by linearise
             may_expand = not box_region or self.step_norm >= BOX_RADIUS_HIT * self.radius
-            self.radius = radius_after_accept(self.radius, trial.rho_path, self.step_norm, max_radius, may_expand)
-            mu_state[0] = ridge_after_accept(mu_state[0])
+            self.radius = float(
+                radius_after_accept(
+                    num(self.radius), num(trial.rho_path), num(self.step_norm), max_radius, flag(may_expand)
+                )
+            )
+            mu_state[0] = float(ridge_after_accept(num(mu_state[0])))
             self.noise = NO_MEASURE  # a new point
             # A radius-limited step cannot establish proximity to the minimiser.
             distance = model.box_distance_step(self.box) if bounded else model.distance_step()
@@ -835,21 +817,32 @@ def dogleg(
             else:
                 # A rejected Gauss-Newton step inside the region is skipped past, not repeated (radius_after_reject).
                 inside = not trial.clipped and model.took_gn
-                self.radius = radius_after_reject(self.radius, inside, self.step_norm)
+                self.radius = float(radius_after_reject(num(self.radius), flag(inside), num(self.step_norm)))
             if not stalled and bounded and math.isfinite(fn):
                 assert limits is not None and self.box is not None  # set with each new model when bounded
                 full_step = model.box_distance_step(self.box)
                 if full_step is not None:
                     full_point = (x + transfer(self.box.to_ambient(full_step), x.device, x.dtype)).clamp(*limits)
                     full_pred = predicted_decrease(mc.g, mc.matvec, full_step)
-                    if unmoved(manifold, x, full_point) or below_noise(abs(full_pred), fn, f_val, trial.dtype):
+                    if unmoved(manifold, x, full_point) or bool(
+                        below_noise(num(abs(full_pred)), num(fn), num(f_val), trial.dtype)
+                    ):
                         return True, (True, "feasible dogleg step below working precision")
             if not bounded and model.case == CAUCHY_CUT:  # the trial's step is read for a cut only: a device read
                 step_max = trial.s.abs().max().item()
                 noise = rounding_noise(f_val, trial.dtype)
-                self.noise = noise_after_rejection(
-                    self.noise, True, self.step_norm, step_max, step_tol, trial.pred, fn, f_val, noise
+                measure = noise_after_rejection(
+                    tuple(num(v) for v in self.noise),
+                    flag(True),
+                    num(self.step_norm),
+                    num(step_max),
+                    step_tol,
+                    num(trial.pred),
+                    num(fn),
+                    num(f_val),
+                    num(noise),
                 )
+                self.noise = tuple(float(v) for v in measure)
             d_gn = None if bounded else model.distance_step()
             measured = d_gn is not None and math.isfinite(fn)
             gn_unmoved, gn_small = False, False
@@ -871,8 +864,19 @@ def dogleg(
                 assert d_gn is not None  # measured
                 gn_small = step_small(d_gn, x, manifold, step_tol, xtol)
             gn_pred = model.gn_pred if model.gn_pred is not None else 0.0
-            code = rejection_verdict(
-                stalled, measured, gn_unmoved, gn_pred, gn_trial, gn_small, fn, f_val, trial.dtype, self.noise[0]
+            code = int(
+                rejection_verdict(
+                    flag(stalled),
+                    flag(measured),
+                    flag(bool(gn_unmoved)),
+                    num(gn_pred),
+                    flag(gn_trial),
+                    flag(gn_small),
+                    num(fn),
+                    num(f_val),
+                    trial.dtype,
+                    num(self.noise[0]),
+                )
             )
             return True, ((True, REJECTION_VERDICTS[code]) if code else None)
 

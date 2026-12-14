@@ -32,7 +32,7 @@ from ._stopping import (
     start_verdict,
     trial_small,
 )
-from ._tensors import retract, transfer
+from ._tensors import flag, num, retract, transfer
 
 __all__ = ["Resume", "Step", "Subspace", "Trial", "TrustRegionStrategy", "predicted_decrease", "trust_region"]
 
@@ -373,14 +373,16 @@ def trust_region(
         # prediction) would evaluate the system there a second time, its model having been let go. Only a new point
         # that the search finds from it can be.
         known = repeated and torch.equal(x_new, x_first)
-        rho = gain_ratio(f_val - fn, pred)
-        rho_path = gain_ratio(f_val - fn, pred_path) if projected else rho
+        rho = float(gain_ratio(num(f_val - fn), num(pred)))
+        rho_path = float(gain_ratio(num(f_val - fn), num(pred_path))) if projected else rho
         noise = rounding_noise(f_val, f.dtype)
-        small = trial_small(s.abs().max().item(), fn, f_val, noise, step_tol)
+        small = bool(trial_small(num(s.abs().max().item()), num(fn), num(f_val), num(noise), step_tol))
         # At a minimiser the model predicts no decrease (pred = 0), so the gain ratio is 0 and would reject the zero
         # step forever: accept it when the value did not go up. Likewise a step below step_tol whose decrease is lost
         # to rounding. A non-finite trial value is never accepted: -inf would give rho = +inf.
-        accept = accept_trial(moved and not known, fn, f_val, pred, rho, small, min_gain)
+        accept = bool(
+            accept_trial(flag(moved and not known), num(fn), num(f_val), num(pred), num(rho), flag(small), min_gain)
+        )
         if accept and bounded:
             # A strict decrease of the trial's loss (after a search, Ceres's sufficient decrease too): no acceptance
             # on the noise floor with bounds.
@@ -430,7 +432,7 @@ def trust_region(
         if accept:
             assert mc_new is not None  # evaluated above
             converged, verdict = strategy.step_accepted(outcome)
-            ftol_hit = function_change_small(ftol, f_val, fn)
+            ftol_hit = bool(function_change_small(ftol, num(f_val), num(fn)))
             x, f, aux, f_val, mc = x_new, f_new, aux_new, f_next, mc_new
             new_model, rejections, rejected = True, 0, None
             stop = notify(it, f_start, True)

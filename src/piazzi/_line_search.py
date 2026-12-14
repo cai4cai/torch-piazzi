@@ -42,8 +42,8 @@ import torch
 
 from ._arguments import check_integer
 from ._requests import Requests, drive, relay
-from ._stopping import maximum, minimum, rounding_noise, unmoved, within
-from ._tensors import detach_tree, dot, host_scalars
+from ._stopping import rounding_noise, unmoved, within
+from ._tensors import detach_tree, dot, host_scalars, num
 
 if TYPE_CHECKING:
     from ._bounds import Box
@@ -126,10 +126,8 @@ def _lower_end(f0: float, f1: float) -> int:
 
 
 def armijo_ok(fn: Any, bound: Any) -> Any:
-    """Whether ``fn`` is finite and ``fn <= bound``: floats, or elementwise for tensors (one per problem)."""
-    if isinstance(fn, torch.Tensor):
-        return torch.isfinite(fn) & (fn <= bound)
-    return math.isfinite(fn) and fn <= bound
+    """Whether ``fn`` is finite and ``fn <= bound``, elementwise (float64 tensors, one entry per problem)."""
+    return torch.isfinite(fn) & (fn <= bound)
 
 
 def quadratic_step(t: Any, f_t: Any, f0: Any, slope: Any, shrink: tuple[float, float] = (0.1, 0.5)) -> Any:
@@ -137,15 +135,12 @@ def quadratic_step(t: Any, f_t: Any, f0: Any, slope: Any, shrink: tuple[float, f
 
     Kept within ``[shrink[0] t, shrink[1] t]``, and half of ``t`` (within the same range) when the quadratic has no
     minimum or ``f_t`` is NaN. :func:`armijo_search` keeps to ``[0.1 t, 0.5 t]``; the projected search of
-    :func:`piazzi.dogleg` to Ceres's ``[1e-3 t, 0.6 t]``. Floats, or float64 tensors with one entry per problem (the
-    vectorised phases of batched L-BFGS), with the same arithmetic.
+    :func:`piazzi.dogleg` to Ceres's ``[1e-3 t, 0.6 t]``. Float64 tensors with one entry per problem (zero-dimensional
+    in a single run), as the rules of :mod:`piazzi._stopping`.
     """
     denom = 2.0 * (f_t - f0 - slope * t)
-    if isinstance(denom, torch.Tensor):
-        t_q = torch.where(denom > 0, -slope * t * t / denom, 0.5 * t)
-    else:
-        t_q = -slope * t * t / denom if denom > 0 else 0.5 * t
-    return minimum(maximum(t_q, shrink[0] * t), shrink[1] * t)
+    t_q = torch.where(denom > 0, -slope * t * t / denom, 0.5 * t)
+    return torch.minimum(torch.maximum(t_q, shrink[0] * t), shrink[1] * t)
 
 
 # Ceres Solver's Armijo line search (line_search_sufficient_function_decrease, max_line_search_step_contraction and
@@ -163,7 +158,8 @@ def ceres_step(t: float, f0: float, slope: float, f_t: float) -> float:
     """
     if not math.isfinite(f_t):
         return 0.5 * t
-    return quadratic_step(t, f_t, f0, slope, (CERES_MAX_CONTRACTION, CERES_MIN_CONTRACTION))
+    step = quadratic_step(num(t), num(f_t), num(f0), num(slope), (CERES_MAX_CONTRACTION, CERES_MIN_CONTRACTION))
+    return float(step)
 
 
 def ceres_armijo(f: float, f0: float, t: float, slope: float) -> bool:
@@ -429,8 +425,8 @@ def armijo_search(
     steps = backtrack_steps(
         t,
         first_value,
-        lambda f, t_: armijo_ok(f, reference + c1 * t_ * gtd),
-        lambda t_, f: quadratic_step(t_, f, f_val, gtd),
+        lambda f, t_: bool(armijo_ok(num(f), num(reference + c1 * t_ * gtd))),
+        lambda t_, f: float(quadratic_step(num(t_), num(f), num(f_val), num(gtd))),
         max_backtracks,
     )
     t, _, ok = yield from relay(steps, evaluate)

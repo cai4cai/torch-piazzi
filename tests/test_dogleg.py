@@ -9,6 +9,7 @@ from test_batched_least_squares import exponential_batch
 
 import piazzi
 from piazzi._dogleg import _box_step
+from piazzi._tensors import flag, num
 
 
 def exp_problem(dtype):
@@ -571,11 +572,15 @@ def test_radius_after_reject_skips_the_repeats_of_a_step_inside():
         halved = r * 0.5
         while i and halved >= s:
             halved *= 0.5
-        assert o == halved == radius_after_reject(r, i, s)
+        assert o == halved == float(radius_after_reject(num(r), flag(i), num(s)))
     # An infinite radius, which no halving brings below a step inside, starts from the step's norm.
     infinite = radius_after_reject(torch.tensor([math.inf, math.inf], dtype=torch.float64), torch.tensor([True, False]),
                                    torch.tensor([1e-3, 1e-3], dtype=torch.float64))  # fmt: skip
-    assert infinite.tolist() == [5e-4, math.inf] == [radius_after_reject(math.inf, i, 1e-3) for i in (True, False)]
+    assert (
+        infinite.tolist()
+        == [5e-4, math.inf]
+        == [float(radius_after_reject(num(math.inf), flag(i), num(1e-3))) for i in (True, False)]
+    )
 
 
 @pytest.mark.parametrize("vectorised", [None, False, True])
@@ -659,7 +664,14 @@ def test_the_rounding_is_measured_only_from_rises_that_no_quadratic_along_the_ra
 
     def after(measure, t, rise, cut=True, step_max=1e-9, pred=0.0, noise=0.0):
         """The measure after a trial of scaled length t whose loss rose by rise (from 0), in both forms, which agree."""
-        single = noise_after_rejection(measure, cut, t, step_max, 1e-8, pred, rise, 0.0, noise)
+        zero_d = lambda v: flag(v) if isinstance(v, bool) else num(v)  # noqa: E731
+        single = tuple(
+            float(v)
+            for v in noise_after_rejection(
+                tuple(map(zero_d, measure)), zero_d(cut), zero_d(t), zero_d(step_max), 1e-8, zero_d(pred),
+                zero_d(rise), zero_d(0.0), zero_d(noise),
+            )
+        )  # fmt: skip
         as_tensor = lambda v: torch.tensor([v], dtype=torch.bool if isinstance(v, bool) else torch.float64)  # noqa: E731
         batch = noise_after_rejection(
             tuple(map(as_tensor, measure)), as_tensor(cut), as_tensor(t), as_tensor(step_max), 1e-8, pred,

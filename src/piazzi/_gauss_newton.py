@@ -37,7 +37,7 @@ from ._stopping import (
     start_verdict,
     unmoved,
 )
-from ._tensors import LINALG_ERROR, check_x0, retract, transfer
+from ._tensors import LINALG_ERROR, check_x0, num, retract, transfer
 from ._trust_region import trust_region
 
 __all__ = ["gauss_newton", "levenberg_marquardt"]
@@ -574,11 +574,15 @@ def gauss_newton(
             # Only a Gauss-Newton step says, by a predicted decrease below the noise, that the minimiser is
             # reached: the gradient step of the fallback does not (a small gradient is not a small distance).
             # With bounds, of the feasible step: the step's own prediction may be out of the box's reach.
-            at_noise = newton and below_noise(abs(torch.dot(gc, solves.feasible(d)).item()), fn, f_val, f.dtype)
+            at_noise = newton and bool(
+                below_noise(num(abs(torch.dot(gc, solves.feasible(d)).item())), num(fn), num(f_val), f.dtype)
+            )
             if at_noise and inexact_linear:
                 strict_step = solves.gauss_newton_step(solves.pinned)
-                at_noise = strict_step is not None and below_noise(
-                    abs(torch.dot(gc, solves.feasible(strict_step)).item()), fn, f_val, f.dtype
+                at_noise = strict_step is not None and bool(
+                    below_noise(
+                        num(abs(torch.dot(gc, solves.feasible(strict_step)).item())), num(fn), num(f_val), f.dtype
+                    )
                 )
             notify(it, f_start, False)
             if at_noise:
@@ -604,7 +608,7 @@ def gauss_newton(
         # on (the next solve may succeed) and ends on a zero gradient, `gtol`, `ftol` or `max_iter`.
         small_step = newton and step_vec is not None and solves.short(step_vec, x)
         # The change of the loss over a gradient step is as little an estimate of the distance as its length.
-        ftol_hit = newton and function_change_small(ftol, f_val, fn)
+        ftol_hit = newton and bool(function_change_small(ftol, num(f_val), num(fn)))
         fallback_short = not newton and solves.short(d, x)
         x, f, aux, f_val = x_new, f_new, aux_new, fn
         if tracker is not None:

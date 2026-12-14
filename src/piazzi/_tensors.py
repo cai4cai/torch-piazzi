@@ -57,6 +57,16 @@ def lane(t: torch.Tensor) -> torch.Tensor:
     return transfer(t, "cpu", torch.float64)
 
 
+def num(x: float | int) -> torch.Tensor:
+    """A Python number as a zero-dimensional float64 tensor on the CPU: what a single run passes to a shared rule."""
+    return torch.tensor(x, dtype=torch.float64, device="cpu")
+
+
+def flag(x: bool) -> torch.Tensor:
+    """A Python bool as a zero-dimensional boolean tensor on the CPU: what a single run passes to a shared rule."""
+    return torch.tensor(bool(x), device="cpu")
+
+
 def per_row(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     """One number per row (decided on the CPU) as a column on the device and in the dtype of ``like``.
 

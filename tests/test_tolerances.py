@@ -7,6 +7,7 @@ from test_solvers import registration
 
 import piazzi
 from piazzi._stopping import function_change_small, gradient_small, relative_step_small
+from piazzi._tensors import num
 
 X0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
 
@@ -100,9 +101,12 @@ def test_float32_ftol():
 
 
 def test_helpers():
-    assert not function_change_small(0.0, 1.0, 1.0)  # off
-    assert function_change_small(1e-3, 1.0, 1.0005) and not function_change_small(1e-3, 1.0, 1.1)
-    assert function_change_small(1e-3, 0.0, 0.0)  # tiny floor: a zero loss does not divide by zero
+    def small(ftol, f_old, f_new):
+        return bool(function_change_small(ftol, num(f_old), num(f_new)))
+
+    assert not small(0.0, 1.0, 1.0)  # off
+    assert small(1e-3, 1.0, 1.0005) and not small(1e-3, 1.0, 1.1)
+    assert small(1e-3, 0.0, 0.0)  # tiny floor: a zero loss does not divide by zero
     assert not gradient_small(0.0, 0.0)  # off: an exactly zero gradient is handled by the solvers themselves
     assert gradient_small(1e-3, 1e-3) and not gradient_small(1e-3, 2e-3)
 

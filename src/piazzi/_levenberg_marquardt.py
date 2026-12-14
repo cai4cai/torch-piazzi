@@ -2,7 +2,7 @@
 
 :func:`piazzi.gauss_newton` (``method="lm"``) runs :class:`LevenbergMarquardt` in the loop of
 :mod:`piazzi._trust_region` with the damped solves of :class:`piazzi._damped_solve.DampedSolver`. The damping updates
-are functions of numbers or tensors with one entry per problem (:func:`damping_after_accept`,
+are functions of tensors with one entry per problem (:func:`damping_after_accept`,
 :func:`damping_after_reject`), shared with the vectorised phases of batched runs, which hand a problem that meets a
 rule they do not implement to its generator, resumed from a :class:`LevenbergMarquardtResume`.
 """
@@ -17,8 +17,8 @@ import torch
 
 from ._damped_solve import DampedSolver, marquardt_diagonal
 from ._local_quadratic_model import LocalQuadraticModel
-from ._stopping import below_noise, maximum, minimum, rounding_noise, unmoved
-from ._tensors import LINALG_ERROR, lane, per_row
+from ._stopping import below_noise, over, rounding_noise, unmoved
+from ._tensors import LINALG_ERROR, lane, num, per_row
 from ._trust_region import Resume, Step, Trial, predicted_decrease
 from ._trust_region_phases import TrustRegionPhases
 
@@ -34,15 +34,17 @@ __all__ = [
 def damping_after_accept(lam: Any, rho: Any, floor: Any) -> Any:
     """Nielsen's update of Levenberg-Marquardt's damping after a trial accepted with gain ratio ``rho``.
 
-    ``lam * max(1/3, 1 - (2 rho - 1)^3)``, but never below ``min(lam, floor)``. Floats or tensors of shape ``(B,)``,
+    ``lam * max(1/3, 1 - (2 rho - 1)^3)``, but never below ``min(lam, floor)``. Tensors of shape ``(B,)``,
     as the rules of :mod:`piazzi._stopping`.
     """
-    return maximum(minimum(lam, floor), lam * maximum(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3))
+    # pow with a tensor exponent, as Python's float ** 3: ``tensor ** 3`` is x * x * x, which rounds differently
+    cube = torch.pow(2.0 * rho - 1.0, torch.full_like(rho, 3.0))
+    return torch.maximum(torch.minimum(lam, floor), lam * (1.0 - cube).clamp(min=1.0 / 3.0))
 
 
 def damping_after_reject(lam: Any, increased: Any, cap: Any) -> Any:
     """Levenberg-Marquardt's damping after a rejection: ``increased``, at most ``cap``, and never below ``lam``."""
-    return maximum(lam, minimum(increased, cap))
+    return torch.maximum(lam, torch.minimum(increased, cap))
 
 
 def damping_cap(ridge_cap: float, diag_max: Any, seen_max: Any) -> Any:
@@ -51,7 +53,7 @@ def damping_cap(ridge_cap: float, diag_max: Any, seen_max: Any) -> Any:
     ``ridge_cap`` is the largest ridge that ``H + ridge * D`` can hold; ``diag_max`` and ``seen_max`` are the largest
     current and remembered curvatures (floats, or tensors with one entry per problem).
     """
-    return ridge_cap / maximum(maximum(diag_max, seen_max), 1e-300)
+    return over(ridge_cap, torch.maximum(diag_max, seen_max).clamp(min=1e-300))
 
 
 @dataclass
@@ -138,13 +140,13 @@ class LevenbergMarquardt:
         # which jumps at least to the rounding level of the solve: less changes nothing in H + lam D.
         solver, info = self.solver, self.solver.solve_info
         if solver.damping == "identity":
-            cap = self.ridge_cap / 1.0
+            cap = num(self.ridge_cap / 1.0)
         else:
-            cap = damping_cap(self.ridge_cap, mc.diag().max().item(), solver.curvature_seen_max())
+            cap = damping_cap(self.ridge_cap, num(mc.diag().max().item()), num(solver.curvature_seen_max()))
         increased = lam * nu
         if solve_failed:
             increased = max(increased, info.eps * self.curvature_unit(mc), info.tiny)
-        return damping_after_reject(lam, increased, cap)
+        return float(damping_after_reject(num(lam), num(increased), cap))
 
     def start(self, mc):
         self.lam = self.tau * self.curvature_unit(mc)
@@ -196,7 +198,7 @@ class LevenbergMarquardt:
         # The damping follows the decrease against the prediction for the unprojected step, as in Ceres, with the
         # loss of the accepted point as the system gives it.
         rho = (trial.f_val - trial.fn) / max(trial.pred_path, 1e-20) if self.bounded else trial.rho
-        lam = damping_after_accept(self.lam, rho, self.lam_floor(mc_new))
+        lam = float(damping_after_accept(num(self.lam), num(rho), num(self.lam_floor(mc_new))))
         if self.gn_trial:
             # The damping had grown out of the scale of the step, and the lightly damped step was good: back to
             # that light damping, from which the gain ratio takes it up again where the model is not.
@@ -251,13 +253,13 @@ class LevenbergMarquardt:
                     return counts, (True, "step below the resolution of x")
         # With bounds, the magnitudes: a projected step can be predicted to go up, which is no small decrease.
         bounded = self.bounded
-        if below_noise(abs(self.pred_first) if bounded else self.pred_first, fn, f_val, dtype):
+        if below_noise(num(abs(self.pred_first) if bounded else self.pred_first), num(fn), num(f_val), dtype):
             # The damped first trial's prediction may be small only because lam is large:
             # the undamped Gauss-Newton step's prediction must be below the noise too.
             if self.gn_pred is None:  # without a Gauss-Newton descent step, no evidence (inf)
                 d_gn = solver.gauss_newton_step(solver.pinned)
                 self.gn_pred = math.inf if d_gn is None else predicted_decrease(mc, solver.feasible(d_gn))
-            if below_noise(abs(self.gn_pred) if bounded else self.gn_pred, fn, f_val, dtype):
+            if below_noise(num(abs(self.gn_pred) if bounded else self.gn_pred), num(fn), num(f_val), dtype):
                 return counts, (True, "predicted decrease below rounding noise")
         # A trial that the model puts below the rounding noise, and whose loss did not measurably change, is too
         # short to measure anything: raising the damping again only shortens the next one, and the run would
@@ -390,7 +392,8 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
         rows, short = rows.where(stay), short[stay]
         # A lightly damped descent step that is short ends the run.
         stops = short & ((rows.take(self.point.g) * rows.take(self.trial.d)).sum(-1) < 0).cpu()
-        lam = damping_after_accept(rows.take(lm.lam), rows.take(self.trial.rho), 0.0)  # no floor here
+        lam_rows = rows.take(lm.lam)
+        lam = damping_after_accept(lam_rows, rows.take(self.trial.rho), torch.zeros_like(lam_rows))  # no floor here
         rows.put(lm.lam, lam)
         rows.put(lm.nu, 2.0)
         rows.put(lm.has_first, False)

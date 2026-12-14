@@ -7,7 +7,7 @@ system or of the value only, and the system at an accepted value-only trial), th
 non-finite start or model, a zero gradient, ``gtol``, ``ftol``, ``max_iter`` and ``max_rejections``, the counts, the
 lowest loss evaluated, and the hand-off of a problem to its generator. A subclass gives the strategy's phases: its
 initial state, its steps, and what an accepted or rejected trial does to its radius or damping, with the rules of the
-strategy written once as functions of numbers or tensors. A problem whose iteration needs a rule that the phases do
+strategy written once as functions of tensors. A problem whose iteration needs a rule that the phases do
 not implement is handed to its generator, resumed at the start of that iteration, with the replies of that iteration's
 evaluations kept to answer its requests for them again.
 """

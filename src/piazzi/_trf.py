@@ -38,7 +38,7 @@ from ._stopping import (
     step_small,
     unmoved,
 )
-from ._tensors import LINALG_ERROR, check_x0, retract, transfer
+from ._tensors import LINALG_ERROR, check_x0, num, retract, transfer
 from ._trust_region import Subspace
 
 __all__ = ["trf"]
@@ -582,7 +582,7 @@ def trf(
                 f_next = f_new.item()
             d_gn = model.distance
             converged = d_gn is not None and step_small(d_gn, x, manifold, step_tol, xtol)
-            ftol_hit = function_change_small(ftol, f_val, fn)
+            ftol_hit = bool(function_change_small(ftol, num(f_val), num(fn)))
             x, f, aux, f_val = x_new, f_new, aux_new, f_next
             x_h = host(x) if tangent_origin is None else tangent_origin
             mc = mc_new
@@ -610,7 +610,7 @@ def trf(
                     gn_unmoved = unmoved(manifold, x, gn_x)
                 if gn_unmoved:
                     return result(it + 1, True, "step below the resolution of x")
-                if model.gn_pred is not None and below_noise(model.gn_pred, fn, f_val, f.dtype):
+                if model.gn_pred is not None and bool(below_noise(num(model.gn_pred), num(fn), num(f_val), f.dtype)):
                     return result(it + 1, True, "predicted decrease below rounding noise")
             if not radius > 0:
                 return result(it + 1, False, "trust region collapsed")

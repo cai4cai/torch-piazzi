@@ -1,21 +1,21 @@
 """The tests behind the solvers' stopping rules: tolerances, rounding noise and the resolution of ``x``.
 
 The rules that a single run and the vectorised phases of a batched run
-(:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases`) share take either Python floats, for one problem, or
-tensors of shape ``(B,)``, one entry per problem, and give a float or bool for floats and a tensor for tensors. For
-floats they run the same operations, in the same order, as the code they were taken from, so that a single run stays bit
-for bit as it was; they are written once so that a fix applies to both.
+(:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases`) share are written once, for tensors of shape ``(B,)``,
+one entry per problem, and give a tensor. A single run passes zero-dimensional float64 tensors (:func:`num` and
+:func:`flag` make them from Python numbers) and reads the answer back with ``float``, ``int`` or ``bool``: float64
+arithmetic is that of Python floats, in the same order, so that a single run stays bit for bit as it was. Where Python
+short-circuits (``and``, ``or``, a division behind a guard) a rule evaluates both sides and masks the result.
 """
 
 from __future__ import annotations
 
-import math
 import sys
 from typing import Any
 
 import torch
 
-from ._tensors import lane, retract, transfer
+from ._tensors import flag, lane, num, retract, transfer  # noqa: F401 (re-exported for the rules' callers)
 
 # How many units in the last place an entry of x may change by and still count as unmoved.
 # Tuned on a float32 benchmark (Rosenbrock from random starts, SE(3) registration with data
@@ -26,31 +26,17 @@ from ._tensors import lane, retract, transfer
 RESOLUTION_ULPS = 64
 
 
-def maximum(a: Any, b: Any) -> Any:
-    """``max(a, b)`` for floats (``a`` unless ``b > a``), elementwise for tensors (either may be a float)."""
-    if not isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
-        return max(a, b)
-    return torch.where(b > a, b, a)
-
-
-def minimum(a: Any, b: Any) -> Any:
-    """``min(a, b)`` for floats (``a`` unless ``b < a``), elementwise for tensors (either may be a float)."""
-    if not isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
-        return min(a, b)
-    return torch.where(b < a, b, a)
-
-
-def over(a: float, b: Any) -> Any:
-    """``a / b`` for a float ``a``, rounded as a Python division also for a tensor ``b``.
+def over(a: float, b: torch.Tensor) -> torch.Tensor:
+    """``a / b`` for a float ``a``, rounded as a Python division.
 
     PyTorch computes ``float / tensor`` as ``float * tensor.reciprocal()``, which can round differently.
     """
-    return torch.full_like(b, a) / b if isinstance(b, torch.Tensor) else a / b
+    return torch.full_like(b, a) / b
 
 
 def gain_ratio(actual: Any, pred: Any) -> Any:
     """The decrease ``actual`` against the decrease ``pred`` that a model predicted, ``pred`` floored at ``1e-20``."""
-    return actual / maximum(pred, 1e-20)
+    return actual / pred.clamp(min=1e-20)
 
 
 def accept_trial(moved: Any, fn: Any, f_val: Any, pred: Any, rho: Any, small: Any, min_gain: float) -> Any:
@@ -61,16 +47,12 @@ def accept_trial(moved: Any, fn: Any, f_val: Any, pred: Any, rho: Any, small: An
     :func:`trial_small`): at a minimiser the model predicts no decrease and the gain ratio would reject the zero step
     forever. A non-finite trial value is never accepted (``-inf`` would give ``rho = +inf``).
     """
-    if isinstance(fn, torch.Tensor):
-        return moved & torch.isfinite(fn) & ((rho > min_gain) | ((pred <= 0) & (fn <= f_val)) | small)
-    return moved and math.isfinite(fn) and (rho > min_gain or (pred <= 0 and fn <= f_val) or small)
+    return moved & torch.isfinite(fn) & ((rho > min_gain) | ((pred <= 0) & (fn <= f_val)) | small)
 
 
 def trial_small(step_max: Any, fn: Any, f_val: Any, noise: Any, step_tol: float) -> Any:
     """Whether a step of max-norm ``step_max`` is below ``step_tol`` and its loss rose by no more than ``noise``."""
-    if isinstance(fn, torch.Tensor):
-        return (step_max < step_tol) & (fn <= f_val + noise)
-    return step_max < step_tol and fn <= f_val + noise
+    return (step_max < step_tol) & (fn <= f_val + noise)
 
 
 def entry_scales(manifold, x: torch.Tensor, *, batch: bool = False) -> torch.Tensor:
@@ -117,12 +99,10 @@ def unmoved(manifold, x: torch.Tensor, x_new: torch.Tensor, *, batch: bool = Fal
 
 def function_change_small(ftol: float, f_old: Any, f_new: Any) -> Any:
     """Whether ``|f_old - f_new| <= ftol * max(|f_old|, |f_new|, tiny)``; never for ``ftol = 0``."""
-    if isinstance(f_new, torch.Tensor):
-        if not ftol > 0:
-            return torch.zeros_like(f_new, dtype=torch.bool)
-        scale = maximum(maximum(f_old.abs(), f_new.abs()), sys.float_info.min)
-        return (f_old - f_new).abs() <= ftol * scale
-    return ftol > 0 and abs(f_old - f_new) <= ftol * max(abs(f_old), abs(f_new), sys.float_info.min)
+    if not ftol > 0:
+        return torch.zeros_like(f_new, dtype=torch.bool)
+    scale = torch.maximum(f_old.abs(), f_new.abs()).clamp(min=sys.float_info.min)
+    return (f_old - f_new).abs() <= ftol * scale
 
 
 def rounding_noise(value: Any, dtype: torch.dtype) -> Any:
@@ -141,9 +121,7 @@ def below_noise(pred: Any, f_new: Any, f_val: Any, dtype: torch.dtype) -> Any:
     trial for which this holds says that the current point is a minimiser to working precision.
     """
     noise = rounding_noise(f_val, dtype)
-    if isinstance(f_new, torch.Tensor):
-        return (pred <= noise) & torch.isfinite(f_new) & (f_new <= f_val + noise)
-    return pred <= noise and math.isfinite(f_new) and f_new <= f_val + noise
+    return (pred <= noise) & torch.isfinite(f_new) & (f_new <= f_val + noise)
 
 
 def gradient_small(gtol: float, g_max: float) -> bool:
