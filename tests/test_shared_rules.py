@@ -45,3 +45,16 @@ def test_damping_after_accept_cubes_as_python_does():
 def test_scalars_are_cpu_tensors_even_under_a_default_device():
     with torch.device("meta"):
         assert num(1.5).device.type == "cpu" and flag(True).device.type == "cpu"
+
+
+def test_a_nan_propagates_through_the_clamped_rules():
+    """A NaN input gives a NaN (never a finite value that hides it): ``torch.fmax`` would drop it, and
+    ``gain_ratio`` would then divide by the ``1e-20`` floor."""
+    from piazzi._lbfgs import first_step
+    from piazzi._stopping import gain_ratio
+
+    nan = num(float("nan"))
+    assert torch.isnan(gain_ratio(num(1.0), nan))
+    assert torch.isnan(damping_after_accept(num(1.0), nan, num(0.0)))
+    assert torch.isnan(first_step(1.0, flag(False), nan, num(1.0), 1.0))
+    assert torch.isnan(first_step(1.0, flag(True), num(1.0), nan, 1.0))

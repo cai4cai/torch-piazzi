@@ -51,7 +51,7 @@ def damping_cap(ridge_cap: float, diag_max: Any, seen_max: Any) -> Any:
     """The largest damping of Marquardt's ``D``: ``ridge_cap / max(diag_max, seen_max, 1e-300)``.
 
     ``ridge_cap`` is the largest ridge that ``H + ridge * D`` can hold; ``diag_max`` and ``seen_max`` are the largest
-    current and remembered curvatures (floats, or tensors with one entry per problem).
+    current and remembered curvatures (float64 tensors with one entry per problem, zero-dimensional in a single run).
     """
     return over(ridge_cap, torch.maximum(diag_max, seen_max).clamp(min=1e-300))
 
