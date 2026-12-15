@@ -386,7 +386,7 @@ def test_dogleg_hands_a_singular_solve_to_its_generator(hand_offs):
 
 
 # Fits whose loss is rounded beyond 8 eps |loss| (float64, 1% noise), with the NIST benchmark's dog-leg settings: some
-# end on the rounding that their rejected trials measure (dl.noise_after_rejection).
+# end on the rounding that their rejected trials measure (_stopping.noise_after_rejection).
 MEASURED = {"method": "dogleg", "step_tol": 1e-8, "ftol": 1e-14, "damping": "marquardt"}
 MEASURED_MESSAGE = "predicted decrease below measured rounding noise"
 

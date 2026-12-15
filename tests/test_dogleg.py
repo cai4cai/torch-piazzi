@@ -660,7 +660,7 @@ def test_the_rounding_is_measured_only_from_rises_that_no_quadratic_along_the_ra
     doubled: never for a quadratic ``a t + c t^2 / 2`` with ``a < 0``, whatever its curvature, nor for a kink (a rise
     linear in ``t``); rises of one size at half the length do, and measure it. A trial that is not a sample leaves
     the measure as it was, and the floats of a single run and the tensors of the phases agree."""
-    from piazzi._dogleg import NO_MEASURE, noise_after_rejection
+    from piazzi._stopping import NO_MEASURE, noise_after_rejection
 
     def after(measure, t, rise, cut=True, step_max=1e-9, pred=0.0, noise=0.0):
         """The measure after a trial of scaled length t whose loss rose by rise (from 0), in both forms, which agree."""

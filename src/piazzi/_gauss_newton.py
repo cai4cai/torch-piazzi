@@ -30,17 +30,63 @@ from ._progress import with_progress
 from ._requests import Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._stopping import (
+    NO_MEASURE,
     below_noise,
     function_change_small,
     gradient_verdict,
+    noise_after_rejection,
     rounding_noise,
     start_verdict,
     unmoved,
 )
-from ._tensors import LINALG_ERROR, check_x0, num, retract, transfer
+from ._tensors import LINALG_ERROR, check_x0, flag, num, retract, transfer
 from ._trust_region import trust_region
 
 __all__ = ["gauss_newton", "levenberg_marquardt"]
+
+
+def measure_trial(
+    measure: tuple[float, float, float],
+    t: float,
+    fn: float,
+    step_tol: float,
+    d_max: float,
+    gtd: float,
+    f_val: float,
+    dtype: torch.dtype,
+) -> tuple[float, float, float]:
+    """The rounding of the loss that the trials along the Gauss-Newton step ``d`` measured, after the trial at ``t``.
+
+    ``measure`` is that of :func:`piazzi._stopping.noise_after_rejection`, whose samples here are the trials of the
+    backtracking search (every one lies on the ray of ``d``, of max-norm ``d_max`` and slope ``gtd``): ``fn`` is the
+    loss at ``t``, ``f_val`` the current one.
+    """
+    seen, last_t, last_rise = noise_after_rejection(
+        (num(measure[0]), num(measure[1]), num(measure[2])),
+        flag(True),
+        num(t),
+        num(t * d_max),
+        step_tol,
+        num(t * abs(gtd)),
+        num(fn),
+        num(f_val),
+        num(rounding_noise(f_val, dtype)),
+    )
+    return float(seen), float(last_t), float(last_rise)
+
+
+def predicts_no_change(
+    pred: float, fn: float, f_val: float, measure: tuple[float, float, float], dtype: torch.dtype
+) -> bool:
+    """Whether a step that predicts the decrease ``pred`` is below the rounding of the loss, after a failed search.
+
+    That is the bound of :func:`piazzi._stopping.rounding_noise` (see :func:`piazzi._stopping.below_noise`), or the
+    rounding that the trials measured (``measure[0]``, ``0`` for none): a rise that does not shrink with the step, which
+    the bound underestimates when the residuals are small against the data they are the difference of (#191).
+    """
+    return bool(below_noise(num(pred), num(fn), num(f_val), dtype)) or (
+        measure[0] > 0 and math.isfinite(fn) and pred <= measure[0]
+    )
 
 
 @solver
@@ -164,7 +210,13 @@ def gauss_newton(
     converged when the Gauss-Newton step, which estimates the distance to the minimiser,
     leaves ``x`` unmoved: every entry within 64 units in the last place of its scale
     (``|x|``, or the manifold's :meth:`~piazzi.Manifold.entry_scale`). The loss cannot
-    change measurably along such a step. For Levenberg-Marquardt, whose first trial from a
+    change measurably along such a step. Where the loss rounds far beyond that noise (a fit with small residuals
+    against data of a larger size, each residual the difference of larger terms), Gauss-Newton also measures the
+    rounding along the failed search: backtracked trials below ``step_tol`` that the model predicts to change the
+    loss by less than the noise, and that raised it by more, with a rise per unit length that does not fall with the
+    step, show rounding, and a failed Gauss-Newton step that
+    predicts no more than the rise they showed counts as converged too (``predicted decrease below rounding noise``).
+    For Levenberg-Marquardt, whose first trial from a
     point is damped, the undamped Gauss-Newton step is checked as well (one extra linear
     solve), and a trial with a non-finite value never counts. A trial point with a
     non-finite value is never accepted, and a non-finite value at ``x0`` stops the run at
@@ -535,6 +587,12 @@ def gauss_newton(
         f_new, aux_new, mc_new = yield from eval_sys(x_new)
         fn = f_new.item()
         full_unmoved = distance and math.isfinite(fn) and unmoved(manifold, x, x_new)
+        # The rounding of the loss that the trials along d measure (see measure_trial): only a Gauss-Newton step
+        # without bounds, as in dogleg, says that the model predicts no change at the scale of the trials.
+        measures: list[tuple[float, float, float]] = [NO_MEASURE]
+        track = (newton and box_state is None, d.abs().max().item(), gtd, f_val, f.dtype)
+        if track[0]:
+            measures[0] = measure_trial(measures[0], 1.0, fn, step_tol, *track[1:])
 
         def evaluate(
             t_next: float,
@@ -543,6 +601,8 @@ def gauss_newton(
             to_bound: float = to_bound,
             faces: torch.Tensor | None = faces,
             box: Box | None = box_state,
+            measures: list[tuple[float, float, float]] = measures,
+            track: tuple = track,
         ) -> Requests[float | None]:
             nonlocal x_new, f_new, aux_new, mc_new
             if box is not None:
@@ -553,6 +613,8 @@ def gauss_newton(
                 return None
             mc_new = None  # the model of the trial that failed is let go before the next one is evaluated
             f_new, aux_new, mc_new = yield from eval_trial(x_new)
+            if track[0]:
+                measures[0] = measure_trial(measures[0], t_next, f_new.item(), step_tol, *track[1:])
             return f_new.item()
 
         t, fn, ok = yield from relay(
@@ -571,18 +633,18 @@ def gauss_newton(
             if full_unmoved:
                 notify(it, f_start, False)
                 return result(it + 1, True, "step below the resolution of x")
+
             # Only a Gauss-Newton step says, by a predicted decrease below the noise, that the minimiser is
             # reached: the gradient step of the fallback does not (a small gradient is not a small distance).
             # With bounds, of the feasible step: the step's own prediction may be out of the box's reach.
-            at_noise = newton and bool(
-                below_noise(num(abs(torch.dot(gc, solves.feasible(d)).item())), num(fn), num(f_val), f.dtype)
-            )
+            def pred_of(step_vec, gc=gc):
+                return abs(torch.dot(gc, solves.feasible(step_vec)).item())
+
+            at_noise = newton and predicts_no_change(pred_of(d), fn, f_val, measures[0], f.dtype)
             if at_noise and inexact_linear:
                 strict_step = solves.gauss_newton_step(solves.pinned)
-                at_noise = strict_step is not None and bool(
-                    below_noise(
-                        num(abs(torch.dot(gc, solves.feasible(strict_step)).item())), num(fn), num(f_val), f.dtype
-                    )
+                at_noise = strict_step is not None and predicts_no_change(
+                    pred_of(strict_step), fn, f_val, measures[0], f.dtype
                 )
             notify(it, f_start, False)
             if at_noise:

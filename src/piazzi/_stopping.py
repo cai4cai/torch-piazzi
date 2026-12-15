@@ -124,6 +124,37 @@ def below_noise(pred: Any, f_new: Any, f_val: Any, dtype: torch.dtype) -> Any:
     return (pred <= noise) & torch.isfinite(f_new) & (f_new <= f_val + noise)
 
 
+# What the rejected trials from the current point measured (noise_after_rejection): the rounding of the loss, and the
+# length and the rise of the last sample. Nothing at a new point.
+NO_MEASURE = (0.0, 0.0, 0.0)
+
+
+def noise_after_rejection(
+    measure: tuple, cut: Any, t: Any, step_max: Any, step_tol: float, pred: Any, fn: Any, f_val: Any, noise: Any
+) -> tuple:
+    """The rounding of the loss that the rejected trials from the current point measured, after one more.
+
+    ``measure`` is ``(seen, last_t, last_rise)``: the rounding measured so far (``0`` for none), and the length and the
+    rise of the last sample (``last_t = 0`` for none). A sample is a trial on the one ray from the point that the
+    rejected trials share (``cut``: dog-leg's Cauchy step cut at the radius, or a step of Gauss-Newton's backtracking
+    search), of length ``t`` along it (any unit), below ``step_tol`` (max-norm ``step_max``), that the model predicts
+    to change the loss by at most the rounding noise ``noise`` (``pred``), and whose finite loss ``fn`` rose by more
+    than that noise.
+
+    Along a ray, a loss that is a quadratic ``a t + c t^2 / 2`` with ``a < 0`` (a descent direction) and that rises
+    at ``t`` has ``c > 0``: its rise per unit length, ``a + c t / 2``, falls as the step shrinks, and a loss with a
+    kink at ``x`` along the ray (a rise linear in ``t``) keeps it. A sample shorter than the last whose rise per unit
+    length at least doubled shows two rises that neither gives: they are rounding, and the smaller of the two
+    measures it. Tensors of shape ``(B,)``.
+    """
+    seen, last_t, last_rise = measure
+    rise = fn - f_val
+    sample = cut & (step_max < step_tol) & (pred <= noise) & torch.isfinite(fn) & (rise > noise)
+    confirmed = sample & (t < last_t) & (rise * last_t >= 2 * last_rise * t)
+    seen = torch.where(confirmed, torch.maximum(seen, torch.minimum(rise, last_rise)), seen)
+    return seen, torch.where(sample, t, last_t), torch.where(sample, rise, last_rise)
+
+
 def gradient_small(gtol: float, g_max: float) -> bool:
     """Whether the max-norm of the gradient is at most ``gtol``; never for ``gtol = 0``."""
     return gtol > 0 and g_max <= gtol
