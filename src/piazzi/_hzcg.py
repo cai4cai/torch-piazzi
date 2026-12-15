@@ -16,7 +16,7 @@ from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
 from ._requests import FUN_GRAD, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
-from ._scalar_phases import EVALUATE, CurvatureSearches
+from ._scalar_phases import EVALUATE, SEARCH, CurvatureSearches
 from ._stopping import (
     function_change_small,
     gradient_small,
@@ -376,6 +376,7 @@ def hzcg(
 # The stages of a problem in the vectorised phases: its first evaluation, the start of an iteration, waiting for the
 # evaluation of a trial of its line search, and between the two (its search's rules being answered).
 _START, _ITERATE = range(2)
+assert _ITERATE < SEARCH  # the stages of the curvature searches are numbered from SEARCH up
 
 
 class ConjugateGradientPhases(CurvatureSearches):

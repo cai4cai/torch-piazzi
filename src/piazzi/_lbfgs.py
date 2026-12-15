@@ -26,7 +26,7 @@ from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, sc
 from ._progress import with_progress
 from ._requests import FUN_GRAD, TRIAL, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
-from ._scalar_phases import EVALUATE, CurvatureSearches
+from ._scalar_phases import EVALUATE, SEARCH, CurvatureSearches
 from ._stopping import (
     RESOLUTION_ULPS,
     function_change_small,
@@ -963,6 +963,7 @@ def bfgs(
 # The stage of a problem in the vectorised phases: its step to compute, its trial waiting for its value, or its start
 # waiting for its value and gradient. An accepted trial's gradient comes in the same call as its value.
 _START, _STEP, _TRIAL = range(3)
+assert _TRIAL < SEARCH  # the stages of the curvature searches are numbered from SEARCH up
 
 
 class _BatchedPairs:
@@ -1110,9 +1111,13 @@ class QuasiNewtonPhases(CurvatureSearches):
     def receive(self, rows, reply) -> torch.Tensor | None:
         if reply.kind == TRIAL:
             return self._judge(rows, reply)
-        if bool((self.stage[rows.idx] == _START).all()):
+        # A FUN_GRAD reply is the first evaluation of every row of the call, or a trial of the curvature searches of
+        # every row (``requests`` sends the two apart).
+        stage = self.stage[rows.idx]
+        if bool((stage == _START).all()):
             self._begin(rows, reply)
         else:
+            assert bool((stage == EVALUATE).all()), "a call mixes first evaluations and trials"
             self._evaluated(rows, reply)
         return None
 
@@ -1326,7 +1331,11 @@ class QuasiNewtonPhases(CurvatureSearches):
         retry.put(self.stage, _STEP)
 
     def _accept(self, rows, g_new: torch.Tensor) -> None:
-        """An accepted trial with its gradient: the move, the curvature update and the stopping rules."""
+        """An accepted trial with its gradient: the move, the curvature update and the stopping rules.
+
+        The caller has counted the evaluation (``n_fun_grad``): :meth:`receive_gradients` for an Armijo trial,
+        :meth:`piazzi._scalar_phases.CurvatureSearches._evaluated` for every trial of the other searches.
+        """
         rows.put(self.fails, 0)
         x, x_new = rows.take(self.x), rows.take(self.x_trial)
         same = (x_new == x).all(-1)

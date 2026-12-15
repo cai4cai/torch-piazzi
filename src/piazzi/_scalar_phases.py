@@ -104,7 +104,8 @@ class ScalarPhases:
 
 
 # The stages of a problem that runs a line search of the curvature kind: its search's rules are being answered, or it
-# waits for the evaluation of a trial (the stages before and after belong to the program).
+# waits for the evaluation of a trial. The program numbers its own stages from 0 (0 is the first evaluation), below
+# these; each program module asserts it.
 SEARCH, EVALUATE = 100, 101
 
 
