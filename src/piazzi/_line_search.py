@@ -381,6 +381,75 @@ class NonmonotoneTracker:
             self.point = x.clone(), f.clone(), detach_tree(aux, clone=True)
 
 
+class NonmonotoneRows:
+    """:class:`NonmonotoneTracker` for each problem of a batch, as columns: the state of the vectorised phases.
+
+    The same rules (:func:`zhang_hager_average`, :func:`lowest_loss`, the largest of the last ``gll_memory`` losses),
+    on one row per problem: its reference loss ``ref``, the point it returns and the loss there, and what the
+    reference is made of (the ring ``recent`` of the last accepted losses, or the Zhang-Hager ``average`` and
+    ``weight``). A problem takes part from :meth:`begin`, its first evaluation.
+    """
+
+    def __init__(self, line_search: str, gll_memory: int, zh_eta: float, x: torch.Tensor):
+        self.gll, self.eta = line_search == "gll", zh_eta
+        batch, f64 = x.shape[0], torch.float64
+        self.started = torch.zeros(batch, dtype=torch.bool)
+        self.recent = torch.zeros(batch, gll_memory if self.gll else 1, dtype=f64)
+        self.average, self.weight, self.lowest, self.ref, self.point_f = (
+            torch.zeros(batch, dtype=f64) for _ in range(5)
+        )
+        self.point_x = x.clone()
+
+    @classmethod
+    def create(cls, line_search: str, gll_memory: int, zh_eta: float, x: torch.Tensor) -> NonmonotoneRows | None:
+        """The columns, or ``None`` for ordinary Armijo, which ``gll_memory=1`` and ``zh_eta=0`` are."""
+        if (line_search == "gll" and gll_memory > 1) or (line_search == "zh_average" and zh_eta > 0):
+            return cls(line_search, gll_memory, zh_eta, x)
+        return None
+
+    def begin(self, rows, x: torch.Tensor, f: torch.Tensor) -> None:
+        """Start the problems of ``rows`` from their points ``x`` with losses ``f`` (float64)."""
+        rows.put(self.started, True)
+        rows.put(self.point_x, x)
+        for column in (self.recent, self.average, self.lowest, self.ref, self.point_f):
+            rows.put(column, f if column.ndim == 1 else f[:, None].expand(-1, column.shape[1]))
+        rows.put(self.weight, 1.0)
+
+    def accept(self, rows, x_new: torch.Tensor, f: torch.Tensor, dtype: torch.dtype) -> None:
+        """Note the accepted points ``x_new`` with losses ``f``: the reference loss and the point to return."""
+        if self.gll:
+            window = torch.cat([rows.take(self.recent)[:, 1:], f[:, None]], 1)
+            rows.put(self.recent, window)
+            rows.put(self.ref, window.amax(-1))
+        else:
+            average, weight = zhang_hager_average(rows.take(self.average), rows.take(self.weight), self.eta, f)
+            rows.put(self.average, average)
+            rows.put(self.weight, weight)
+            rows.put(self.ref, average)
+        lowest, best = lowest_loss(rows.take(self.lowest), f, dtype)
+        rows.put(self.lowest, lowest)
+        better = rows.where(best)
+        better.put(self.point_x, x_new[best])
+        better.put(self.point_f, f[best])
+
+    def finish(self, columns: dict[str, Any], x: torch.Tensor, converged: torch.Tensor, messages: list[str]) -> None:
+        """Put the point each problem returned into the result ``columns``, given its last iterate ``x``.
+
+        A stop at a last iterate that is not the point returned does not vouch for it: ``converged`` becomes False and
+        the message says so.
+        """
+        differs = self.started & ~(self.point_x == x).all(-1)
+        loss = columns["fun"].dtype
+        columns["x"] = torch.where(self.started[:, None], self.point_x, columns["x"])
+        columns["fun"] = torch.where(self.started, self.point_f.to(loss), columns["fun"])
+        warn = differs & converged
+        columns["converged"] = converged & ~differs
+        columns["message"] = [
+            f"{m} at the last iterate, which is not the best accepted point" if w else m
+            for m, w in zip(messages, warn.tolist(), strict=True)
+        ]
+
+
 def armijo_search(
     x: torch.Tensor,
     f_val: float,

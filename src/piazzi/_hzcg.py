@@ -454,7 +454,7 @@ class ConjugateGradientPhases(CurvatureSearches):
         rows, f, g = self._first_evaluation(rows, reply)
         if not len(rows):
             return
-        self._cache(rows, rows.take(self.x), f, g, reset=True)
+        self.cache.store(rows, rows.take(self.x), f, g, reset=True)
         bad = ~torch.isfinite(g).all(-1)
         self.driver.finish(rows.where(bad), False, "gradient is not finite at x0", 0)
         rows, g = rows.keep(~bad, g)
@@ -539,8 +539,8 @@ class ConjugateGradientPhases(CurvatureSearches):
         uncapped = t < rows.take(self.cap)
         rows.put(self.last, x_start)
         rows.put(self.has_last, uncapped)
-        self._cache(rows, x_new, f_new, g_new, reset=True)
-        self._compact()
+        self.cache.store(rows, x_new, f_new, g_new, reset=True)
+        self.cache.compact(~self.driver.done)
         iterations = rows.take(self.it) + 1
         near = uncapped & within(self.manifold, x_start, x_new, self.resolution, batch=True)
         code = stationary_verdict(g_new_max, rows.take(self.tolerance), self.gtol is not None, near)

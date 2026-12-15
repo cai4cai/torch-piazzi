@@ -13,14 +13,13 @@ from ._bounds import parse_bounds, projected_gradient_norm, step_in_box, step_to
 from ._evaluation import ScalarEvaluator
 from ._lbfgsb import bounded_direction
 from ._line_search import (
+    NonmonotoneRows,
     NonmonotoneTracker,
     armijo_ok,
     armijo_search,
     check_nonmonotone,
     curvature_steps,
-    lowest_loss,
     quadratic_step,
-    zhang_hager_average,
 )
 from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold
 from ._progress import with_progress
@@ -1075,7 +1074,10 @@ class QuasiNewtonPhases(CurvatureSearches):
         # The Armijo searches (monotone or not) backtrack and test each trial's loss; the others are generators of
         # rules on numbers, whose trials each need a gradient (and none is reused).
         self.backtracking = settings["line_search"] in ("armijo", "gll", "zh_average")
-        self._init_tracking(settings)
+        # The reference loss and returned point of a non-monotone search (None for ordinary Armijo).
+        self.nonmonotone = NonmonotoneRows.create(
+            settings["line_search"], settings["gll_memory"], settings["zh_eta"], self.x
+        )
         self._init_searches(settings, reuse=False)
         self.step_tol, self.ftol, self.gtol, self.xtol = (settings[k] for k in ("step_tol", "ftol", "gtol", "xtol"))
         batch, dtype = x.shape[0], x.dtype
@@ -1132,65 +1134,14 @@ class QuasiNewtonPhases(CurvatureSearches):
         rows, f, _ = self._first_evaluation(rows, reply)
         rows.put(self.f_val, f)
         rows.put(self.stage, _STEP)
-        if self.tracking and len(rows):
-            rows.put(self.started, True)
-            rows.put(self.point_x, rows.take(self.x))
-            for column in (self.recent, self.average, self.lowest, self.ref, self.point_f):
-                rows.put(column, f if column.ndim == 1 else f[:, None].expand(-1, column.shape[1]))
-            rows.put(self.weight, 1.0)
-
-    def _init_tracking(self, settings: dict[str, Any]) -> None:
-        """The state of a non-monotone search (:class:`piazzi._line_search.NonmonotoneTracker` for each problem).
-
-        Its reference loss, the point the run returns, and what they are made of: the last ``gll_memory`` accepted
-        losses, or the Zhang-Hager average and its weight. A run with ``gll_memory=1`` or ``zh_eta=0`` is ordinary
-        Armijo, with no tracking.
-        """
-        search = settings["line_search"]
-        self.gll, self.zh_eta = search == "gll", settings["zh_eta"]
-        self.tracking = (self.gll and settings["gll_memory"] > 1) or (search == "zh_average" and self.zh_eta > 0)
-        batch, f64 = self.x.shape[0], torch.float64
-        self.started = torch.zeros(batch, dtype=torch.bool)
-        self.recent = torch.zeros(batch, settings["gll_memory"] if self.gll else 1, dtype=f64)
-        self.average, self.weight, self.lowest, self.ref, self.point_f = (
-            torch.zeros(batch, dtype=f64) for _ in range(5)
-        )
-        self.point_x = self.x.clone()
-
-    def _track(self, rows, x_new: torch.Tensor, f: torch.Tensor) -> None:
-        """Note the accepted points ``x_new`` with losses ``f``: the reference loss and the point to return."""
-        if not self.tracking:
-            return
-        if self.gll:
-            window = torch.cat([rows.take(self.recent)[:, 1:], f[:, None]], 1)
-            rows.put(self.recent, window)
-            rows.put(self.ref, window.amax(-1))
-        else:
-            average, weight = zhang_hager_average(rows.take(self.average), rows.take(self.weight), self.zh_eta, f)
-            rows.put(self.average, average)
-            rows.put(self.weight, weight)
-            rows.put(self.ref, average)
-        lowest, best = lowest_loss(rows.take(self.lowest), f, self.loss_dtype)
-        rows.put(self.lowest, lowest)
-        better = rows.where(best)
-        better.put(self.point_x, x_new[best])
-        better.put(self.point_f, f[best])
+        if self.nonmonotone is not None and len(rows):
+            self.nonmonotone.begin(rows, rows.take(self.x), f)
 
     def columns(self) -> dict[str, Any]:
         """The results; with a non-monotone search, the point it returned (a stop elsewhere does not vouch for it)."""
         columns = super().columns()
-        if not self.tracking:
-            return columns
-        use = self.started
-        differs = use & ~(self.point_x == self.x).all(-1)
-        columns["x"] = torch.where(use[:, None], self.point_x, columns["x"])
-        columns["fun"] = torch.where(use, self.point_f.to(self.loss_dtype), columns["fun"])
-        warn = differs & self.driver.converged
-        columns["converged"] = self.driver.converged & ~differs
-        columns["message"] = [
-            f"{m} at the last iterate, which is not the best accepted point" if w else m
-            for m, w in zip(self.driver.messages, warn.tolist(), strict=True)
-        ]
+        if self.nonmonotone is not None:
+            self.nonmonotone.finish(columns, self.x, self.driver.converged, self.driver.messages)
         return columns
 
     def _step(self, rows) -> None:
@@ -1244,13 +1195,12 @@ class QuasiNewtonPhases(CurvatureSearches):
             return
         # The search may not step past max_step (Armijo only backtracks from t).
         cap = over(self.max_step, d_max.clamp(min=1e-12))
-        self._cache(rows, x, rows.take(self.f_val), g, reset=True)
+        self.cache.store(rows, x, rows.take(self.f_val), g, reset=True)
         self._start_searches(rows, rows.take(self.f_val), gtd, t, cap)
 
     def _searched(self, rows, index, t, ok, x_new, f_new, g_new) -> None:
         """Searches that have ended: the point each ended at is its accepted trial, or the failure of the search."""
-        first = self.points[rows.idx, 1]  # the first trial, which the searches' verdicts look at
-        x_first, f_first = self.cache_x[rows.idx, first], self.cache_f[rows.idx, first]
+        x_first, f_first, _ = self.cache.search_point(rows, torch.ones_like(index))  # the searches' verdicts look at it
         rows.put(self.x_first, x_first)
         rows.put(self.has_first, torch.isfinite(f_first))
         rows.put(self.x_trial, x_new)
@@ -1258,7 +1208,7 @@ class QuasiNewtonPhases(CurvatureSearches):
         rows.put(self.t, t)
         self._fail(rows.where(~ok))
         self._accept(rows.where(ok), g_new[ok])
-        self._compact()
+        self.cache.compact(~self.driver.done)
 
     def _judge(self, rows, reply) -> torch.Tensor:
         """A trial's value: the Armijo test, the next trial of a rejected one, or the end of a failed search.
@@ -1273,7 +1223,7 @@ class QuasiNewtonPhases(CurvatureSearches):
         rows.put(self.x_first, torch.where(first[:, None], x_trial, rows.take(self.x_first)))
         rows.put(self.f_trial, f_t)
         t, gtd, f_val = rows.take(self.t), rows.take(self.gtd), rows.take(self.f_val)
-        reference = rows.take(self.ref) if self.tracking else f_val
+        reference = f_val if self.nonmonotone is None else rows.take(self.nonmonotone.ref)
         ok = armijo_ok(f_t, reference + self.c1 * t * gtd)
         rejected = rows.where(~ok)
         self.n_fun[rejected.idx] += 1
@@ -1363,7 +1313,8 @@ class QuasiNewtonPhases(CurvatureSearches):
         rows.put(self.x, x_new)
         rows.put(self.f, f)
         rows.put(self.f_val, f)
-        self._track(rows, x_new, f)
+        if self.nonmonotone is not None:
+            self.nonmonotone.accept(rows, x_new, f, self.loss_dtype)
         finite = torch.isfinite(g_new).all(-1)
         if not bool(finite.all()):
             bad = rows.where(~finite)
@@ -1386,7 +1337,7 @@ class QuasiNewtonPhases(CurvatureSearches):
         step_small = (lane(s.abs().amax(-1)) < self.step_tol) | relative_step_small(self.xtol, x, x_new, batch=True)
         near = has_first & within(self.manifold, x, rows.take(self.x_first), NEAR_ULPS * self.eps, batch=True)
         noise = rounding_noise(f_start, self.loss_dtype)
-        decrease = (f_start - f).abs() if self.tracking else f_start - f  # a non-monotone search may rise
+        decrease = f_start - f if self.nonmonotone is None else (f_start - f).abs()  # a non-monotone search may rise
         verdict = step_verdict(step_small, rows.take(self.step0_small), near, decrease, noise, self.ftol, f_start, f)
         verdict = torch.where(used, verdict, 0)
         self.driver.finish_by_code(rows, verdict, STEP_VERDICTS, rows.take(self.it) + 1)

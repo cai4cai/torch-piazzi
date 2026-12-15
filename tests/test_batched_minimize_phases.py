@@ -16,6 +16,7 @@ from test_batched_minimize import rosenbrock
 import piazzi
 import piazzi._hzcg as hz
 import piazzi._lbfgs as qn
+from piazzi._scalar_phases import PointCache
 from piazzi.benchmark import get_problem
 
 D = torch.float64
@@ -115,14 +116,14 @@ def test_hzcg_reuses_evaluations_as_a_single_run(monkeypatch):
     """A search that comes back to a point evaluated since the last accepted one (x itself, a trial of the failed search
     it retries) reuses its evaluation: the phases find the same points, with the same counts."""
     reused = []
-    look_up = hz.ConjugateGradientPhases._look_up
+    look_up = PointCache.find
 
     def counted(self, rows, x):
         slot = look_up(self, rows, x)
         reused.append(int((slot >= 0).sum()))
         return slot
 
-    monkeypatch.setattr(hz.ConjugateGradientPhases, "_look_up", counted)
+    monkeypatch.setattr(PointCache, "find", counted)
     x0, args = batch(dtype=torch.float32)
     res = both(rosenbrock, x0, "hzcg", args=args, options={"gtol": 0.0, "max_iter": 3000})
     assert sum(reused) > 0

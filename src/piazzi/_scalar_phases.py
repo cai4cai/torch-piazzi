@@ -20,7 +20,7 @@ from ._requests import FUN_GRAD
 from ._stopping import within
 from ._tensors import dot, lane, per_row
 
-__all__ = ["EVALUATE", "SEARCH", "CurvatureSearches", "ScalarPhases"]
+__all__ = ["EVALUATE", "SEARCH", "CurvatureSearches", "PointCache", "ScalarPhases"]
 
 
 class ScalarPhases:
@@ -109,20 +109,84 @@ class ScalarPhases:
 SEARCH, EVALUATE = 100, 101
 
 
+class PointCache:
+    """The points that the searches of a batch evaluated since each problem's last accepted point, one row each.
+
+    Slot ``k`` of a problem's row holds an evaluated point ``x``, its loss ``f`` (float64) and gradient ``g``; ``n`` is
+    the number of slots it uses, and ``points`` lists the slots of its current search's points (point ``k`` at column
+    ``k``, 0 being the point the search starts from), ``n_points`` how many it has. A search with reuse looks for a
+    trial point among the slots, which may hold those of the failed search that it retries. The slots are shared by
+    the batch: grown when a problem needs another, and shrunk again by :meth:`compact` once the problems still running
+    need fewer.
+    """
+
+    def __init__(self, batch: int, size: int, n: int, n_points: int, dtype: torch.dtype):
+        self.x = torch.zeros(batch, 4, size, dtype=dtype)
+        self.f = torch.zeros(batch, 4, dtype=torch.float64)
+        self.g = torch.zeros(batch, 4, n, dtype=dtype)
+        self.n = torch.zeros(batch, dtype=torch.long)
+        self.points = torch.zeros(batch, n_points, dtype=torch.long)
+        self.n_points = torch.zeros(batch, dtype=torch.long)
+
+    def store(self, rows, x, f, g, *, reset: bool = False) -> torch.Tensor:
+        """Keep the evaluations at ``x`` (one point per row), after the others or in place of them; their slots."""
+        slot = torch.zeros(len(rows), dtype=torch.long) if reset else rows.take(self.n)
+        if len(rows) and int(slot.max()) >= self.x.shape[1]:
+            grow = self.x.shape[1]
+            self.x = torch.cat([self.x, torch.zeros_like(self.x[:, :grow])], 1)
+            self.f = torch.cat([self.f, torch.zeros_like(self.f[:, :grow])], 1)
+            self.g = torch.cat([self.g, torch.zeros_like(self.g[:, :grow])], 1)
+        self.x[rows.idx, slot] = x
+        self.f[rows.idx, slot] = f
+        self.g[rows.idx, slot] = g
+        rows.put(self.n, slot + 1)
+        return slot
+
+    def compact(self, running: torch.Tensor) -> None:
+        """Shrink the slots to what the problems ``running`` hold, when that is under half of them.
+
+        A long search of one problem grows the slots of the whole batch; they go once its point is accepted (or its run
+        ends), so that the batch does not keep the largest cache any problem ever needed.
+        """
+        need = max(4, int(self.n[running].max()) if bool(running.any()) else 0)
+        if 2 * need <= self.x.shape[1]:
+            self.x = self.x[:, :need].clone()
+            self.f = self.f[:, :need].clone()
+            self.g = self.g[:, :need].clone()
+
+    def find(self, rows, x: torch.Tensor) -> torch.Tensor:
+        """The slot of each row's point ``x`` (the first that holds it), or -1."""
+        kept = self.x[rows.idx]
+        valid = torch.arange(kept.shape[1]) < rows.take(self.n)[:, None]
+        equal = (kept == x[:, None]).all(-1) & valid
+        return torch.where(equal.any(-1), equal.to(torch.long).argmax(-1), -1)
+
+    def add_point(self, rows, slot: torch.Tensor) -> None:
+        """Add the evaluated points in ``slot`` to each row's search."""
+        count = rows.take(self.n_points)
+        self.points[rows.idx, count] = slot
+        rows.put(self.n_points, count + 1)
+
+    def search_point(self, rows, index: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The point ``index`` of each row's search (0 for its start): ``x``, ``f`` and ``g``."""
+        slot = self.points[rows.idx, index]
+        return self.x[rows.idx, slot], self.f[rows.idx, slot], self.g[rows.idx, slot]
+
+
 class CurvatureSearches(ScalarPhases):
     """The base of phases whose problems run the Hager-Zhang or the strong Wolfe search, one generator each.
 
     Both searches branch too much to run as tensor masks: each problem's search is a generator of
     :func:`piazzi._line_search.curvature_lengths`, the rules of a single run's on numbers, whose questions (the loss
     and slope at a step, whether two steps' points are told apart) this class answers for all problems at once. The
-    trials that wait for an evaluation are sent as one call, and every point a search evaluates is kept in a cache
-    (``cache_x``, ``cache_f``, ``cache_g``, one slot per point) that its end picks the accepted point from. With
-    ``reuse`` a trial at a point already in the cache is answered from it, as a single run of :func:`piazzi.hzcg`
-    does; without, every trial is evaluated, as in :func:`piazzi.lbfgs`.
+    trials that wait for an evaluation are sent as one call, and every point a search evaluates is kept in a
+    :class:`PointCache` that its end picks the accepted point from. With ``reuse`` a trial at a point already in the
+    cache is answered from it, as a single run of :func:`piazzi.hzcg` does; without, every trial is evaluated, as in
+    :func:`piazzi.lbfgs`.
 
     A subclass calls :meth:`_init_searches`, starts the searches of the problems at the start of an iteration with
-    :meth:`_start_searches` (their point 0 being ``x``, cached with :meth:`_cache`), sends ``(FUN_GRAD, rows,
-    rows.take(self.x_trial))`` for the problems at the stage :data:`EVALUATE`, takes the reply of
+    :meth:`_start_searches` (their point 0 being ``x``, stored with ``cache.store(..., reset=True)``), sends
+    ``(FUN_GRAD, rows, rows.take(self.x_trial))`` for the problems at the stage :data:`EVALUATE`, takes the reply of
     :meth:`_evaluated`, and implements :meth:`_searched`, what follows a search that ended.
     """
 
@@ -132,20 +196,11 @@ class CurvatureSearches(ScalarPhases):
         self.reuse = reuse
         self.line_search, self.c1, self.c2 = settings["line_search"], settings["c1"], settings["c2"]
         self.hz_epsilon, self.max_ls = settings["hz_epsilon"], settings["max_backtracks"]
-        # The direction of the search, the trial waiting for its evaluation, and the slot in the cache of each point
-        # the search has evaluated (its point ``k`` at column ``k``).
+        # The direction of the search and the trial waiting for its evaluation.
         self.d = torch.zeros(batch, self.n, dtype=dtype)
         self.x_trial = self.x.clone()
-        self.points = torch.zeros(batch, self.max_ls + 2, dtype=torch.long)
-        self.n_points = torch.zeros(batch, dtype=torch.long)
+        self.cache = PointCache(batch, self.x.shape[1], self.n, self.max_ls + 2, dtype)
         self.rules: dict[int, Generator[tuple, Any, tuple[int, float, bool]]] = {}
-        # The points evaluated since the last accepted one (that one first), which a search with ``reuse`` takes the
-        # evaluations of: at most two searches' (a failed one and its retry). The slots are shared by the batch: grown
-        # when a problem needs another, and shrunk again once the problems still running need fewer (_compact).
-        self.cache_x = torch.zeros(batch, 4, self.x.shape[1], dtype=dtype)
-        self.cache_f = torch.zeros(batch, 4, dtype=torch.float64)
-        self.cache_g = torch.zeros(batch, 4, self.n, dtype=dtype)
-        self.n_cache = torch.zeros(batch, dtype=torch.long)
 
     def _searched(self, rows, index, t, ok, x_new, f_new, g_new) -> None:  # pragma: no cover - a subclass's
         """What follows the searches of ``rows`` that ended.
@@ -160,7 +215,7 @@ class CurvatureSearches(ScalarPhases):
 
         ``f``, ``slope``, ``length`` and ``cap`` are its loss and slope at ``x``, first step and largest step (float64).
         """
-        rows.put(self.n_points, 1)  # the search's point 0 is x
+        rows.put(self.cache.n_points, 1)  # the search's point 0 is x
         rows.put(self.stage, SEARCH)
         values = (v.tolist() for v in (f, slope, length, cap))
         for i, (f_i, slope_i, length_i, cap_i) in zip(rows.tolist(), zip(*values, strict=True), strict=True):
@@ -184,8 +239,7 @@ class CurvatureSearches(ScalarPhases):
         x_t = rows.take(self.x_trial)
         self._record(rows, x_t, f)
         self.n_fun_grad[rows.idx] += 1
-        slot = self._cache(rows, x_t, f, g)
-        self._add_point(rows, slot)
+        self.cache.add_point(rows, self.cache.store(rows, x_t, f, g))
         slope = lane(dot(g, rows.take(self.d)))
         rows.put(self.stage, SEARCH)
         self._drive(dict(zip(rows.tolist(), zip(f.tolist(), slope.tolist(), strict=True), strict=True)))
@@ -224,13 +278,13 @@ class CurvatureSearches(ScalarPhases):
                 t = torch.tensor([t for _, t in trials], dtype=torch.float64)
                 d = rows.take(self.d)
                 x_t = self._retract(rows.take(self.x), t, d)
-                slot = self._look_up(rows, x_t) if self.reuse else torch.full((len(rows),), -1)
+                slot = self.cache.find(rows, x_t) if self.reuse else torch.full((len(rows),), -1)
                 hit = slot >= 0
                 if bool(hit.any()):  # evaluated already in this search or the one it retries: reused
                     again = rows.where(hit)
-                    self._add_point(again, slot[hit])
-                    f = self.cache_f[again.idx, slot[hit]]
-                    slope = lane(dot(self.cache_g[again.idx, slot[hit]], d[hit]))
+                    self.cache.add_point(again, slot[hit])
+                    f = self.cache.f[again.idx, slot[hit]]
+                    slope = lane(dot(self.cache.g[again.idx, slot[hit]], d[hit]))
                     answers.update(zip(again.tolist(), zip(f.tolist(), slope.tolist(), strict=True), strict=True))
                 waiting = rows.where(~hit)
                 waiting.put(self.x_trial, x_t[~hit])
@@ -244,46 +298,4 @@ class CurvatureSearches(ScalarPhases):
         index = torch.tensor([i for i, _, _ in ended.values()])
         t = torch.tensor([t for _, t, _ in ended.values()], dtype=torch.float64)
         ok = torch.tensor([ok for _, _, ok in ended.values()])
-        slot = self.points[rows.idx, index]
-        x_new, f_new, g_new = (c[rows.idx, slot] for c in (self.cache_x, self.cache_f, self.cache_g))
-        self._searched(rows, index, t, ok, x_new, f_new, g_new)
-
-    def _cache(self, rows, x, f, g, *, reset: bool = False) -> torch.Tensor:
-        """Keep the evaluations at ``x`` (one point per row), after the others or in place of them; their slots."""
-        slot = torch.zeros(len(rows), dtype=torch.long) if reset else rows.take(self.n_cache)
-        if len(rows) and int(slot.max()) >= self.cache_x.shape[1]:
-            grow = self.cache_x.shape[1]
-            self.cache_x = torch.cat([self.cache_x, torch.zeros_like(self.cache_x[:, :grow])], 1)
-            self.cache_f = torch.cat([self.cache_f, torch.zeros_like(self.cache_f[:, :grow])], 1)
-            self.cache_g = torch.cat([self.cache_g, torch.zeros_like(self.cache_g[:, :grow])], 1)
-        self.cache_x[rows.idx, slot] = x
-        self.cache_f[rows.idx, slot] = f
-        self.cache_g[rows.idx, slot] = g
-        rows.put(self.n_cache, slot + 1)
-        return slot
-
-    def _compact(self) -> None:
-        """Shrink the cache to what the problems still running hold, when that is under half of its slots.
-
-        A long search of one problem grows the slots of the whole batch; they go once its point is accepted (or its run
-        ends), so that the batch does not keep the largest cache any problem ever needed.
-        """
-        running = ~self.driver.done
-        need = max(4, int(self.n_cache[running].max()) if bool(running.any()) else 0)
-        if 2 * need <= self.cache_x.shape[1]:
-            self.cache_x = self.cache_x[:, :need].clone()
-            self.cache_f = self.cache_f[:, :need].clone()
-            self.cache_g = self.cache_g[:, :need].clone()
-
-    def _look_up(self, rows, x: torch.Tensor) -> torch.Tensor:
-        """The slot of each row's point ``x`` in its cache (the first that holds it), or -1."""
-        kept = self.cache_x[rows.idx]
-        valid = torch.arange(kept.shape[1]) < rows.take(self.n_cache)[:, None]
-        equal = (kept == x[:, None]).all(-1) & valid
-        return torch.where(equal.any(-1), equal.to(torch.long).argmax(-1), -1)
-
-    def _add_point(self, rows, slot: torch.Tensor) -> None:
-        """Add the evaluated points in ``slot`` of the cache to each row's search."""
-        count = rows.take(self.n_points)
-        self.points[rows.idx, count] = slot
-        rows.put(self.n_points, count + 1)
+        self._searched(rows, index, t, ok, *self.cache.search_point(rows, index))
