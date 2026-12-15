@@ -18,13 +18,15 @@ from ._line_search import (
     armijo_search,
     check_nonmonotone,
     curvature_steps,
+    lowest_loss,
     quadratic_step,
+    zhang_hager_average,
 )
 from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold
 from ._progress import with_progress
 from ._requests import FUN_GRAD, TRIAL, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
-from ._scalar_phases import ScalarPhases
+from ._scalar_phases import EVALUATE, CurvatureSearches
 from ._stopping import (
     RESOLUTION_ULPS,
     function_change_small,
@@ -960,7 +962,7 @@ def bfgs(
 
 # The stage of a problem in the vectorised phases: its step to compute, its trial waiting for its value, or its start
 # waiting for its value and gradient. An accepted trial's gradient comes in the same call as its value.
-_STEP, _TRIAL, _START = range(3)
+_START, _STEP, _TRIAL = range(3)
 
 
 class _BatchedPairs:
@@ -1044,8 +1046,8 @@ class _BatchedInverse:
         return torch.where(self.used(rows)[:, None], -matvec(self.H[rows.idx], g), -g)
 
 
-class QuasiNewtonPhases(ScalarPhases):
-    """The loop of :func:`quasi_newton` with the Armijo search as vectorised phases (a batched run's fast path).
+class QuasiNewtonPhases(CurvatureSearches):
+    """The loop of :func:`quasi_newton` as vectorised phases, with any line search (a batched run's fast path).
 
     The problems at the same stage advance together on tensors with one row per problem (a
     :class:`piazzi._batch_driver.PhaseProgram`): the directions from each problem's curvature pairs (or dense inverse
@@ -1053,25 +1055,30 @@ class QuasiNewtonPhases(ScalarPhases):
     (one backward through each call's graph, with those of the generators of the call), the curvature updates and the
     stopping rules, with the rules of a single run written once (:func:`first_step`, :func:`search_verdict`,
     :func:`after_failure`, :func:`noisy_curvature`, :func:`step_verdict`, :func:`piazzi._line_search.quadratic_step`).
-    Every rule of these runs is implemented, so no problem is handed to its generator. The state is on the CPU,
-    points and gradients in the dtype of ``x0``, decisions in float64.
+    The Armijo searches (``"armijo"``, and the non-monotone ``"gll"`` and ``"zh_average"``, whose reference loss and
+    returned point each problem keeps) run as tensor operations; the strong Wolfe and Hager-Zhang searches branch too
+    much for that, so each problem's search is a generator of rules on numbers that :class:`CurvatureSearches` answers
+    for all problems at once. Every rule of these runs is implemented, so no problem is handed to its generator. The
+    state is on the CPU, points and gradients in the dtype of ``x0``, decisions in float64.
     """
 
     @staticmethod
     def refuses(settings: dict[str, Any]) -> str | None:
         """Why the phases do not cover a run with these ``settings``, or None if they do."""
-        if settings["line_search"] != "armijo":
-            return f"line_search={settings['line_search']!r}: they cover 'armijo'"
         return None
 
     def __init__(self, driver, x: torch.Tensor, *, manifold, settings: dict[str, Any]):
         super().__init__(driver, x, manifold=manifold)
-        self.max_iter, self.lr, self.c1 = settings["max_iter"], settings["lr"], settings["c1"]
+        self.max_iter, self.lr = settings["max_iter"], settings["lr"]
         self.max_backtracks, self.max_step = settings["max_backtracks"], settings["max_step"]
+        # The Armijo searches (monotone or not) backtrack and test each trial's loss; the others are generators of
+        # rules on numbers, whose trials each need a gradient (and none is reused).
+        self.backtracking = settings["line_search"] in ("armijo", "gll", "zh_average")
+        self._init_tracking(settings)
+        self._init_searches(settings, reuse=False)
         self.step_tol, self.ftol, self.gtol, self.xtol = (settings[k] for k in ("step_tol", "ftol", "gtol", "xtol"))
         batch, dtype = x.shape[0], x.dtype
         f64, long, flag = torch.float64, torch.long, torch.bool
-        self.stage = torch.full((batch,), _START, dtype=long)
         # ``f`` is the loss that the result reports, ``f_val`` what the decisions read: the same, but for a problem
         # that stops on a step that does not move x.
         self.f_val = torch.zeros(batch, dtype=f64)
@@ -1079,11 +1086,10 @@ class QuasiNewtonPhases(ScalarPhases):
         self.x_stalled = x.clone()
         # The current line search: its direction and first step, the slope and the decrease it predicts, the max-norm
         # of the direction, the current trial (step, point, loss and backtracks so far), and its first trial point.
-        self.d = torch.zeros(batch, self.n, dtype=dtype)
         self.t, self.t0, self.gtd, self.pred, self.d_max = (torch.zeros(batch, dtype=f64) for _ in range(5))
         self.step0_small, self.used, self.has_first = (torch.zeros(batch, dtype=flag) for _ in range(3))
         self.n_back = torch.zeros(batch, dtype=long)
-        self.x_trial, self.x_first = x.clone(), x.clone()
+        self.x_first = x.clone()
         self.f_trial = torch.zeros(batch, dtype=f64)
         history_size = settings["history_size"]
         self.memory: _BatchedPairs | _BatchedInverse = (
@@ -1097,15 +1103,21 @@ class QuasiNewtonPhases(ScalarPhases):
     def requests(self, live):
         self._step(live.where(self.stage[live.idx] == _STEP))
         trial = live.where(self.stage[live.idx] == _TRIAL)
-        return [(TRIAL, trial, trial.take(self.x_trial))] if len(trial) else []
+        waiting = live.where(self.stage[live.idx] == EVALUATE)
+        requests = [(TRIAL, trial, trial.take(self.x_trial))] if len(trial) else []
+        return requests + ([(FUN_GRAD, waiting, waiting.take(self.x_trial))] if len(waiting) else [])
 
     def receive(self, rows, reply) -> torch.Tensor | None:
-        if reply.kind == FUN_GRAD:
+        if reply.kind == TRIAL:
+            return self._judge(rows, reply)
+        if bool((self.stage[rows.idx] == _START).all()):
             self._begin(rows, reply)
-            return None
-        return self._judge(rows, reply)
+        else:
+            self._evaluated(rows, reply)
+        return None
 
     def receive_gradients(self, rows, g: torch.Tensor) -> None:
+        self.n_fun_grad[rows.idx] += 1  # the deferred backward pass of an accepted trial
         self._accept(rows, g)
 
     # The phases.
@@ -1115,14 +1127,74 @@ class QuasiNewtonPhases(ScalarPhases):
         rows, f, _ = self._first_evaluation(rows, reply)
         rows.put(self.f_val, f)
         rows.put(self.stage, _STEP)
+        if self.tracking and len(rows):
+            rows.put(self.started, True)
+            rows.put(self.point_x, rows.take(self.x))
+            for column in (self.recent, self.average, self.lowest, self.ref, self.point_f):
+                rows.put(column, f if column.ndim == 1 else f[:, None].expand(-1, column.shape[1]))
+            rows.put(self.weight, 1.0)
+
+    def _init_tracking(self, settings: dict[str, Any]) -> None:
+        """The state of a non-monotone search (:class:`piazzi._line_search.NonmonotoneTracker` for each problem).
+
+        Its reference loss, the point the run returns, and what they are made of: the last ``gll_memory`` accepted
+        losses, or the Zhang-Hager average and its weight. A run with ``gll_memory=1`` or ``zh_eta=0`` is ordinary
+        Armijo, with no tracking.
+        """
+        search = settings["line_search"]
+        self.gll, self.zh_eta = search == "gll", settings["zh_eta"]
+        self.tracking = (self.gll and settings["gll_memory"] > 1) or (search == "zh_average" and self.zh_eta > 0)
+        batch, f64 = self.x.shape[0], torch.float64
+        self.started = torch.zeros(batch, dtype=torch.bool)
+        self.recent = torch.zeros(batch, settings["gll_memory"] if self.gll else 1, dtype=f64)
+        self.average, self.weight, self.lowest, self.ref, self.point_f = (
+            torch.zeros(batch, dtype=f64) for _ in range(5)
+        )
+        self.point_x = self.x.clone()
+
+    def _track(self, rows, x_new: torch.Tensor, f: torch.Tensor) -> None:
+        """Note the accepted points ``x_new`` with losses ``f``: the reference loss and the point to return."""
+        if not self.tracking:
+            return
+        if self.gll:
+            window = torch.cat([rows.take(self.recent)[:, 1:], f[:, None]], 1)
+            rows.put(self.recent, window)
+            rows.put(self.ref, window.amax(-1))
+        else:
+            average, weight = zhang_hager_average(rows.take(self.average), rows.take(self.weight), self.zh_eta, f)
+            rows.put(self.average, average)
+            rows.put(self.weight, weight)
+            rows.put(self.ref, average)
+        lowest, best = lowest_loss(rows.take(self.lowest), f, self.loss_dtype)
+        rows.put(self.lowest, lowest)
+        better = rows.where(best)
+        better.put(self.point_x, x_new[best])
+        better.put(self.point_f, f[best])
+
+    def columns(self) -> dict[str, Any]:
+        """The results; with a non-monotone search, the point it returned (a stop elsewhere does not vouch for it)."""
+        columns = super().columns()
+        if not self.tracking:
+            return columns
+        use = self.started
+        differs = use & ~(self.point_x == self.x).all(-1)
+        columns["x"] = torch.where(use[:, None], self.point_x, columns["x"])
+        columns["fun"] = torch.where(use, self.point_f.to(self.loss_dtype), columns["fun"])
+        warn = differs & self.driver.converged
+        columns["converged"] = self.driver.converged & ~differs
+        columns["message"] = [
+            f"{m} at the last iterate, which is not the best accepted point" if w else m
+            for m, w in zip(self.driver.messages, warn.tolist(), strict=True)
+        ]
+        return columns
 
     def _step(self, rows) -> None:
         """Start an iteration: the stops at its point, the direction, the first trial step and its point."""
         if not len(rows):
             return
-        over = rows.take(self.it) >= self.max_iter
-        self.driver.finish(rows.where(over), False, "max_iter reached", self.max_iter)
-        rows = rows.where(~over)
+        exhausted = rows.take(self.it) >= self.max_iter
+        self.driver.finish(rows.where(exhausted), False, "max_iter reached", self.max_iter)
+        rows = rows.where(~exhausted)
         g = rows.take(self.g)
         g_max = lane(g.abs().amax(-1))
         zero = g_max == 0
@@ -1158,11 +1230,30 @@ class QuasiNewtonPhases(ScalarPhases):
             ("d_max", d_max),
             ("step0_small", step0_small),
             ("used", used),
-            ("x_trial", x_trial),
         ):
             rows.put(getattr(self, name), value)
-        rows.put(self.n_back, 0)
-        rows.put(self.stage, _TRIAL)
+        if self.backtracking:
+            rows.put(self.x_trial, x_trial)
+            rows.put(self.n_back, 0)
+            rows.put(self.stage, _TRIAL)
+            return
+        # The search may not step past max_step (Armijo only backtracks from t).
+        cap = over(self.max_step, d_max.clamp(min=1e-12))
+        self._cache(rows, x, rows.take(self.f_val), g, reset=True)
+        self._start_searches(rows, rows.take(self.f_val), gtd, t, cap)
+
+    def _searched(self, rows, index, t, ok, x_new, f_new, g_new) -> None:
+        """Searches that have ended: the point each ended at is its accepted trial, or the failure of the search."""
+        first = self.points[rows.idx, 1]  # the first trial, which the searches' verdicts look at
+        x_first, f_first = self.cache_x[rows.idx, first], self.cache_f[rows.idx, first]
+        rows.put(self.x_first, x_first)
+        rows.put(self.has_first, torch.isfinite(f_first))
+        rows.put(self.x_trial, x_new)
+        rows.put(self.f_trial, f_new)
+        rows.put(self.t, t)
+        self._fail(rows.where(~ok))
+        self._accept(rows.where(ok), g_new[ok])
+        self._compact()
 
     def _judge(self, rows, reply) -> torch.Tensor:
         """A trial's value: the Armijo test, the next trial of a rejected one, or the end of a failed search.
@@ -1177,7 +1268,8 @@ class QuasiNewtonPhases(ScalarPhases):
         rows.put(self.x_first, torch.where(first[:, None], x_trial, rows.take(self.x_first)))
         rows.put(self.f_trial, f_t)
         t, gtd, f_val = rows.take(self.t), rows.take(self.gtd), rows.take(self.f_val)
-        ok = armijo_ok(f_t, f_val + self.c1 * t * gtd)
+        reference = rows.take(self.ref) if self.tracking else f_val
+        ok = armijo_ok(f_t, reference + self.c1 * t * gtd)
         rejected = rows.where(~ok)
         self.n_fun[rejected.idx] += 1
         again = ~ok & (rows.take(self.n_back) < self.max_backtracks)
@@ -1235,7 +1327,6 @@ class QuasiNewtonPhases(ScalarPhases):
 
     def _accept(self, rows, g_new: torch.Tensor) -> None:
         """An accepted trial with its gradient: the move, the curvature update and the stopping rules."""
-        self.n_fun_grad[rows.idx] += 1
         rows.put(self.fails, 0)
         x, x_new = rows.take(self.x), rows.take(self.x_trial)
         same = (x_new == x).all(-1)
@@ -1263,6 +1354,7 @@ class QuasiNewtonPhases(ScalarPhases):
         rows.put(self.x, x_new)
         rows.put(self.f, f)
         rows.put(self.f_val, f)
+        self._track(rows, x_new, f)
         finite = torch.isfinite(g_new).all(-1)
         if not bool(finite.all()):
             bad = rows.where(~finite)
@@ -1275,7 +1367,7 @@ class QuasiNewtonPhases(ScalarPhases):
         y = g_new - rows.take(self.g)
         sy = lane(dot(s, y))
         has_first = rows.take(self.has_first)
-        noisy = has_first & noisy_curvature(t, t0, sy, gtd, self.c1)
+        noisy = self.backtracking & has_first & noisy_curvature(t, t0, sy, gtd, self.c1)
         norms = lane(torch.linalg.vector_norm(s, dim=-1) * torch.linalg.vector_norm(y, dim=-1))
         keep = ~noisy & (sy > self.eps * norms)
         if bool(keep.any()):
@@ -1285,7 +1377,8 @@ class QuasiNewtonPhases(ScalarPhases):
         step_small = (lane(s.abs().amax(-1)) < self.step_tol) | relative_step_small(self.xtol, x, x_new, batch=True)
         near = has_first & within(self.manifold, x, rows.take(self.x_first), NEAR_ULPS * self.eps, batch=True)
         noise = rounding_noise(f_start, self.loss_dtype)
-        verdict = step_verdict(step_small, rows.take(self.step0_small), near, f_start - f, noise, self.ftol, f_start, f)
+        decrease = (f_start - f).abs() if self.tracking else f_start - f  # a non-monotone search may rise
+        verdict = step_verdict(step_small, rows.take(self.step0_small), near, decrease, noise, self.ftol, f_start, f)
         verdict = torch.where(used, verdict, 0)
         self.driver.finish_by_code(rows, verdict, STEP_VERDICTS, rows.take(self.it) + 1)
         going = rows.where(verdict == 0)

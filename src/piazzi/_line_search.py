@@ -316,6 +316,25 @@ def check_nonmonotone(line_search: str, gll_memory: int, zh_eta: float) -> None:
         raise ValueError(f"zh_eta must be in [0, 1), got {zh_eta!r}")
 
 
+def zhang_hager_average(average: Any, weight: Any, eta: float, f: Any) -> tuple[Any, Any]:
+    """The Zhang-Hager average and weight after an accepted loss ``f``.
+
+    ``Q_new = 1 + eta Q`` and ``C_new = (eta Q C + f) / Q_new``.
+
+    Float64 tensors with one entry per problem (zero-dimensional in a single run), as the rules of
+    :mod:`piazzi._stopping`.
+    """
+    old = eta * weight
+    weight = old + 1.0
+    return (old / weight) * average + f / weight, weight
+
+
+def lowest_loss(lowest: Any, f: Any, dtype: torch.dtype) -> tuple[Any, Any]:
+    """The lowest accepted loss after ``f``, and whether ``f`` is within rounding noise of it (the point to return)."""
+    lowest = torch.minimum(lowest, f)
+    return lowest, f <= lowest + rounding_noise(lowest, dtype)
+
+
 class NonmonotoneTracker:
     """The reference loss of a non-monotone Armijo search and the point that the run returns.
 
@@ -354,11 +373,11 @@ class NonmonotoneTracker:
         if self.recent is not None:
             self.recent.append(fn)
         else:
-            old = self.eta * self.weight
-            self.weight = old + 1.0
-            self.average = (old / self.weight) * self.average + fn / self.weight
-        self.lowest = min(self.lowest, fn)
-        if fn <= self.lowest + rounding_noise(self.lowest, self.dtype):
+            average, weight = zhang_hager_average(num(self.average), num(self.weight), self.eta, num(fn))
+            self.average, self.weight = float(average), float(weight)
+        lowest, best = lowest_loss(num(self.lowest), num(fn), self.dtype)
+        self.lowest = float(lowest)
+        if bool(best):
             self.point = x.clone(), f.clone(), detach_tree(aux, clone=True)
 
 

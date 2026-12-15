@@ -6,7 +6,7 @@ with its own line search, curvature history, stopping rules, counts and message.
 one call of the user's batched function on just those rows. The gradient of a call comes from one reverse-mode pass on
 the sum of its losses, which relies on the rows being independent. A call of Armijo trials keeps its graph, and the rows
 that accept their trial get their gradients from one backward through it before the next call (deferred gradients).
-With ``vectorised``, ``lbfgs`` and ``bfgs`` with the Armijo search and ``hzcg`` with the Hager-Zhang search run instead
+With ``vectorised``, ``lbfgs``, ``bfgs`` and ``hzcg`` with any of their line searches run instead
 in vectorised phases (:class:`piazzi._lbfgs.QuasiNewtonPhases`, :class:`piazzi._hzcg.ConjugateGradientPhases`), on the
 same driver.
 """
@@ -206,12 +206,12 @@ def minimize_batched(
         state_device (str or torch.device, optional): where each problem's solver state is kept, apart from the device
             of ``x0`` where ``fun`` runs. It must support the dtype of ``x0`` (MPS has no float64).
             Default: ``"cpu"``
-        vectorised (bool or str, optional): whether ``method="lbfgs"`` or ``"bfgs"`` with the Armijo search (their
-            default), or ``"hzcg"`` with the Hager-Zhang search (its default), runs in vectorised phases: the problems
-            at the same stage advance together in tensor operations (the directions from each problem's own curvature
-            pairs, inverse Hessian or conjugate update, the trial steps, the line-search tests, the curvature updates
-            and the stopping tests; each Hager-Zhang search's rules run per problem on numbers), with the rules of a
-            single run and the same evaluations. This removes most of the per-problem Python work, which matters when
+        vectorised (bool or str, optional): whether ``method="lbfgs"``, ``"bfgs"`` or ``"hzcg"`` (with any line search)
+            runs in vectorised phases: the problems at the same stage advance together in tensor operations (the
+            directions from each problem's own curvature pairs, inverse Hessian or conjugate update, the trial steps,
+            the line-search tests, the curvature updates and the stopping tests; the rules of the Hager-Zhang and
+            strong Wolfe searches run per problem on numbers), with the rules of a single run and the same
+            evaluations. This removes most of the per-problem Python work, which matters when
             the evaluations are cheap. The phases cover runs without ``bounds``, ``callback``, ``verbose``,
             ``has_aux`` or ``value_fun``, with a shared ``manifold`` and ``x_scale`` and the state on the CPU; ``True``
             refuses any other run, ``"auto"`` uses the phases for such a run of at least 16 problems, and ``False``
