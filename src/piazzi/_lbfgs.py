@@ -87,17 +87,31 @@ def first_step(lr: Any, used_memory: Any, g_sum: Any, d_max: Any, max_step: floa
 
 
 def search_verdict(
-    first_unmoved: Any, f_new: Any, f_val: Any, noise: Any, step0_small: Any, pred: Any, near_small: Any
+    first_unmoved: Any,
+    f_new: Any,
+    f_val: Any,
+    noise: Any,
+    step0_small: Any,
+    pred: Any,
+    last_small: Any,
+    near: Any,
+    last_pred: Any,
 ) -> Any:
     """The code (:data:`SEARCH_VERDICTS`) of what a failed line search shows, or 0.
 
     A minimiser to working precision when its first trial left ``x`` unmoved; or when its last trial ``f_new`` did not
     measurably rise above ``f_val`` (by more than ``noise``) and the full step was below ``step_tol``
-    (``step0_small``), or the decrease predicted (``pred``) is below the noise, or the last trial was below
-    ``step_tol`` with a full step from the memory that barely moved ``x`` (``near_small``).
+    (``step0_small``), or the decrease predicted (``pred``) is below the noise, or the last trial, from the memory,
+    was below ``step_tol`` (``last_small``) and either the full step barely moved ``x`` (``near``) or the decrease that
+    the slope predicts at that trial (``last_pred``, 0 without a finite first trial) is above the noise although the
+    loss did not move: a gradient made of rounding noise, as from a curvature history inflated by it at a float32
+    noise floor, which proposes a full step thousands of ulps long (#198). The rule does not depend on the sign or
+    the size of the loss.
     """
     flat = torch.isfinite(f_new) & (f_new <= f_val + noise)
-    code = torch.where(step0_small, 2, torch.where(pred <= noise, 3, torch.where(near_small, 2, 0)))
+    code = torch.where(
+        step0_small, 2, torch.where(pred <= noise, 3, torch.where(last_small & (near | (last_pred > noise)), 2, 0))
+    )
     return torch.where(first_unmoved, 1, torch.where(flat, code, 0))
 
 
@@ -410,18 +424,14 @@ def quasi_newton(
             # L-BFGS memory gives the verdict; steepest-descent attempts, whose unscaled step and
             # prediction say nothing about the distance to the minimiser, keep the verdict of the
             # last such failure, even across a steepest-descent step that succeeded on noise.
-            # A failure from the memory whose last trial is below step_tol and whose full step barely
-            # moved x (within NEAR_ULPS) is the accepted-step rule below with the Armijo test lost to
-            # rounding: near a zero residual the loss's noise is absolute, so a trial that leaves the
-            # loss unchanged can miss a sufficient decrease smaller than an ulp of the loss (#131).
+            # A failure from the memory whose last trial is below step_tol and left the loss unchanged
+            # within its noise has lost the Armijo test to rounding when the full step barely moved x
+            # (within NEAR_ULPS): near a zero residual the loss's noise is absolute, so a trial that
+            # leaves the loss unchanged can miss a sufficient decrease smaller than an ulp of the loss
+            # (#131). So it has when the full step was long but the slope predicts a decrease above the
+            # noise at the last trial that the loss did not show: a gradient made of rounding noise (#198).
             noise = rounding_noise(f_val, f.dtype)
             last_small = (step_tol > 0 and t * d_max < step_tol) or relative_step_small(xtol, x, x_new)
-            near_small = (
-                used_memory
-                and last_small
-                and x_first is not None
-                and within(manifold, x, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)
-            )
             verdict = search_verdict(
                 flag(first_unmoved),
                 num(f_new.item()),
@@ -429,7 +439,9 @@ def quasi_newton(
                 num(noise),
                 flag(step0_small),
                 num(pred),
-                flag(near_small),
+                flag(used_memory and last_small),
+                flag(x_first is not None and within(manifold, x, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)),
+                num(t * abs(gtd) if x_first is not None else 0.0),  # a non-finite first trial bounds nothing
             )
             stalled, new, ends = after_failure(num(stalled).long(), verdict, flag(used_memory), num(fails))
             stalled, new, ends = int(stalled), bool(new), bool(ends)
@@ -649,10 +661,11 @@ def lbfgs(
     last place of its scale, ``|x|`` or the manifold's :meth:`~piazzi.Manifold.entry_scale`, at a
     finite value), or the loss did not measurably go up (by more than ``8 * eps * |loss|``) at its
     last trial while that step was below ``step_tol``, or predicted a decrease below rounding noise,
-    or its last trial was below ``step_tol`` and its full step, at a finite value, barely moved
-    ``x`` (1024 units in the last place of each entry's scale: the rule for a backtracked step under
-    ``step_tol``, met by a search whose sufficient decrease is below an ulp of the loss, as at a
-    float32 noise floor near a zero residual; message ``step below step_tol``). A trial point with a
+    or its last trial was below ``step_tol`` without a measurable rise of the loss, and either its full step, at a
+    finite value, barely moved ``x`` (1024 units in the last place of each entry's scale) or the slope predicted a
+    decrease above the rounding noise at that trial, which the loss did not show (a gradient made of noise, from a
+    memory inflated by it at a float32 noise floor near a zero residual; message ``step below step_tol``). A trial
+    point with a
     non-finite value never passes the line search, and a non-finite value at ``x0`` stops the run at
     once.
 
@@ -738,8 +751,8 @@ def lbfgs(
             only if the full step was below it too, or if the step made no measurable progress
             (at a minimiser the line search may accept a step that changes nothing), or if the
             full step, at a finite value, barely moved ``x`` (1024 units in the last place of each
-            entry's scale), as at a float32 noise floor. A failed search from the memory counts likewise (see
-            Convergence). Default: ``1e-5``
+            entry's scale), as at a float32 noise floor. A failed search from the memory counts likewise
+            (see Convergence). Default: ``1e-5``
         ftol (float, optional): stop, as converged, after an accepted step that changes the loss by
             at most ``ftol * max(|f_old|, |f_new|)`` (Ceres's ``function_tolerance``). Only a step
             from the L-BFGS memory counts, not the unscaled steepest-descent step that starts a run
@@ -1246,8 +1259,6 @@ class QuasiNewtonPhases(CurvatureSearches):
         last_small = (t * d_max < self.step_tol) | relative_step_small(
             self.xtol, x, rows.take(self.x_trial), batch=True
         )
-        near = within(self.manifold, x, x_first, NEAR_ULPS * self.eps, batch=True)
-        near_small = used & last_small & has_first & near
         verdict = search_verdict(
             first_unmoved,
             rows.take(self.f_trial),
@@ -1255,7 +1266,9 @@ class QuasiNewtonPhases(CurvatureSearches):
             noise,
             rows.take(self.step0_small),
             rows.take(self.pred),
-            near_small,
+            used & last_small,
+            has_first & within(self.manifold, x, x_first, NEAR_ULPS * self.eps, batch=True),
+            torch.where(has_first, t * rows.take(self.gtd).abs(), 0.0),
         )
         fails = rows.take(self.fails)
         stalled, new, ends = after_failure(rows.take(self.stalled), verdict, used, fails)

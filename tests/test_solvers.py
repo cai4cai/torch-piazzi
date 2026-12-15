@@ -361,7 +361,7 @@ def sweep_failures(transform, seeds=range(1000)):
             x0,
             args=(P, Q),
             manifold=piazzi.SE3(pivot=P0.float().mean(0)),
-            vectorised=False,  # the generators, checked to fail without the fix (see the test)
+            vectorised=True,
             options={"max_iter": 2000, "step_tol": 1e-6},
         )
     error = (res.x.double() - T_true).abs().amax((-2, -1))
@@ -380,14 +380,46 @@ def test_float32_registration_sweep_converges():
     max_iter far from it, in three of the four orders): the batch fails other seeds than the single runs did (it shares
     one pivot, from which each single run's differs by an ulp, and rounds its reductions in its own way), at the
     same rate. The seed-targeted tests above keep the single-problem
-    path. A converged run must also be at the minimiser. The sweep runs each problem in its generator
-    (``vectorised=False``): the vectorised phases retract on SE(3) with one batched ``plus``, which rounds in its own
-    way, and in that rounding seed 397 (three orders) and 795 ("elementwise") still end "line search failed twice in a
-    row" at the minimiser, after a step from a curvature history inflated by rounding noise (#198)."""
+    path. A converged run must also be at the minimiser. The sweep runs the vectorised phases, which retract on SE(3)
+    with one batched ``plus`` and round in their own way: in that rounding seed 397 (three orders) and 795
+    ("elementwise") ended "line search failed twice in a row" at the minimiser, after a step from a curvature history
+    inflated by rounding noise, until a failed search with a last trial below ``step_tol``, whose slope predicted
+    more than the noise where the loss did not move, counted as convergence (#198)."""
     context = multiprocessing.get_context("spawn")  # fork is unsafe once torch has started its threads
     with concurrent.futures.ProcessPoolExecutor(len(TRANSFORMS), mp_context=context) as pool:
         failures = [f for found in pool.map(sweep_failures, TRANSFORMS) for f in found]
     assert not failures, failures
+
+
+def test_failed_search_verdict_trusts_a_slope_the_loss_did_not_show():
+    """A failed search whose last trial is below step_tol and flat is a minimiser when the full step barely moved x
+    (#131) or when its slope predicted a decrease above the noise that the loss did not show: a gradient made of
+    rounding noise, from a memory inflated by it (#198). That holds for a loss of either sign, and a last trial that
+    predicts nothing (a step of 0) shows no such thing (MGH17 from start 1 with strong Wolfe)."""
+    from piazzi._lbfgs import search_verdict
+
+    def verdict(f, *, last_small=True, near=False, last_pred=1e-13):
+        t = torch.tensor
+        return int(
+            search_verdict(
+                t(False),
+                t(f),
+                t(f),
+                t(1e-15),
+                t(False),
+                t(1e-6),
+                t(last_small),
+                t(near),
+                t(last_pred, dtype=torch.float64),
+            )
+        )
+
+    for f in (8.9e-10, -3.0, 1e-12):  # near zero, negative: the rule does not look at the loss's size or sign
+        assert verdict(f) == 2
+    assert verdict(8.9e-10, last_pred=0.0) == 0  # the last trial predicted nothing
+    assert verdict(8.9e-10, last_pred=0.0, near=True) == 2  # the rule of #131
+    assert verdict(8.9e-10, last_small=False) == 0  # a last trial above step_tol is a failure
+    assert verdict(8.9e-10, last_pred=1e-16) == 0  # a decrease within the noise says nothing
 
 
 class _Floored(torch.autograd.Function):
