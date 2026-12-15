@@ -31,6 +31,11 @@ class ScalarPhases:
     ``requests``, ``receive`` and ``receive_gradients``, and takes the first evaluation with :meth:`_first_evaluation`.
     """
 
+    @staticmethod
+    def refuses(settings: dict[str, Any]) -> str | None:
+        """Why the phases do not cover a run with these ``settings``, or None if they do (the default: all of them)."""
+        return None
+
     def __init__(self, driver, x: torch.Tensor, *, manifold):
         self.driver, self.manifold = driver, manifold
         batch, dtype = x.shape[0], x.dtype
@@ -104,9 +109,9 @@ class ScalarPhases:
 
 
 # The stages of a problem that runs a line search of the curvature kind: its search's rules are being answered, or it
-# waits for the evaluation of a trial. The program numbers its own stages from 0 (0 is the first evaluation), below
-# these; each program module asserts it.
-SEARCH, EVALUATE = 100, 101
+# waits for the evaluation of a trial. They are negative: a program numbers its own stages from 0 (0 is the first
+# evaluation), so that they cannot clash.
+SEARCH, EVALUATE = -2, -1
 
 
 class PointCache:
@@ -164,6 +169,8 @@ class PointCache:
     def add_point(self, rows, slot: torch.Tensor) -> None:
         """Add the evaluated points in ``slot`` to each row's search."""
         count = rows.take(self.n_points)
+        if len(rows) and int(count.max()) >= self.points.shape[1]:
+            raise RuntimeError("a search evaluated more points than its budget of trials allows")
         self.points[rows.idx, count] = slot
         rows.put(self.n_points, count + 1)
 

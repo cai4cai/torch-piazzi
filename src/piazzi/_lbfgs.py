@@ -25,7 +25,7 @@ from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, sc
 from ._progress import with_progress
 from ._requests import FUN_GRAD, TRIAL, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
-from ._scalar_phases import EVALUATE, SEARCH, CurvatureSearches
+from ._scalar_phases import EVALUATE, CurvatureSearches
 from ._stopping import (
     RESOLUTION_ULPS,
     function_change_small,
@@ -962,7 +962,6 @@ def bfgs(
 # The stage of a problem in the vectorised phases: its step to compute, its trial waiting for its value, or its start
 # waiting for its value and gradient. An accepted trial's gradient comes in the same call as its value.
 _START, _STEP, _TRIAL = range(3)
-assert _TRIAL < SEARCH  # the stages of the curvature searches are numbered from SEARCH up
 
 
 class _BatchedPairs:
@@ -1062,11 +1061,6 @@ class QuasiNewtonPhases(CurvatureSearches):
     state is on the CPU, points and gradients in the dtype of ``x0``, decisions in float64.
     """
 
-    @staticmethod
-    def refuses(settings: dict[str, Any]) -> str | None:
-        """Why the phases do not cover a run with these ``settings``, or None if they do."""
-        return None
-
     def __init__(self, driver, x: torch.Tensor, *, manifold, settings: dict[str, Any]):
         super().__init__(driver, x, manifold=manifold)
         self.max_iter, self.lr = settings["max_iter"], settings["lr"]
@@ -1118,9 +1112,10 @@ class QuasiNewtonPhases(CurvatureSearches):
         stage = self.stage[rows.idx]
         if bool((stage == _START).all()):
             self._begin(rows, reply)
-        else:
-            assert bool((stage == EVALUATE).all()), "a call mixes first evaluations and trials"
+        elif bool((stage == EVALUATE).all()):
             self._evaluated(rows, reply)
+        else:
+            raise RuntimeError("a call mixes first evaluations and trials of the searches")
         return None
 
     def receive_gradients(self, rows, g: torch.Tensor) -> None:

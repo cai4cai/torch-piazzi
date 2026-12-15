@@ -16,7 +16,7 @@ from ._manifolds import Manifold, XScale, scaled_manifold
 from ._progress import with_progress
 from ._requests import FUN_GRAD, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
-from ._scalar_phases import EVALUATE, SEARCH, CurvatureSearches
+from ._scalar_phases import EVALUATE, CurvatureSearches
 from ._stopping import (
     function_change_small,
     gradient_small,
@@ -376,7 +376,6 @@ def hzcg(
 # The stages of a problem in the vectorised phases: its first evaluation, the start of an iteration, waiting for the
 # evaluation of a trial of its line search, and between the two (its search's rules being answered).
 _START, _ITERATE = range(2)
-assert _ITERATE < SEARCH  # the stages of the curvature searches are numbered from SEARCH up
 
 
 class ConjugateGradientPhases(CurvatureSearches):
@@ -394,11 +393,6 @@ class ConjugateGradientPhases(CurvatureSearches):
     runs is implemented, so no problem is handed to its generator. The state is on the CPU, points and gradients in
     the dtype of ``x0``, decisions in float64.
     """
-
-    @staticmethod
-    def refuses(settings: dict[str, Any]) -> str | None:
-        """Why the phases do not cover a run with these ``settings``, or None if they do."""
-        return None
 
     def __init__(self, driver, x: torch.Tensor, *, manifold, settings: dict[str, Any]):
         super().__init__(driver, x, manifold=manifold)

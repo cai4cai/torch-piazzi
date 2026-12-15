@@ -140,6 +140,20 @@ def test_hzcg_cycles_end_at_their_lowest_point():
     assert res.message.count("iterates cycle") > 16
 
 
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize("options", [{"line_search": "gll"}, {"line_search": "zh_average"}])
+def test_non_monotone_stop_at_a_last_iterate_that_is_not_the_best_point(method, options):
+    """From MGH 27's first start in float32, a non-monotone search stops (on a step below step_tol) at an iterate that
+    is not the best accepted point: the run returns that point, is not converged, and says why, in a batch as alone."""
+    from mgh_benchmark import problem_and_starts
+
+    pb, starts = problem_and_starts("mgh.pb27", torch.float32)
+    x0 = starts[0][None].repeat(16, 1)
+    res = both(torch.vmap(pb.objective), x0, method, options={"max_iter": 200, **options})
+    assert all(m.endswith("at the last iterate, which is not the best accepted point") for m in res.message)
+    assert not res.converged.any()
+
+
 def test_float32_noise_floor_verdicts():
     """Near a zero residual in float32, runs end on the evidence of a failed search ("step below the resolution of x",
     "step below step_tol" from a near full step): the phases weigh it as the generators do."""
