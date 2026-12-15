@@ -8,7 +8,7 @@ fails, and the run ended as ``line search failed`` (``converged=False``). The tr
 rounding (:func:`piazzi._stopping.noise_after_rejection`, as in dog-leg), and a step that predicts no more than that
 ends the run as converged.
 
-Which fits fail depends on rounding (about 1 in 2,500 with ``x_scale``, 1 in 13,000 without), so the default test
+Which fits fail depends on rounding (about 1 in 2,000 with ``x_scale``, 1 in 13,000 without), so the default test
 keeps one that fails here and the slow sweep is large enough to fail without the rule on any platform.
 """
 
@@ -16,6 +16,8 @@ import pytest
 import torch
 
 import piazzi
+from piazzi._gauss_newton import MEASURED_RISE, measure_trial, predicts_no_change
+from piazzi._stopping import NO_MEASURE, rounding_noise
 
 D = torch.float64
 X_SCALE = torch.tensor([3.0, 0.2], dtype=D)
@@ -42,27 +44,66 @@ def fit(t, y, **kwargs):
 
 
 def test_gauss_newton_at_a_minimiser_whose_loss_rounds_beyond_the_bound_converges():
-    """Fit 380 of 400: the loss bound is 2.2e-18, the rounding of the loss 2.8e-17, and the line search failed."""
+    """Fit 380 of 400: the loss bound is 2.2e-18, the rounding of the loss 2.8e-17.
+
+    On macOS arm64 the line search failed there, and now ends as ``predicted decrease below rounding noise``. Another
+    platform's rounding may end the run as ``step below step_tol`` before it gets there (CI's Linux does), so the
+    message is not checked: the fit that fails depends on rounding, and the rule is tested on numbers below and by the
+    slow sweep.
+    """
     t, ys = exponential_fits(400)
     y = ys[380]
     res, residuals = fit(t, y)
     # The premise: the bound is far below the rounding of the loss at this point.
     r = residuals(res.x)
-    bound = piazzi._stopping.rounding_noise(res.fun.item(), D)
+    bound = rounding_noise(res.fun.item(), D)
     assert torch.finfo(D).eps * (r.abs() * y.abs()).sum().item() > 5 * bound
     assert res.converged, res.message
-    assert res.message == "predicted decrease below rounding noise"
     reference, _ = fit(t, y, x_scale=X_SCALE)
     assert torch.allclose(res.x, reference.x, rtol=1e-6)
 
 
+def trials(f_val, steps_and_rises, *, d_max=1e-9, gtd=-1e-18, step_tol=1e-8):
+    """The measure after backtracked trials ``(t, rise)`` along a step of max-norm ``d_max`` and slope ``gtd``."""
+    measure = NO_MEASURE
+    for t, rise in steps_and_rises:
+        measure = measure_trial(measure, t, f_val + rise, step_tol, d_max, gtd, f_val, D)
+    return measure
+
+
+def test_rounding_measured_along_the_backtracked_trials():
+    """Rises that do not fall with the step are rounding: two of them measure it, and the smaller is the measure."""
+    f_val = 1e-3  # the bound is 8 eps f = 1.8e-18
+    assert rounding_noise(f_val, D) < 2e-18
+    # Rises of 4e-18, 5e-18 and 3e-18 at t = 1, 1/2 and 1/4: the rise per unit length at least doubles each time.
+    measure = trials(f_val, [(1.0, 4e-18), (0.5, 5e-18), (0.25, 3e-18)])
+    assert 2.9e-18 < measure[0] <= 5e-18
+    # A smooth loss's rise falls with the step (here halving with it): nothing is measured.
+    assert trials(f_val, [(1.0, 4e-18), (0.5, 2e-18), (0.25, 1e-18)])[0] == 0
+    # Trials above step_tol, or with a prediction above the bound, are no samples.
+    assert trials(f_val, [(1.0, 4e-18), (0.5, 5e-18)], d_max=1.0)[0] == 0
+    assert trials(f_val, [(1.0, 4e-18), (0.5, 5e-18)], gtd=-1e-3)[0] == 0
+
+
+def test_failed_step_that_predicts_no_more_than_the_measured_rounding_is_at_noise():
+    f_val, dtype = 1e-3, D
+    seen = (4e-18, 0.25, 3e-18)
+    # A predicted decrease of 3.5e-18 is above the bound (1.8e-18) but below the rounding that the trials measured.
+    assert not bool(predicts_no_change(3.5e-18, f_val + 3e-18, f_val, NO_MEASURE, dtype))
+    assert predicts_no_change(3.5e-18, f_val + 3e-18, f_val, seen, dtype)
+    # A prediction above the measure, a non-finite trial, or a last rise far above it is no evidence of a minimiser.
+    assert not predicts_no_change(5e-18, f_val + 3e-18, f_val, seen, dtype)
+    assert not predicts_no_change(3.5e-18, float("nan"), f_val, seen, dtype)
+    assert not predicts_no_change(3.5e-18, f_val + (MEASURED_RISE + 1) * seen[0], f_val, seen, dtype)
+
+
 @pytest.mark.slow
-def test_gauss_newton_with_x_scale_rarely_fails_on_24000_exponential_fits():
-    """Without the rule about 1 in 2,500 of these fails (9 where it was found); with it about 1 in 24,000.
+def test_gauss_newton_with_x_scale_rarely_fails_on_40000_exponential_fits():
+    """Without the rule about 1 in 2,000 of these fails (21 where it was found); with it about 1 in 20,000 (2).
 
     The trials measure a lower bound of the rounding, so a step that predicts a little more than they saw can still
-    fail, as converged=False and honestly: the bound allows three.
+    fail, as converged=False and honestly: at most 6 may (Poisson: 21 expected without the rule, 2 with it).
     """
-    t, ys = exponential_fits(24000)
+    t, ys = exponential_fits(40000)
     failed = [(i, res.message) for i, y in enumerate(ys) if not (res := fit(t, y, x_scale=X_SCALE)[0]).converged]
-    assert len(failed) <= 3, failed[:5]
+    assert len(failed) <= 6, failed[:5]

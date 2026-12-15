@@ -44,6 +44,10 @@ from ._trust_region import trust_region
 
 __all__ = ["gauss_newton", "levenberg_marquardt"]
 
+# How many times the measured rounding the last trial of a failed search may have risen for the step to count as
+# below it: the measure is the smaller of two rises, and rounding varies about it (up to 2.3 times in a failing fit).
+MEASURED_RISE = 4.0
+
 
 def measure_trial(
     measure: tuple[float, float, float],
@@ -82,10 +86,12 @@ def predicts_no_change(
 
     That is the bound of :func:`piazzi._stopping.rounding_noise` (see :func:`piazzi._stopping.below_noise`), or the
     rounding that the trials measured (``measure[0]``, ``0`` for none): a rise that does not shrink with the step, which
-    the bound underestimates when the residuals are small against the data they are the difference of (#191).
+    the bound underestimates when the residuals are small against the data they are the difference of (#191). The last
+    trial's own rise must be within ``MEASURED_RISE`` times that rounding, as the loss of a bound-based verdict must not
+    have risen measurably: a rise far above what the trials measured is not rounding.
     """
     return bool(below_noise(num(pred), num(fn), num(f_val), dtype)) or (
-        measure[0] > 0 and math.isfinite(fn) and pred <= measure[0]
+        measure[0] > 0 and math.isfinite(fn) and pred <= measure[0] and fn - f_val <= MEASURED_RISE * measure[0]
     )
 
 
@@ -211,11 +217,12 @@ def gauss_newton(
     leaves ``x`` unmoved: every entry within 64 units in the last place of its scale
     (``|x|``, or the manifold's :meth:`~piazzi.Manifold.entry_scale`). The loss cannot
     change measurably along such a step. Where the loss rounds far beyond that noise (a fit with small residuals
-    against data of a larger size, each residual the difference of larger terms), Gauss-Newton also measures the
-    rounding along the failed search: backtracked trials below ``step_tol`` that the model predicts to change the
-    loss by less than the noise, and that raised it by more, with a rise per unit length that does not fall with the
-    step, show rounding, and a failed Gauss-Newton step that
-    predicts no more than the rise they showed counts as converged too (``predicted decrease below rounding noise``).
+    against data of a larger size, each residual the difference of larger terms), Gauss-Newton without bounds also
+    measures the rounding along a failed search: backtracked trials below ``step_tol`` that the model predicts to
+    change the loss by less than the noise, and that raised it by more, with a rise per unit length that does not
+    fall with the step, show rounding. A failed Gauss-Newton step that predicts no more than the rise they showed
+    counts as converged too (``predicted decrease below rounding noise``), if the last trial did not rise by more than
+    a few times it.
     For Levenberg-Marquardt, whose first trial from a
     point is damped, the undamped Gauss-Newton step is checked as well (one extra linear
     solve), and a trial with a non-finite value never counts. A trial point with a
@@ -590,8 +597,9 @@ def gauss_newton(
         # The rounding of the loss that the trials along d measure (see measure_trial): only a Gauss-Newton step
         # without bounds, as in dogleg, says that the model predicts no change at the scale of the trials.
         measures: list[tuple[float, float, float]] = [NO_MEASURE]
-        track = (newton and box_state is None, d.abs().max().item(), gtd, f_val, f.dtype)
-        if track[0]:
+        tracked = newton and box_state is None
+        track = (tracked, d.abs().max().item() if tracked else 0.0, gtd, f_val, f.dtype)
+        if tracked:
             measures[0] = measure_trial(measures[0], 1.0, fn, step_tol, *track[1:])
 
         def evaluate(
