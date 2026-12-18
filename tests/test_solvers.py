@@ -727,3 +727,16 @@ def test_float32_far_start_is_not_reported_as_a_minimiser(method):
     assert not bool(batch.converged[0]) or batch.fun[0].item() < 1e-3, (batch.message[0], batch.fun[0].item())
     exact = getattr(piazzi, method)(rosen, start.double(), max_iter=5000)
     assert exact.converged and exact.fun.item() < 1e-12
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize("start", [0, 1])
+def test_mgh17_plateau_is_not_reported_as_a_minimiser(method, start):
+    """From NIST's first start MGH17 stalls in float64 on a plateau (loss 0.0123, certified 2.7e-5, gradient 3e-7,
+    x off by about 0.7 in relative terms): `lbfgs` reported ``converged=True`` there on Linux x86-64, not on macOS
+    arm64 (#210). Whatever the platform's path, a converged run must be within 4 digits of the certified cost."""
+    from piazzi.benchmark import get_problem
+
+    problem = get_problem("nist.strd.MGH17")
+    res = getattr(piazzi, method)(problem.objective, problem.starts[start].clone(), max_iter=3000)
+    assert not res.converged or problem.log_relative_error(res.fun.item()) >= 4, (res.message, res.fun.item())

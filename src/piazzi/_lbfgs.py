@@ -180,20 +180,22 @@ def noisy_curvature(t: Any, t0: Any, sy: Any, gtd: Any, c1: float) -> Any:
     return (t < t0) & (sy < bound)
 
 
-def gradient_small_for_loss(g_max: Any, x_max: Any, x0_max: Any, f: Any, eps: float) -> Any:
-    """Whether the gradient is not clearly large: by either measure of :func:`relative_gradient_small`, no floor.
+def gradient_small_for_loss(g_max: Any, x_max: Any, x0_max: Any, f: Any, f0: Any, eps: float) -> Any:
+    """Whether the gradient is not clearly large for the loss, which the failed-search verdicts rest on alone.
 
-    That function needs both measures and floors the loss at ``r * abs(f0)``, which from a far start lets almost any
-    gradient pass (#210). The failed-search verdicts rest on the loss alone, so here the gradient may pass by the
-    measure without units, ``g_max * max(x_max, x0_max) <= R * abs(f)`` (parameters of any scale), or by the one with
-    the unit typical sizes, ``g_max * max(x_max, 1) <= R * max(abs(f), 1)`` (a loss far below 1: MGH17). The bound is
-    ``R = GRADIENT_MARGIN * eps ** (1 / 3)``: a gradient only a few times the stall rule's bound is what a float32
-    zero-residual fit leaves (1.2 times it in registration seed 148), while the far start of #210 is 1,000 times.
+    ``g_max * max(x_max, x0_max) <= R * max(abs(f), floor)`` with ``R = GRADIENT_MARGIN * eps ** (1 / 3)`` and
+    ``floor = min(eps ** (2 / 3) * abs(f0), 1)``: the measure without units of :func:`relative_gradient_small`, with
+    a floor for the loss that scales with the start's loss like the rounding noise of a gradient (a zero residual passes
+    by the floor), and is at most 1, since from a far start ``f0`` is huge and a floor from it lets almost any gradient
+    pass (#210; :func:`relative_gradient_small` floors at ``r * abs(f0)``). The margin is a gradient only a few times
+    the stall rule's bound, as a float32 zero-residual fit leaves (1.2 times it in registration seed 148); the far
+    float32 start of #210 is 1,000 times it, and the float64 plateau of MGH17 (loss 0.0123, certified 2.7e-5) 7 times
+    the margin.
     """
     rel = GRADIENT_MARGIN * eps ** (1 / 3)
-    scale_free = g_max * torch.maximum(x_max, x0_max) <= rel * abs(f)
-    unit = g_max * torch.clamp(x_max, min=1.0) <= rel * torch.clamp(abs(f), min=1.0)
-    return scale_free | unit
+    return g_max * torch.maximum(x_max, x0_max) <= rel * torch.maximum(
+        abs(f), torch.clamp(eps ** (2 / 3) * abs(f0), max=1.0)
+    )
 
 
 def zero_step_verdict(pred: Any, noise: Any, step0_small: Any, grad_small: Any = True) -> Any:
@@ -577,7 +579,12 @@ def quasi_newton(
                 flag(x_first is not None and within(manifold, x, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)),
                 num(t * abs(gtd) if x_first is not None else 0.0),  # a non-finite first trial bounds nothing
                 gradient_small_for_loss(
-                    num(optimality(x, g, units_of_x=True)), num(x.abs().max().item()), num(x0_max), num(f_val), eps
+                    num(optimality(x, g, units_of_x=True)),
+                    num(x.abs().max().item()),
+                    num(x0_max),
+                    num(f_val),
+                    num(f0),
+                    eps,
                 ),
             )
             stalled, new, ends = after_failure(num(stalled).long(), verdict, flag(used_memory), num(fails))
@@ -596,7 +603,7 @@ def quasi_newton(
         if torch.equal(x_new, x):
             # An accepted step that does not change x: every further iteration would repeat it.
             near_zero = gradient_small_for_loss(
-                num(optimality(x, g, units_of_x=True)), num(x.abs().max().item()), num(x0_max), num(f_val), eps
+                num(optimality(x, g, units_of_x=True)), num(x.abs().max().item()), num(x0_max), num(f_val), num(f0), eps
             )
             code = int(zero_step_verdict(num(pred), num(rounding_noise(f_val, f.dtype)), flag(step0_small), near_zero))
             notify(it, f, False)
@@ -747,8 +754,9 @@ def lbfgs(
     An accepted step that leaves ``x`` unchanged would be repeated by every later iteration, so it ends the run: as
     converged, with the message ``predicted decrease below rounding noise``, when the model predicted no more than
     the rounding noise of the loss (a gradient of rounding size, not exactly zero, at a minimiser) and the gradient is
-    not clearly large (more than 100 times the bound of the stall rule, relative to the loss: in float32 the loss
-    cannot follow a curved valley from a far start); as converged with
+    not clearly large (more than 100 times the bound of the stall rule, relative to the loss, floored at the
+    rounding noise of the start's loss: in float32 the loss cannot follow a curved valley from a far start, and a
+    float64 plateau such as MGH17's has a gradient that is small but far above the noise); as converged with
     ``step below step_tol`` when you set ``step_tol`` or ``xtol`` and the full step was below it too (as for a
     backtracked step, below); otherwise as not converged, with ``step does not change x``.
 
@@ -1487,6 +1495,7 @@ class QuasiNewtonPhases(CurvatureSearches):
                 max_lane(x),
                 rows.take(self.x0_max),
                 f_val,
+                rows.take(self.f0),
                 self.eps,
             ),
         )
@@ -1525,6 +1534,7 @@ class QuasiNewtonPhases(CurvatureSearches):
                 max_lane(still.take(self.x)),
                 still.take(self.x0_max),
                 still.take(self.f_val),
+                still.take(self.f0),
                 self.eps,
             )
             codes = zero_step_verdict(still.take(self.pred), noise, still.take(self.step0_small), near_zero)
