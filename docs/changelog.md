@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Logging** (#207): every native solver logs its run through the standard `logging` module, to `piazzi.<solver>` (`lm`, `gn`, `dogleg`, `trf`, `lbfgs`, `bfgs`, `hzcg`) and, for batched runs, `piazzi.batched`; the `piazzi` logger has a `NullHandler`, so nothing prints by default. `INFO` records the start and the end of a run (`converged`, the verdict, the counts), `DEBUG` every iteration (with the `IterationInfo` as `record.info`), every evaluation and the decision points (a rejected trust-region step, a fall back to steepest descent, a failed line search, a skipped curvature pair, a cycle), and `WARNING` a non-finite trust-region trial. A batched run logs the path it took, each problem that ends in the vectorised phases, and one record per round. Fields are record attributes, for JSON formatters and log collectors. A record is built only if its level is enabled, from numbers the run holds, with the loss as a lazy scalar that a handler reads when it formats the record, so that logging adds no evaluation and no read from the device (`tests/test_logging.py` counts the `Tensor.item` calls). `piazzi.ProgressHandler` prints the table of `verbose=True` from the log. See the new logging page of the user guide.
+
 - **Fixed in `lbfgs` and `bfgs`** (#133): a small loss scale could cause a single or batched run to report
   convergence at its starting point. On the first iteration without bounds, the line search now starts with a
   normalised gradient step when only that step predicts a decrease above the loss's rounding noise.

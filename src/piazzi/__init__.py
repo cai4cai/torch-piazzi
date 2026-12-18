@@ -26,7 +26,7 @@ from ._local_quadratic_model import LocalQuadraticModel
 from ._losses import LOSSES, robust_cost, robust_weights
 from ._manifolds import SE3, SO3, Euclidean, Manifold, Product, Subset, se3_exp, se3_log, so3_exp, so3_hat, so3_log
 from ._minimize import MINIMIZE_METHODS, minimize
-from ._progress import print_progress
+from ._progress import ProgressHandler, print_progress
 from ._residual_blocks import ResidualBlocks
 from ._results import IterationInfo, OptimizeResult
 from ._separable import correlation_residual, varpro_residual
@@ -56,6 +56,7 @@ __all__ = [
     "ModelPreconditioner",
     "OptimizeResult",
     "Product",
+    "ProgressHandler",
     "ResidualBlocks",
     "Subset",
     "bfgs",

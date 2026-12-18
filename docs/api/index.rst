@@ -69,6 +69,7 @@ to :func:`least_squares`.
    IterationInfo
    BatchedOptimizeResult
    print_progress
+   ProgressHandler
 
 :doc:`Robust losses <losses>`
 -----------------------------

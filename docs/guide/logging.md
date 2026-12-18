@@ -1,6 +1,6 @@
 # Logging
 
-Every run reports what it does through the standard {mod}`logging` module, so that an application configures piazzi as it does any other library. The `piazzi` logger has a {class}`logging.NullHandler` and nothing is printed until you add a handler. `verbose=True` and {func}`piazzi.print_progress` still print their table; the loggers are for filtering, recording and structured output.
+Every run reports what it does through the standard {mod}`logging` module, so that an application configures piazzi as it does any other library. The `piazzi` logger has a {class}`logging.NullHandler` and nothing is printed until you add a handler. `verbose=True` and {func}`piazzi.print_progress` still print their table, and {class}`piazzi.ProgressHandler` prints the same table from the log records (below); the loggers are for filtering, recording and structured output.
 
 ```python
 import logging
@@ -26,11 +26,25 @@ One logger per solver, all children of `piazzi`, so that `logging.getLogger("pia
 
 | Level | Record |
 |:--|:--|
-| `DEBUG` | one per iteration, accepted or not, as the callback sees it |
+| `DEBUG` | one per iteration, accepted or not, as the callback sees it; one per evaluation (`event="evaluation"`); the decision points below; in a batched run, one per round |
 | `INFO` | the start of a run, and its end: the verdict (`converged`, `message`), the iterations and the evaluation counts. In a batched run, one record at each end of the batch: the path taken (vectorised phases, or one generator per problem and why) and how many problems converged |
 | `WARNING` | an event to look at: a non-finite trial value, rejected (`lm`, `dogleg` and `trf`, which share the trust-region loop) |
 
-The records cover the runs' start, iterations and end, and the non-finite trials of the trust-region loop. The decision points inside the line searches and the stopping rules have no record yet.
+### Decision points
+
+A `DEBUG` record with an `event` field says what a run decided. Its fields are Python numbers that the solver already holds.
+
+| `event` | Logger | Meaning |
+|:--|:--|:--|
+| `evaluation` | every solver | an evaluation of the objective (a line-search or trust-region trial included), with `fun` as a float and the counts at that point |
+| `step_rejected` | `lm`, `dogleg`, `trf` | a trust-region trial that was not accepted: `rho` (gain ratio), `pred`, `fun_trial`, `fun_start` |
+| `gradient_step` | `gn`, `lm` | the Gauss-Newton step was not a descent direction (or its solve failed): steepest descent instead |
+| `restart` | `lbfgs`, `bfgs`, `hzcg` | the direction was not a descent direction (or a conjugate search failed): restart from steepest descent |
+| `line_search_failed` | `lbfgs`, `bfgs` | a line search found no acceptable step: how many in a row, and whether from the memory |
+| `pair_skipped` | `lbfgs`, `bfgs` | a curvature pair `(s, y)` was left out of the memory: rounding noise (`noisy`) or no positive curvature (`sy`) |
+| `cycle` | `hzcg` | the iterates went round a cycle |
+
+The stopping rule that ended a run is in its `INFO` end record (`verdict`, the same text as `OptimizeResult.message`).
 
 ## Fields
 
@@ -44,12 +58,25 @@ Every record carries its data as attributes, so that a JSON formatter or a log c
 | `n_fun_grad`, `n_fun`, `n_system`, `n_linear_iter` | `DEBUG`, `INFO` (end) | the evaluations so far, by kind |
 | `info` | `DEBUG` | the {class}`piazzi.IterationInfo` that a callback would get |
 | `converged`, `verdict`, `n_iter` | `INFO` (end) | the result's `converged`, `message` and `n_iter` |
+| `event` | decision points | the name of the decision (above) |
 | `problem` | all, in a batched run | the row of `x0` of the problem the record belongs to |
 | `batch_size`, `vectorised`, `reason`, `n_converged` | `piazzi.batched` | the batch, whether it ran in vectorised phases, why not, and the problems that converged |
+| `round`, `active`, `ended` | `piazzi.batched`, `DEBUG` | a round of the batched driver: the problems still running, and the rows that ended in it |
 
 `fun` and `n_converged` are lazy scalars: `float(record.fun)` or `%s` reads the value.
 
-In a batched run, the iterations of a problem that runs in its own generator carry its `problem`. The vectorised phases (`vectorised="auto"`, with no callback) advance the whole batch at once, so they write the two `piazzi.batched` records and no per-problem record; a problem that they hand to its generator logs from there on. Pass a `callback` to log every problem's iterations (it moves the run to the generators, and `piazzi.batched` says so).
+In a batched run, the records of a problem that runs in its own generator carry its `problem`. The vectorised phases (`vectorised="auto"`, with no callback) advance the whole batch at once, so they log per problem only when it ends (`piazzi.batched`, `INFO`, `event="problem_ended"`, with `problem`, `converged`, `verdict` and `n_iter`), and once per round for the batch (`DEBUG`, `event="round"`: the problems still running and the rows that ended in it), not an iteration record per problem: that would be a Python loop over the rows at every step, which the phases exist to avoid. A problem that they hand to its generator logs from there on as a single run does. For every problem's iterations, pass a `callback` (it moves the run to the generators, and the `piazzi.batched` record says so).
+
+## Printing the table from the log
+
+{class}`piazzi.ProgressHandler` is a {class}`logging.Handler` that prints, from each `DEBUG` iteration record, the table of `verbose=True`, with the same code (the output is identical):
+
+```python
+logging.getLogger("piazzi").addHandler(piazzi.ProgressHandler(every=5))
+logging.getLogger("piazzi").setLevel(logging.DEBUG)
+```
+
+`verbose` and `print_progress` remain callbacks, not handlers over the log: they work with the logging untouched, and `verbose` runs have to keep a batched run off the vectorised phases, as a callback does.
 
 ## A disabled logger costs nothing
 

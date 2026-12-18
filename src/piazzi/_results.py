@@ -256,10 +256,32 @@ class RunReport:
         if self.log.isEnabledFor(logging.WARNING):
             self.log.warning("%s: %s", self.solver, message, extra=fields({"solver": self.solver, **extra}))
 
+    def event(self, name: str, text: str, *args: Any, level: int = logging.DEBUG, **extra: Any) -> None:
+        """Log a decision of the run: ``name`` is the ``event`` field, ``text % args`` the message.
+
+        The arguments and ``extra`` must be Python numbers the solver already holds: a decision point never reads a
+        tensor for its record. Nothing is built unless ``level`` is enabled.
+        """
+        if self.log.isEnabledFor(level):
+            self.log.log(
+                level, "%s: " + text, self.solver, *args, extra=fields({"solver": self.solver, "event": name, **extra})
+            )
+
     def record(self, x: torch.Tensor, loss: torch.Tensor) -> None:
         """Note an evaluation: the lowest finite loss so far and its point (copied), the earliest on ties."""
         loss = loss.detach()  # a loss whose gradient is still to come (lbfgs) is read without its graph
         value = loss.item()
+        counts = self.counts
+        self.event(
+            "evaluation",
+            "evaluation %d, fun=%.6e",
+            counts.n_fun_grad + counts.n_fun + counts.n_system,
+            value,
+            fun=value,
+            n_fun_grad=counts.n_fun_grad,
+            n_fun=counts.n_fun,
+            n_system=counts.n_system,
+        )
         if math.isfinite(value) and (self.recorded_best is None or value < self.recorded_best[2]):
             self.recorded_best = x.reshape(self.shape).clone(), loss.clone(), value
 

@@ -573,6 +573,13 @@ def gauss_newton(
             d, newton = gn_step, True
         else:
             newton = False
+            run.event(
+                "gradient_step",
+                "iteration %d: no Gauss-Newton descent step (%s), steepest descent",
+                it,
+                "solve failed" if gn_step is None else "not a descent direction",
+                iteration=it,
+            )
             gp = solves.pinned.g  # with bounds, zero along the pinned coordinates
             d = -gp * min(1.0, max_step / gp.abs().max().item())
             gtd = torch.dot(gc, d).item()

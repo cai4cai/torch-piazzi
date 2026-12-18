@@ -447,6 +447,18 @@ def trust_region(
             if stop:
                 return result(it + 1, False, "stopped by callback")
         else:
+            run.event(
+                "step_rejected",
+                "iteration %d: step rejected, gain ratio %.3e (predicted decrease %.3e)",
+                it,
+                rho,
+                pred,
+                iteration=it,
+                rho=rho,
+                pred=pred,
+                fun_trial=fn,
+                fun_start=f_val,
+            )
             mc_new = outcome.model = None  # a rejected trial's model is not kept through the next solve
             if moved:
                 rejected = trial_point
