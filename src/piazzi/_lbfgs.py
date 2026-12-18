@@ -58,6 +58,7 @@ NOISY_CURVATURE = 0.1
 # (Dennis and Schnabel: 6e-6 in float64, 5e-3 in float32, where a gradient near a minimiser is rounding noise). A step
 # is also short when the memory underestimates the curvature along a curved valley, with the gradient far from zero.
 STEP_REL = 1e-12
+GRADIENT_MARGIN = 100.0  # how far above the stall rule's gradient bound a failed search stops being a minimiser
 STEP_ULPS = 16  # in float32 the rule is 16 units in the last place of x, which 1e-12 of x is far below
 
 
@@ -134,6 +135,7 @@ def search_verdict(
     last_small: Any,
     near: Any,
     last_pred: Any,
+    grad_small: Any = True,
 ) -> Any:
     """The code (:data:`SEARCH_VERDICTS`) of what a failed line search shows, or 0.
 
@@ -144,13 +146,16 @@ def search_verdict(
     the slope predicts at that trial (``last_pred``, 0 without a finite first trial) is above the noise although the
     loss did not move: a gradient made of rounding noise, as from a curvature history inflated by it at a float32
     noise floor, which proposes a full step thousands of ulps long (#198). The rule does not depend on the sign or
-    the size of the loss.
+    the size of the loss. The two verdicts that rest on the loss alone (1 and 3: a step that cannot be seen, a decrease
+    below the noise) also need a small relative gradient (``grad_small``, :func:`gradient_small_for_loss`): in float32
+    the loss cannot follow a curved valley from a far start, and a failed search there is not a minimiser (#210).
     """
     flat = torch.isfinite(f_new) & (f_new <= f_val + noise)
     code = torch.where(
         step0_small, 2, torch.where(pred <= noise, 3, torch.where(last_small & (near | (last_pred > noise)), 2, 0))
     )
-    return torch.where(first_unmoved, 1, torch.where(flat, code, 0))
+    code = torch.where(first_unmoved, 1, torch.where(flat, code, 0))
+    return torch.where(grad_small | (code == 2), code, 0)
 
 
 def after_failure(stalled: Any, verdict: Any, used_memory: Any, fails: Any) -> tuple[Any, Any, Any]:
@@ -175,7 +180,23 @@ def noisy_curvature(t: Any, t0: Any, sy: Any, gtd: Any, c1: float) -> Any:
     return (t < t0) & (sy < bound)
 
 
-def zero_step_verdict(pred: Any, noise: Any, step0_small: Any) -> Any:
+def gradient_small_for_loss(g_max: Any, x_max: Any, x0_max: Any, f: Any, eps: float) -> Any:
+    """Whether the gradient is not clearly large: by either measure of :func:`relative_gradient_small`, no floor.
+
+    That function needs both measures and floors the loss at ``r * abs(f0)``, which from a far start lets almost any
+    gradient pass (#210). The failed-search verdicts rest on the loss alone, so here the gradient may pass by the
+    measure without units, ``g_max * max(x_max, x0_max) <= R * abs(f)`` (parameters of any scale), or by the one with
+    the unit typical sizes, ``g_max * max(x_max, 1) <= R * max(abs(f), 1)`` (a loss far below 1: MGH17). The bound is
+    ``R = GRADIENT_MARGIN * eps ** (1 / 3)``: a gradient only a few times the stall rule's bound is what a float32
+    zero-residual fit leaves (1.2 times it in registration seed 148), while the far start of #210 is 1,000 times.
+    """
+    rel = GRADIENT_MARGIN * eps ** (1 / 3)
+    scale_free = g_max * torch.maximum(x_max, x0_max) <= rel * abs(f)
+    unit = g_max * torch.clamp(x_max, min=1.0) <= rel * torch.clamp(abs(f), min=1.0)
+    return scale_free | unit
+
+
+def zero_step_verdict(pred: Any, noise: Any, step0_small: Any, grad_small: Any = True) -> Any:
     """The code (:data:`ZERO_STEP_VERDICTS`) of an accepted step that leaves ``x`` unchanged, or 0 (not converged).
 
     Every later iteration would repeat it. It is a stationary point to working precision when the model predicts no
@@ -184,9 +205,10 @@ def zero_step_verdict(pred: Any, noise: Any, step0_small: Any) -> Any:
     the loss rounds beyond the bound of the noise, as on SO(3) with a rounded retraction, only your criterion can end
     the run. Counting every zero step ended NIST's Bennett5 at 0.6 digits (a plateau, #202), where the full step was
     1.7e-8 against ``step_tol=1e-8``; the built-in rule does not count it: with its gradient check, a zero step also
-    ended Lanczos3 on a plateau.
+    ended Lanczos3 on a plateau. The prediction rests on the loss alone, so it also needs a small relative gradient
+    (``grad_small``): a far float32 start, where the loss cannot follow a curved valley, is not a minimiser (#210).
     """
-    return torch.where(pred <= noise, 1, torch.where(step0_small, 2, 0))
+    return torch.where((pred <= noise) & grad_small, 1, torch.where(step0_small, 2, 0))
 
 
 def relative_gradient_small(g_max: Any, x_max: Any, x0_max: Any, f: Any, f0: Any, eps: float) -> Any:
@@ -554,6 +576,9 @@ def quasi_newton(
                 flag(used_memory and last_small),
                 flag(x_first is not None and within(manifold, x, x_first, NEAR_ULPS * torch.finfo(x.dtype).eps)),
                 num(t * abs(gtd) if x_first is not None else 0.0),  # a non-finite first trial bounds nothing
+                gradient_small_for_loss(
+                    num(optimality(x, g, units_of_x=True)), num(x.abs().max().item()), num(x0_max), num(f_val), eps
+                ),
             )
             stalled, new, ends = after_failure(num(stalled).long(), verdict, flag(used_memory), num(fails))
             stalled, new, ends = int(stalled), bool(new), bool(ends)
@@ -570,7 +595,10 @@ def quasi_newton(
         fails = 0
         if torch.equal(x_new, x):
             # An accepted step that does not change x: every further iteration would repeat it.
-            code = int(zero_step_verdict(num(pred), num(rounding_noise(f_val, f.dtype)), flag(step0_small)))
+            near_zero = gradient_small_for_loss(
+                num(optimality(x, g, units_of_x=True)), num(x.abs().max().item()), num(x0_max), num(f_val), eps
+            )
+            code = int(zero_step_verdict(num(pred), num(rounding_noise(f_val, f.dtype)), flag(step0_small), near_zero))
             notify(it, f, False)
             return mk_result(it + 1, code != 0, ZERO_STEP_VERDICTS.get(code, UNMOVED))
         # An earlier verdict holds across steepest-descent steps that succeed on noise at a noise
@@ -718,7 +746,9 @@ def lbfgs(
 
     An accepted step that leaves ``x`` unchanged would be repeated by every later iteration, so it ends the run: as
     converged, with the message ``predicted decrease below rounding noise``, when the model predicted no more than
-    the rounding noise of the loss (a gradient of rounding size, not exactly zero, at a minimiser); as converged with
+    the rounding noise of the loss (a gradient of rounding size, not exactly zero, at a minimiser) and the gradient is
+    not clearly large (more than 100 times the bound of the stall rule, relative to the loss: in float32 the loss
+    cannot follow a curved valley from a far start); as converged with
     ``step below step_tol`` when you set ``step_tol`` or ``xtol`` and the full step was below it too (as for a
     backtracked step, below); otherwise as not converged, with ``step does not change x``.
 
@@ -1452,6 +1482,13 @@ class QuasiNewtonPhases(CurvatureSearches):
             used & last_small,
             has_first & within(self.manifold, x, x_first, NEAR_ULPS * self.eps, batch=True),
             torch.where(has_first, t * rows.take(self.gtd).abs(), 0.0),
+            gradient_small_for_loss(
+                max_lane(unscaled_gradient(self.manifold, x[0], rows.take(self.g))),
+                max_lane(x),
+                rows.take(self.x0_max),
+                f_val,
+                self.eps,
+            ),
         )
         fails = rows.take(self.fails)
         stalled, new, ends = after_failure(rows.take(self.stalled), verdict, used, fails)
@@ -1483,7 +1520,14 @@ class QuasiNewtonPhases(CurvatureSearches):
         if bool(same.any()):  # every later iteration would repeat a step that does not change x
             still = rows.where(same)
             noise = rounding_noise(still.take(self.f_val), self.loss_dtype)
-            codes = zero_step_verdict(still.take(self.pred), noise, still.take(self.step0_small))
+            near_zero = gradient_small_for_loss(
+                max_lane(unscaled_gradient(self.manifold, still.take(self.x)[0], still.take(self.g))),
+                max_lane(still.take(self.x)),
+                still.take(self.x0_max),
+                still.take(self.f_val),
+                self.eps,
+            )
+            codes = zero_step_verdict(still.take(self.pred), noise, still.take(self.step0_small), near_zero)
             iterations = still.take(self.it) + 1
             self.driver.finish_by_code(still, codes, ZERO_STEP_VERDICTS, iterations)
             self.driver.finish(still.where(codes == 0), False, UNMOVED, iterations[codes == 0])

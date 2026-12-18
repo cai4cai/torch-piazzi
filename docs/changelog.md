@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Fixed in `lbfgs` and `bfgs`** (#210): in float32 from a far start (Rosenbrock from (-1200, 1000)) a run reported
+  `converged=True` at a loss of 1,000 or more: the loss cannot follow the curved valley, a line search fails or a step
+  leaves `x` unchanged, and the verdicts that rest on the loss alone (`step below the resolution of x`, `predicted
+  decrease below rounding noise`) did not look at the gradient. They now also need a gradient that is not clearly
+  large (at most 100 times the bound of the stall rule, by either of its measures, without the floor from the start's
+  loss); otherwise the run ends `converged=False` (`line search failed twice in a row`, `step does not change x`).
+  The platform-dependent float64 plateau of MGH17 on Linux, also in #210, could not be reproduced on macOS.
+
 - **Fixed in `lbfgs` and `bfgs`** (#133): a small loss scale could cause a single or batched run to report
   convergence at its starting point. On the first iteration without bounds, the line search now starts with a
   normalised gradient step when only that step predicts a decrease above the loss's rounding noise.
