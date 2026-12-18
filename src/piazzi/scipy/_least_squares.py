@@ -11,6 +11,7 @@ import scipy.optimize
 import torch
 
 from .._charts import FixedAnchor
+from .._logging import logged_backend
 from .._losses import Loss, check_loss, rho_and_derivatives, robust_cost
 from .._manifolds import Euclidean, Manifold, XScale
 from .._progress import with_progress
@@ -32,6 +33,7 @@ def _bind(f, args, kwargs):
     return bound
 
 
+@logged_backend("scipy", iterations=lambda: "callback" in inspect.signature(scipy.optimize.least_squares).parameters)
 def least_squares(
     fun: Callable,
     x0: torch.Tensor,

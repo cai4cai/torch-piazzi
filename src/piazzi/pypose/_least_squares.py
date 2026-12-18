@@ -12,6 +12,7 @@ from torch import nn
 
 from .._arguments import check_choice
 from .._charts import ScaledVariables
+from .._logging import logged_backend
 from .._manifolds import SE3, SO3, Euclidean, Manifold, XScale
 from .._results import Callback, IterationInfo, OptimizeResult
 from .._stopping import rounding_noise
@@ -165,6 +166,7 @@ def _make(table: dict[str, str], module, kind: str, spec, options: dict | None):
     return getattr(module, table[key])(**(options or {}))
 
 
+@logged_backend("pypose")
 def least_squares(
     fun: Callable,
     x0: torch.Tensor,

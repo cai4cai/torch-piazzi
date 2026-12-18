@@ -357,3 +357,104 @@ def test_wrappers_print_the_shared_table_for_verbose(module, capsys):
 def test_progress_handler_checks_every():
     with pytest.raises(ValueError, match="every"):
         piazzi.ProgressHandler(every=0)
+
+
+# --- the wrappers of third-party solvers -------------------------------------------------------------------------
+
+
+# logger -> a run of a wrapper, which takes a callback
+WRAPPERS = {
+    "scipy": lambda **kw: pytest.importorskip("piazzi.scipy").minimize(cost, X0, method="BFGS", **kw),
+    "scipy-ls": lambda **kw: pytest.importorskip("piazzi.scipy").least_squares(residuals, X0, **kw),
+    "nlopt": lambda **kw: pytest.importorskip("piazzi.nlopt").minimize(cost, X0, **kw),
+    "cma": lambda **kw: pytest.importorskip("piazzi.cma").minimize(cost, X0, **kw),
+    "torchmin": lambda **kw: pytest.importorskip("piazzi.torchmin").minimize(cost, X0, **kw),
+    "pypose": lambda **kw: pytest.importorskip("piazzi.pypose").least_squares(residuals, X0, **kw),
+    "torch_optim": lambda **kw: piazzi.minimize(cost, X0, method=torch.optim.LBFGS, **kw),
+}
+
+
+def logger_of(name):
+    return "scipy" if name == "scipy-ls" else name
+
+
+@pytest.mark.parametrize("name", WRAPPERS)
+def test_a_wrapper_logs_its_start_its_iterations_and_its_end(name, collect):
+    infos = []
+    res = WRAPPERS[name](callback=infos.append)
+    records = [r for r in collect.records if r.name == f"piazzi.{logger_of(name)}"]
+    starts = [r for r in records if getattr(r, "event", None) == "start"]
+    ends = [r for r in records if getattr(r, "event", None) == "end"]
+    assert len(starts) == 1 and len(ends) == 1 and records[0] is starts[0] and records[-1] is ends[-1]
+    assert starts[0].levelno == logging.INFO and "2 variables" in starts[0].getMessage()
+    end = ends[0]
+    assert end.converged is res.converged and end.verdict == res.message and end.n_iter == res.n_iter
+    assert float(end.fun) == pytest.approx(res.fun.item())
+    assert (end.n_fun_grad, end.n_fun, end.n_system) == (res.n_fun_grad, res.n_fun, res.n_system)
+    iterations = [r for r in records if r.levelno == logging.DEBUG and not hasattr(r, "event")]
+    assert [r.iteration for r in iterations] == [i.iteration for i in infos] and iterations
+    assert [r.accepted for r in iterations] == [i.accepted for i in infos]
+    assert not any(isinstance(v, torch.Tensor) for r in records for v in r.__dict__.values())
+
+
+@pytest.mark.parametrize("name", WRAPPERS)
+def test_a_wrapper_warns_at_the_start_that_the_log_is_limited(name, collect):
+    WRAPPERS[name]()
+    warnings = [r for r in collect.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and warnings[0].event == "limited"
+    assert warnings[0].name == f"piazzi.{logger_of(name)}" and "third-party solver" in warnings[0].getMessage()
+    first = [r for r in collect.records if r.name == f"piazzi.{logger_of(name)}"][:2]
+    assert [r.event for r in first] == ["start", "limited"]
+
+
+@pytest.mark.parametrize("name", WRAPPERS)
+def test_a_wrapper_run_is_the_same_with_logging_on_and_off(name):
+    with capturing(level=logging.WARNING):
+        off = WRAPPERS[name]()
+    with capturing():
+        on = WRAPPERS[name]()
+    assert torch.equal(on.x, off.x) and on.n_iter == off.n_iter
+    assert (on.n_fun_grad, on.n_fun, on.n_system) == (off.n_fun_grad, off.n_fun, off.n_system)
+
+
+@pytest.mark.parametrize("name", WRAPPERS)
+def test_a_disabled_wrapper_log_writes_nothing(name):
+    with capturing(level=logging.CRITICAL) as handler:
+        WRAPPERS[name]()
+    assert not handler.records
+
+
+@pytest.mark.parametrize("name", WRAPPERS)
+def test_the_callback_of_a_wrapper_still_stops_the_run(name, collect):
+    infos = []
+
+    def stop_at_once(info):
+        infos.append(info)
+        return True
+
+    WRAPPERS[name](callback=stop_at_once)
+    assert len(infos) == 1
+    assert len([r for r in collect.records if getattr(r, "event", None) == "end"]) == 1
+
+
+@pytest.mark.parametrize("name", WRAPPERS)
+def test_progress_handler_prints_the_rows_of_a_wrapper(name):
+    out = io.StringIO()
+    with capturing(piazzi.ProgressHandler(file=out)):
+        WRAPPERS[name]()
+    lines = out.getvalue().splitlines()
+    assert lines and lines[0].split()[:2] == ["iter", "fun"]
+
+
+def test_a_solver_that_reports_no_iterations_says_so(collect):
+    from piazzi._logging import logged_backend
+
+    @logged_backend("fake", iterations=lambda: False)
+    def minimize(fun, x0, *, callback=None):
+        assert callback is None  # the log adds no callback to a solver that cannot report iterations
+        return piazzi.OptimizeResult(x=x0, fun=fun(x0), aux=None, n_iter=0, converged=True, message="done")
+
+    minimize(cost, X0)
+    warning = [r for r in collect.records if r.levelno == logging.WARNING]
+    assert len(warning) == 1 and "no iterations" in warning[0].getMessage()
+    assert [getattr(r, "event", None) for r in collect.records] == ["start", "limited", "end"]

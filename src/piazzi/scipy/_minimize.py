@@ -12,6 +12,7 @@ import scipy.optimize
 import torch
 
 from .._charts import FixedAnchor, ScaledVariables
+from .._logging import logged_backend
 from .._manifolds import Euclidean, Manifold, XScale
 from .._progress import with_progress
 from .._results import OptimizeResult
@@ -32,6 +33,7 @@ GRADIENT_FREE = {"nelder-mead", "powell", "cobyla", "cobyqa"}
 RECENT_AUX_LIMIT = 8
 
 
+@logged_backend("scipy")
 def minimize(
     fun: Callable,
     x0: torch.Tensor,

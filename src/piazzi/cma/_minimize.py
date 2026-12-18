@@ -15,6 +15,7 @@ import torch
 from .._batch import evaluate_population
 from .._bounds import parse_bounds
 from .._charts import FixedAnchor, chart_for
+from .._logging import logged_backend
 from .._manifolds import Manifold, XScale, vector_scale
 from .._numpy import n2t, t2n
 from .._poll import noise, poll_points, poll_step
@@ -44,6 +45,7 @@ _ALLEVIATE_MESSAGE = r"\s*geno-pheno transformation introduced based on the\s+cu
 _ARGUMENTS = {"bounds": "bounds=", "CMA_stds": "x_scale=", "randn": "options['seed']"}
 
 
+@logged_backend("cma")
 def minimize(
     fun: Callable,
     x0: torch.Tensor,

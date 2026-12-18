@@ -12,6 +12,7 @@ import torch
 import torchmin
 
 from .._charts import chart_for
+from .._logging import logged_backend
 from .._manifolds import Manifold, XScale
 from .._results import Callback, IterationInfo, OptimizeResult
 from .._tensors import check_x0, detach_tree, split_aux
@@ -45,6 +46,7 @@ def quiet_torchmin_warnings():
         yield
 
 
+@logged_backend("torchmin")
 def minimize(
     fun: Callable,
     x0: torch.Tensor,

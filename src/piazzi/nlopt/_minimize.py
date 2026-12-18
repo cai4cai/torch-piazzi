@@ -14,6 +14,7 @@ import torch
 
 from .._bounds import parse_bounds
 from .._charts import FixedAnchor, ScaledVariables, chart_for
+from .._logging import logged_backend
 from .._manifolds import Manifold, XScale
 from .._numpy import n2t, t2n
 from .._poll import noise, poll_points, poll_step
@@ -51,6 +52,7 @@ _RESULT_NAMES = (
 DEFAULT_OPTIONS = {"maxeval": 1000}
 
 
+@logged_backend("nlopt")
 def minimize(
     fun: Callable,
     x0: torch.Tensor,

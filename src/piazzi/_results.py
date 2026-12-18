@@ -17,7 +17,7 @@ from typing import Any
 
 import torch
 
-from ._logging import LazyScalar, fields, quiet, resumed, run_logger
+from ._logging import RunLog
 from ._tensors import detach_tree
 
 
@@ -254,28 +254,10 @@ class RunReport:
         self.shape = shape
         self.callback = callback
         self.solver = solver
-        self.log = run_logger(solver)
+        self.log = RunLog(solver)
         self.counts = EvaluationCounts()
         self.recorded_best: tuple[torch.Tensor, torch.Tensor, float] | None = None  # (x, loss, loss as a float)
-        if not quiet.get():
-            if resumed.get():  # a problem that the vectorised phases hand to this run, which they already started
-                self._emit(logging.INFO, "resumed, %d variables", shape.numel(), event="resumed")
-            else:
-                self._emit(logging.INFO, "start, %d variables", shape.numel(), event="start")
-
-    def _emit(self, level: int, text: str, *args: Any, **extra: Any) -> None:
-        """Log ``text % args`` to the run's logger with ``extra`` as fields, and the problem of a batched run.
-
-        Every field and argument must already be a Python number, or a :class:`~piazzi._logging.LazyScalar`: a record
-        never reads a tensor. A caller that must build something first (a clone for a lazy field) tests
-        :meth:`enabled` before it does.
-        """
-        if self.log.isEnabledFor(level):
-            self.log.log(level, "%s: " + text, self.solver, *args, extra=fields({"solver": self.solver, **extra}))
-
-    def enabled(self, level: int) -> bool:
-        """Whether a record of ``level`` would be handled."""
-        return self.log.isEnabledFor(level)
+        self.log.start(shape.numel())
 
     def event(self, name: str, text: str, *args: Any, level: int = logging.DEBUG, **extra: Any) -> None:
         """Log a decision of the run: ``name`` is the ``event`` field, ``text % args`` the message.
@@ -283,7 +265,7 @@ class RunReport:
         The arguments and ``extra`` must be Python numbers the solver already holds: a decision point never reads a
         tensor for its record. Nothing is built unless ``level`` is enabled.
         """
-        self._emit(level, text, *args, event=name, **extra)
+        self.log.event(name, text, *args, level=level, **extra)
 
     def record(self, x: torch.Tensor, loss: torch.Tensor) -> None:
         """Note an evaluation: the lowest finite loss so far and its point (copied), the earliest on ties."""
@@ -312,21 +294,7 @@ class RunReport:
         best_fun: torch.Tensor | None = None,
     ) -> bool:
         """Log the iteration and call the callback; whether the callback asks to stop the run."""
-        if self.enabled(logging.DEBUG):
-            # The record owns its own copies of the two losses, which it reads only when a handler formats it.
-            fun, fun_start = LazyScalar(f.clone()), LazyScalar(f_start.clone())
-            self._emit(
-                logging.DEBUG,
-                "iteration %d, fun=%s, %s",
-                iteration,
-                fun,
-                "accepted" if accepted else "rejected",
-                iteration=iteration,
-                accepted=accepted,
-                fun=fun,
-                fun_start=fun_start,
-                **self.counts.fields(),
-            )
+        self.log.iteration(iteration, f, f_start, accepted, self.counts.fields())
         if self.callback is None:
             return False
         counts = self.counts
@@ -350,23 +318,7 @@ class RunReport:
     ) -> OptimizeResult:
         """The result of a run that ends at ``x``."""
         counts = self.counts
-        if self.enabled(logging.INFO):
-            self._emit(
-                logging.INFO,
-                "%s after %d iterations (n_fun_grad=%d, n_fun=%d, n_system=%d): %s",
-                "converged" if converged else "stopped",
-                n_iter,
-                counts.n_fun_grad,
-                counts.n_fun,
-                counts.n_system,
-                message,
-                event="end",
-                converged=converged,
-                verdict=message,
-                n_iter=n_iter,
-                fun=LazyScalar(f.detach().clone()),
-                **counts.fields(),
-            )
+        self.log.end(f, n_iter, converged, message, counts.fields())
         return OptimizeResult(
             x=x.reshape(self.shape),
             fun=f,

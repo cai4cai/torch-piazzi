@@ -23,6 +23,7 @@ One logger per solver, all children of `piazzi`, so that `logging.getLogger("pia
 | `piazzi.lbfgs`, `piazzi.bfgs` | {func}`piazzi.lbfgs` and {func}`piazzi.bfgs` |
 | `piazzi.hzcg` | {func}`piazzi.hzcg` |
 | `piazzi.batched` | a batched run as a whole |
+| `piazzi.scipy`, `piazzi.nlopt`, `piazzi.cma`, `piazzi.torchmin`, `piazzi.pypose`, `piazzi.torch_optim` | the wrappers of third-party solvers, see [Third-party solvers](#third-party-solvers) |
 
 | Level | Record |
 |:--|:--|
@@ -46,6 +47,12 @@ A `DEBUG` record with an `event` field says what a run decided. Its fields are P
 
 The stopping rule that ended a run is in its `INFO` end record (`verdict`, the same text as `OptimizeResult.message`).
 
+### Third-party solvers
+
+The wrappers of SciPy, NLopt, CMA-ES, pytorch-minimize, PyPose and the {class}`torch.optim.Optimizer` methods (`piazzi.minimize` with a class as `method`) write the same start, iteration and end records, with `method` as a field. The solver itself evaluates and decides where piazzi cannot see, so its evaluations and decision points are not logged, and the start record is followed by a `WARNING` (`event="limited"`) that says so: the log has the start, the iterations the solver reports to its callback, and the end. A solver that cannot report iterations at all (`piazzi.scipy.least_squares` before SciPy 1.16) says that its log has none.
+
+With `DEBUG` enabled a wrapper installs a `callback` of its own for the log, which only reads what it gets and passes the user's `callback` its `IterationInfo` and its answer (so the user's `callback` can still stop the run). With the logger disabled the wrapper runs as if the logging were not there.
+
 ## Fields
 
 Every record carries its data as attributes, so that a JSON formatter or a log collector needs no parsing of the text:
@@ -59,7 +66,7 @@ Every record carries its data as attributes, so that a JSON formatter or a log c
 | `fun_start` | `DEBUG` (iterations) | the objective at the start of the iteration |
 | `n_fun_grad`, `n_fun`, `n_system`, `n_linear_iter` | `DEBUG`, `INFO` (end) | the evaluations so far, by kind |
 | `converged`, `verdict`, `n_iter` | `INFO` (end) | the result's `converged`, `message` and `n_iter` |
-| `event` | all but iterations | `start`, `resumed` (a problem handed to its generator by the vectorised phases), `end`, `problem_ended`, `round`, or the name of a decision (above); an iteration record has none |
+| `event` | all but iterations | `start`, `limited` (a third-party solver's `WARNING`), `resumed` (a problem handed to its generator by the vectorised phases), `end`, `problem_ended`, `round`, or the name of a decision (above); an iteration record has none |
 | `problem` | all, in a batched run | the row of `x0` of the problem the record belongs to |
 | `batch_size`, `vectorised`, `reason`, `n_converged` | `piazzi.batched` | the batch, whether it ran in vectorised phases, why not, and the problems that converged |
 | `round`, `active`, `ended` | `piazzi.batched`, `DEBUG` | a round of the batched driver: the problems still running, and the rows that ended in it |

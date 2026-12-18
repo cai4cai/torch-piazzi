@@ -1,7 +1,8 @@
 """Structured logging of solver runs, through the standard :mod:`logging` module.
 
 The loggers are named ``piazzi.<solver>`` (``piazzi.lm``, ``piazzi.gn``, ``piazzi.dogleg``, ``piazzi.trf``,
-``piazzi.lbfgs``, ``piazzi.bfgs``, ``piazzi.hzcg``) and ``piazzi.batched``, all children of ``piazzi``, which has a
+``piazzi.lbfgs``, ``piazzi.bfgs``, ``piazzi.hzcg``), ``piazzi.batched`` and ``piazzi.<backend>`` for the wrappers of
+third-party solvers (:func:`logged_backend`), all children of ``piazzi``, which has a
 :class:`logging.NullHandler` and so prints nothing until the application configures it.
 
 A record that is not enabled costs nothing: the solvers test :meth:`logging.Logger.isEnabledFor` before they build
@@ -14,8 +15,10 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
+import inspect
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import torch
@@ -23,9 +26,11 @@ import torch
 __all__ = [
     "BATCHED",
     "LazyScalar",
+    "RunLog",
     "current_problem",
     "log_batch_path",
     "log_batch_result",
+    "logged_backend",
     "quiet",
     "resumed",
     "run_logger",
@@ -86,6 +91,155 @@ class LazyScalar:
     __repr__ = __str__
 
 
+class RunLog:
+    """The records of one run, to ``piazzi.<logger>``: the start, the iterations, the decisions and the end.
+
+    A native solver's :class:`~piazzi._results.RunReport` and a wrapper of a third-party solver
+    (:func:`logged_backend`) write the same records through it, so that every run has one shape: ``solver`` and
+    ``problem`` (in a batched run) in every record, ``event`` in all but the iterations. ``extra`` are fields for
+    every record (a wrapper's ``method``).
+
+    Every field and argument is a Python number or a :class:`LazyScalar`: a record never reads a tensor. A caller that
+    must build something first (the copies of the losses) tests :meth:`enabled` before it does.
+    """
+
+    def __init__(self, solver: str, logger: str | None = None, **extra: Any):
+        self.solver = solver
+        self.logger = run_logger(solver if logger is None else logger)
+        self.base = {"solver": solver, **extra}
+
+    def enabled(self, level: int) -> bool:
+        """Whether a record of ``level`` would be handled."""
+        return self.logger.isEnabledFor(level)
+
+    def emit(self, level: int, text: str, *args: Any, **extra: Any) -> None:
+        """Log ``text % args`` with ``extra`` as fields, and the problem of a batched run; nothing if not enabled."""
+        if self.logger.isEnabledFor(level):
+            problem = current_problem.get()
+            fields = {**self.base, **extra} if problem is None else {**self.base, **extra, "problem": problem}
+            self.logger.log(level, "%s: " + text, self.solver, *args, extra=fields)
+
+    def event(self, name: str, text: str, *args: Any, level: int = logging.DEBUG, **extra: Any) -> None:
+        """Log a decision of the run: ``name`` is the ``event`` field."""
+        self.emit(level, text, *args, event=name, **extra)
+
+    def start(self, size: int) -> None:
+        """The first record of a run of ``size`` variables (a problem handed over by the phases ``resumes``)."""
+        if quiet.get():
+            return
+        if resumed.get():
+            self.event("resumed", "resumed, %d variables", size, level=logging.INFO)
+        else:
+            self.event("start", "start, %d variables", size, level=logging.INFO)
+
+    def iteration(self, iteration: int, f: Any, f_start: Any, accepted: bool, counts: dict[str, int]) -> None:
+        """The record of an iteration, with the two losses (tensors) as private copies that are read when formatted."""
+        if self.enabled(logging.DEBUG):
+            fun, fun_start = LazyScalar(f.detach().clone()), LazyScalar(f_start.detach().clone())
+            self.emit(
+                logging.DEBUG,
+                "iteration %d, fun=%s, %s",
+                iteration,
+                fun,
+                "accepted" if accepted else "rejected",
+                iteration=iteration,
+                accepted=accepted,
+                fun=fun,
+                fun_start=fun_start,
+                **counts,
+            )
+
+    def end(self, f: Any, n_iter: int, converged: bool, message: str, counts: dict[str, int]) -> None:
+        """The last record of a run: the verdict (``message``), the iterations, the final loss and the counts."""
+        if self.enabled(logging.INFO):
+            self.event(
+                "end",
+                "%s after %d iterations (n_fun_grad=%d, n_fun=%d, n_system=%d): %s",
+                "converged" if converged else "stopped",
+                n_iter,
+                counts["n_fun_grad"],
+                counts["n_fun"],
+                counts["n_system"],
+                message,
+                level=logging.INFO,
+                converged=converged,
+                verdict=message,
+                n_iter=n_iter,
+                fun=LazyScalar(f.detach().clone()),
+                **counts,
+            )
+
+
+def logged_backend(backend: str, *, iterations: Callable[[], bool] = lambda: True) -> Callable:
+    """Decorate the entry point of a third-party solver's wrapper so that its runs are logged to ``piazzi.<backend>``.
+
+    The wrapper logs the start, the iterations that the solver reports to its ``callback`` (a ``callback`` of its own
+    is added for the log, which only reads the :class:`~piazzi.IterationInfo` it gets) and the end. The third-party
+    solver evaluates and decides where piazzi cannot see, so its evaluations and decision points are not logged, and the
+    start record says so in a ``WARNING``. ``iterations()`` says whether the installed solver reports iterations at
+    all. With the logger disabled the wrapper runs as if undecorated.
+    """
+
+    def decorate(wrapper: Callable) -> Callable:
+        signature = inspect.signature(wrapper)
+
+        @functools.wraps(wrapper)
+        def logged(*args: Any, **kwargs: Any) -> Any:
+            if not run_logger(backend).isEnabledFor(logging.INFO):
+                return wrapper(*args, **kwargs)
+            bound = signature.bind(*args, **kwargs)
+            arguments = bound.arguments
+            method = arguments.get("method") or arguments.get("optimizer")
+            label = getattr(method, "__name__", method)
+            log = RunLog(backend, method=None if label is None else str(label))
+            x0 = arguments["x0"]
+            log.start(x0.numel())
+            reports = iterations() and "callback" in signature.parameters
+            log.emit(
+                logging.WARNING,
+                "a third-party solver: the log has its start, %s and its end, but not its evaluations or decisions",
+                "the iterations it reports" if reports else "no iterations (this solver does not report them)",
+                event="limited",
+            )
+            if reports and log.enabled(logging.DEBUG):
+                user = arguments.get("callback")
+
+                def log_iteration(info: Any) -> Any:
+                    log.iteration(
+                        info.iteration,
+                        info.fun,
+                        info.fun_start,
+                        info.accepted,
+                        {
+                            "n_fun_grad": info.n_fun_grad,
+                            "n_fun": info.n_fun,
+                            "n_system": info.n_system,
+                            "n_linear_iter": info.n_linear_iter,
+                        },
+                    )
+                    return None if user is None else user(info)
+
+                arguments["callback"] = log_iteration
+            result = wrapper(*bound.args, **bound.kwargs)
+            log.end(
+                result.fun,
+                result.n_iter,
+                result.converged,
+                result.message,
+                {
+                    "n_fun_grad": result.n_fun_grad,
+                    "n_fun": result.n_fun,
+                    "n_system": result.n_system,
+                    "n_linear_iter": result.n_linear_iter,
+                },
+            )
+            return result
+
+        return logged
+
+    return decorate
+
+
 def log_batch_path(method: str, batch: int, in_phases: bool, reason: str | None) -> None:
     """``INFO`` record of how a batched run goes: in vectorised phases, or one generator per problem and why."""
     if not BATCHED.isEnabledFor(logging.INFO):
@@ -114,9 +268,3 @@ def log_batch_result(method: str, converged: torch.Tensor) -> None:
         converged.numel(),
         extra={"solver": method, "n_converged": count, "batch_size": converged.numel()},
     )
-
-
-def fields(extra: dict[str, Any]) -> dict[str, Any]:
-    """``extra`` for a record, with the ``problem`` of a batched run if there is one."""
-    problem = current_problem.get()
-    return extra if problem is None else {**extra, "problem": problem}
