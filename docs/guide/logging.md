@@ -51,7 +51,7 @@ The stopping rule that ended a run is in its `INFO` end record (`verdict`, the s
 
 The wrappers of SciPy, NLopt, CMA-ES, pytorch-minimize, PyPose and the {class}`torch.optim.Optimizer` methods (`piazzi.minimize` with a class as `method`) write the same start, iteration and end records, with `method` as a field. The solver itself evaluates and decides where piazzi cannot see, so its evaluations and decision points are not logged, and the start record of the first run of a backend in the process is followed by a `WARNING` (`event="limited"`, said once per process and backend, so that a loop of runs does not repeat it) that says so: the log has the start, the iterations the solver reports to its callback, and the end. A solver that cannot report iterations at all (`piazzi.scipy.least_squares` before SciPy 1.16) says that its log has none.
 
-With `DEBUG` enabled a wrapper installs a `callback` of its own for the log, which only reads what it gets and passes the user's `callback` its `IterationInfo` and its answer (so the user's `callback` can still stop the run). With the logger disabled the wrapper runs as if the logging were not there.
+If the solver raises, an `ERROR` record (`event="error"`, with `error` and `verdict`) takes the place of the end record and the exception propagates. With `DEBUG` enabled a wrapper installs a `callback` of its own for the log, which only reads what it gets and passes the user's `callback` its `IterationInfo` and its answer (so the user's `callback` can still stop the run). A solver may behave differently when it has a callback (SciPy's derivative-free methods take a copy of the iterate at each step), so a `DEBUG` log can cost a little more than an `INFO` one, but the results stay the same. With the logger disabled the wrapper runs as if the logging were not there.
 
 ## Fields
 
@@ -69,7 +69,7 @@ Every record carries its data as attributes, so that a JSON formatter or a log c
 | `event` | all but iterations | `start`, `limited` (a third-party solver's `WARNING`), `resumed` (a problem handed to its generator by the vectorised phases), `end`, `problem_ended`, `round`, or the name of a decision (above); an iteration record has none |
 | `problem` | all, in a batched run | the row of `x0` of the problem the record belongs to |
 | `batch_size`, `vectorised`, `reason`, `n_converged` | `piazzi.batched` | the batch, whether it ran in vectorised phases, why not, and the problems that converged |
-| `round`, `active`, `ended` | `piazzi.batched`, `DEBUG` | a round of the batched driver: the problems still running, and the rows that ended in it |
+| `round`, `active`, `ended` | `piazzi.batched`, `DEBUG` | a round of the batched driver: the problems still running, and the rows that the vectorised phases ended in it (a problem in its own generator has its own end record) |
 
 `fun` (except in an evaluation record) and `n_converged` are lazy scalars: `float(record.fun)` or `%s` reads the value. A record holds no tensor, so a handler that keeps records (`QueueHandler`, `MemoryHandler`, `caplog`) does not keep the iterates of a run alive; the loss it holds is a copy, not the solver's tensor, and the {class}`piazzi.IterationInfo` of a `callback` is not shared with the log.
 

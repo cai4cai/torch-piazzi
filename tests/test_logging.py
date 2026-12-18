@@ -495,3 +495,44 @@ def test_a_solver_that_reports_no_iterations_says_so(collect):
     warning = [r for r in collect.records if r.levelno == logging.WARNING]
     assert len(warning) == 1 and "no iterations" in warning[0].getMessage()
     assert [getattr(r, "event", None) for r in collect.records] == ["start", "limited", "end"]
+
+
+def test_a_wrapper_warning_reaches_a_logger_that_logs_warnings_only(fresh_warnings):
+    with capturing(level=logging.WARNING) as handler:
+        WRAPPERS["torch_optim"]()
+    assert [r.event for r in handler.records] == ["limited"]
+
+
+def test_a_wrapper_that_raises_logs_an_error_record(collect):
+    from piazzi._logging import logged_backend
+
+    @logged_backend("fake")
+    def minimize(fun, x0, *, callback=None):
+        raise ValueError("bad option")
+
+    with pytest.raises(ValueError, match="bad option"):
+        minimize(cost, X0)
+    errors = [r for r in collect.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and errors[0].event == "error" and errors[0].error == "ValueError"
+    assert errors[0].verdict == "bad option"
+    assert not [r for r in collect.records if getattr(r, "event", None) == "end"]
+
+
+def test_a_wrapper_leaves_a_bad_call_to_the_wrapper(collect):
+    mod = backend("scipy")
+    errors = (TypeError, AttributeError, ValueError)
+    with pytest.raises(errors) as logged:
+        mod.minimize(cost, [1.0, 2.0])
+    with capturing(level=logging.CRITICAL), pytest.raises(errors) as plain:
+        mod.minimize(cost, [1.0, 2.0])
+    assert type(logged.value) is type(plain.value)
+
+
+@pytest.mark.parametrize("method", ["Nelder-Mead", "Powell", "L-BFGS-B", "TNC"])
+def test_scipy_results_do_not_depend_on_the_log(method):
+    mod = backend("scipy")
+    with capturing(level=logging.WARNING):
+        off = mod.minimize(cost, X0, method=method)
+    with capturing():
+        on = mod.minimize(cost, X0, method=method)
+    assert torch.equal(on.x, off.x) and on.n_iter == off.n_iter

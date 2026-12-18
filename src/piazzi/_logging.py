@@ -178,7 +178,8 @@ def logged_backend(backend: str, *, iterations: Callable[[], bool] = lambda: Tru
     """Decorate the entry point of a third-party solver's wrapper so that its runs are logged to ``piazzi.<backend>``.
 
     The wrapper logs the start, the iterations that the solver reports to its ``callback`` (a ``callback`` of its own
-    is added for the log, which only reads the :class:`~piazzi.IterationInfo` it gets) and the end. The third-party
+    is added for the log, which only reads the :class:`~piazzi.IterationInfo` it gets) and the end, or an ``ERROR``
+    record (``event="error"``) if the solver raises. The third-party
     solver evaluates and decides where piazzi cannot see, so its evaluations and decision points are not logged, and the
     start record says so in a ``WARNING``, once per process and backend. ``iterations()`` says whether the installed
     solver reports iterations at all. With the logger disabled the wrapper runs as if undecorated.
@@ -189,15 +190,18 @@ def logged_backend(backend: str, *, iterations: Callable[[], bool] = lambda: Tru
 
         @functools.wraps(wrapper)
         def logged(*args: Any, **kwargs: Any) -> Any:
-            if not run_logger(backend).isEnabledFor(logging.INFO):
+            if not run_logger(backend).isEnabledFor(logging.WARNING):  # the lowest level of any record
                 return wrapper(*args, **kwargs)
-            bound = signature.bind(*args, **kwargs)
+            try:
+                bound = signature.bind(*args, **kwargs)
+            except TypeError:
+                return wrapper(*args, **kwargs)  # the wrapper reports the bad call itself
             arguments = bound.arguments
             method = arguments.get("method") or arguments.get("optimizer")
             label = getattr(method, "__name__", method)
             log = RunLog(backend, method=None if label is None else str(label))
-            x0 = arguments["x0"]
-            log.start(x0.numel())
+            x0 = arguments.get("x0")
+            log.start(x0.numel() if isinstance(x0, torch.Tensor) else 0)
             reports = iterations() and "callback" in signature.parameters
             if (backend, reports) not in _warned:  # once per process: a loop of runs would repeat it
                 _warned.add((backend, reports))
@@ -227,7 +231,19 @@ def logged_backend(backend: str, *, iterations: Callable[[], bool] = lambda: Tru
                     return None if user is None else user(info)
 
                 arguments["callback"] = log_iteration
-            result = wrapper(*bound.args, **bound.kwargs)
+            try:
+                result = wrapper(*bound.args, **bound.kwargs)
+            except Exception as error:
+                log.event(
+                    "error",
+                    "failed with %s: %s",
+                    type(error).__name__,
+                    error,
+                    level=logging.ERROR,
+                    error=type(error).__name__,
+                    verdict=str(error),
+                )
+                raise
             log.end(
                 result.fun,
                 result.n_iter,
