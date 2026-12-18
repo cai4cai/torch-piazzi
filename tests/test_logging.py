@@ -393,9 +393,8 @@ def needs_iterations(name):
     if name == "scipy-ls":
         import inspect
 
-        import scipy.optimize
-
-        if "callback" not in inspect.signature(scipy.optimize.least_squares).parameters:
+        optimize = pytest.importorskip("scipy.optimize")
+        if "callback" not in inspect.signature(optimize.least_squares).parameters:
             pytest.skip("SciPy reports no iterations of least_squares before 1.16")
 
 
