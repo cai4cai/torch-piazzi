@@ -388,12 +388,24 @@ WRAPPERS = {
 }
 
 
+def needs_iterations(name):
+    """Skip a test of the iterations of ``piazzi.scipy.least_squares``, which SciPy before 1.16 cannot report."""
+    if name == "scipy-ls":
+        import inspect
+
+        import scipy.optimize
+
+        if "callback" not in inspect.signature(scipy.optimize.least_squares).parameters:
+            pytest.skip("SciPy reports no iterations of least_squares before 1.16")
+
+
 def logger_of(name):
     return "scipy" if name == "scipy-ls" else name
 
 
 @pytest.mark.parametrize("name", WRAPPERS)
 def test_a_wrapper_logs_its_start_its_iterations_and_its_end(name, collect):
+    needs_iterations(name)
     infos = []
     res = WRAPPERS[name](callback=infos.append)
     records = [r for r in collect.records if r.name == f"piazzi.{logger_of(name)}"]
@@ -450,6 +462,7 @@ def test_a_disabled_wrapper_log_writes_nothing(name):
 
 @pytest.mark.parametrize("name", WRAPPERS)
 def test_the_callback_of_a_wrapper_still_stops_the_run(name, collect):
+    needs_iterations(name)
     infos = []
 
     def stop_at_once(info):
@@ -463,6 +476,7 @@ def test_the_callback_of_a_wrapper_still_stops_the_run(name, collect):
 
 @pytest.mark.parametrize("name", WRAPPERS)
 def test_progress_handler_prints_the_rows_of_a_wrapper(name):
+    needs_iterations(name)
     out = io.StringIO()
     with capturing(piazzi.ProgressHandler(file=out)):
         WRAPPERS[name]()
