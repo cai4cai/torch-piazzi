@@ -712,3 +712,31 @@ def test_large_gn_ridge_step_is_no_distance_estimate():
     x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
     res = piazzi.least_squares(fun_rosenbrock, x0, method="gn", gn_ridge=1e12, max_iter=20)
     assert not res.converged, res.message
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+def test_float32_far_start_is_not_reported_as_a_minimiser(method):
+    """From (-1200, 1000) float32 cannot follow Rosenbrock's valley: the line search fails at a point whose loss is
+    1,000 and whose gradient is not small, and the loss cannot show any decrease. That is not a minimiser (#210), as a
+    single run and as a batched one; float64 from the same start reaches (1, 1)."""
+    start = torch.tensor([-1200.0, 1000.0])
+    res = getattr(piazzi, method)(rosen, start.clone(), max_iter=3000)
+    assert not res.converged or res.fun.item() < 1e-3, (res.message, res.fun.item())
+    rows = lambda x: 100 * (x[..., 1] - x[..., 0] ** 2) ** 2 + (1 - x[..., 0]) ** 2  # noqa: E731
+    batch = piazzi.minimize_batched(rows, start[None].clone(), method=method, options={"max_iter": 3000})
+    assert not bool(batch.converged[0]) or batch.fun[0].item() < 1e-3, (batch.message[0], batch.fun[0].item())
+    exact = getattr(piazzi, method)(rosen, start.double(), max_iter=5000)
+    assert exact.converged and exact.fun.item() < 1e-12
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize("start", [0, 1])
+def test_mgh17_plateau_is_not_reported_as_a_minimiser(method, start):
+    """From NIST's first start MGH17 stalls in float64 on a plateau (loss 0.0123, certified 2.7e-5, gradient 3e-7,
+    x off by about 0.7 in relative terms): `lbfgs` reported ``converged=True`` there on Linux x86-64, not on macOS
+    arm64 (#210). Whatever the platform's path, a converged run must be within 4 digits of the certified cost."""
+    from piazzi.benchmark import get_problem
+
+    problem = get_problem("nist.strd.MGH17")
+    res = getattr(piazzi, method)(problem.objective, problem.starts[start].clone(), max_iter=3000)
+    assert not res.converged or problem.log_relative_error(res.fun.item()) >= 4, (res.message, res.fun.item())
