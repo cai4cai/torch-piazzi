@@ -170,14 +170,18 @@ class RunLog:
             )
 
 
+# The wrappers whose limits the log has said (backend, whether it reports iterations), once per process.
+_warned: set[tuple[str, bool]] = set()
+
+
 def logged_backend(backend: str, *, iterations: Callable[[], bool] = lambda: True) -> Callable:
     """Decorate the entry point of a third-party solver's wrapper so that its runs are logged to ``piazzi.<backend>``.
 
     The wrapper logs the start, the iterations that the solver reports to its ``callback`` (a ``callback`` of its own
     is added for the log, which only reads the :class:`~piazzi.IterationInfo` it gets) and the end. The third-party
     solver evaluates and decides where piazzi cannot see, so its evaluations and decision points are not logged, and the
-    start record says so in a ``WARNING``. ``iterations()`` says whether the installed solver reports iterations at
-    all. With the logger disabled the wrapper runs as if undecorated.
+    start record says so in a ``WARNING``, once per process and backend. ``iterations()`` says whether the installed
+    solver reports iterations at all. With the logger disabled the wrapper runs as if undecorated.
     """
 
     def decorate(wrapper: Callable) -> Callable:
@@ -195,12 +199,15 @@ def logged_backend(backend: str, *, iterations: Callable[[], bool] = lambda: Tru
             x0 = arguments["x0"]
             log.start(x0.numel())
             reports = iterations() and "callback" in signature.parameters
-            log.emit(
-                logging.WARNING,
-                "a third-party solver: the log has its start, %s and its end, but not its evaluations or decisions",
-                "the iterations it reports" if reports else "no iterations (this solver does not report them)",
-                event="limited",
-            )
+            if (backend, reports) not in _warned:  # once per process: a loop of runs would repeat it
+                _warned.add((backend, reports))
+                log.emit(
+                    logging.WARNING,
+                    "a third-party solver: the log has its start, %s and its end, but not its evaluations or decisions "
+                    "(said once per process)",
+                    "the iterations it reports" if reports else "no iterations (this solver does not report them)",
+                    event="limited",
+                )
             if reports and log.enabled(logging.DEBUG):
                 user = arguments.get("callback")
 

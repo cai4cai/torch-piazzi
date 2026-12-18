@@ -71,6 +71,14 @@ def capturing(handler=None, level=logging.DEBUG):
         logger.propagate = saved[1]
 
 
+@pytest.fixture(autouse=True)
+def fresh_warnings():
+    """Each test sees the first run of a wrapper in the process: the limits are said once."""
+    from piazzi import _logging
+
+    _logging._warned.clear()
+
+
 @pytest.fixture
 def collect():
     with capturing() as handler:
@@ -405,6 +413,16 @@ def test_a_wrapper_warns_at_the_start_that_the_log_is_limited(name, collect):
     assert warnings[0].name == f"piazzi.{logger_of(name)}" and "third-party solver" in warnings[0].getMessage()
     first = [r for r in collect.records if r.name == f"piazzi.{logger_of(name)}"][:2]
     assert [r.event for r in first] == ["start", "limited"]
+
+
+@pytest.mark.parametrize("name", WRAPPERS)
+def test_the_limits_are_said_once_per_process_and_backend(name, collect):
+    WRAPPERS[name]()
+    WRAPPERS[name]()
+    logger = f"piazzi.{logger_of(name)}"
+    warnings = [r for r in collect.records if r.levelno == logging.WARNING and r.name == logger]
+    starts = [r for r in collect.records if getattr(r, "event", None) == "start" and r.name == logger]
+    assert len(warnings) == 1 and len(starts) == 2  # both runs start and end; only the first warns
 
 
 @pytest.mark.parametrize("name", WRAPPERS)
