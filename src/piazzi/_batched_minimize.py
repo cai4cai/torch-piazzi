@@ -37,7 +37,7 @@ from ._batched import (
 from ._evaluation import tangent_leaf
 from ._hzcg import ConjugateGradientPhases, hzcg
 from ._lbfgs import QuasiNewtonPhases, bfgs, lbfgs
-from ._logging import log_batch_path, log_batch_result, silenced
+from ._logging import log_batch_path, log_batch_result, silence
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._requests import FUN_GRAD, TRIAL, VALUE, requests_of
 from ._results import Callback
@@ -366,11 +366,8 @@ def _in_phases(
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     host = x0.detach().to("cpu")
     primer = requests_of(_SOLVERS[method])(_not_called, host[0], manifold=manifold, x_scale=x_scale, **options)
-    token = silenced.set(True)  # a check of the options, not a run: no record
-    try:
+    with silence():  # a check of the options, not a run
         next(primer)  # the checks of a single run, with its messages, come before its first request
-    finally:
-        silenced.reset(token)
     primer.close()
     driver = BatchDriver(batch, answer, args=args, shape=shape, device=device, max_batch=max_batch)
     x = host.reshape(batch, -1).clone()

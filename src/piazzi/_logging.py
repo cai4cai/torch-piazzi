@@ -12,24 +12,45 @@ a :class:`LazyScalar`, which reads it only when a handler formats the record (``
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import logging
+from collections.abc import Iterator
 from typing import Any
 
 import torch
 
-__all__ = ["LazyScalar", "current_problem", "log_batch_path", "log_batch_result", "run_logger", "silenced"]
+__all__ = [
+    "BATCHED",
+    "LazyScalar",
+    "current_problem",
+    "log_batch_path",
+    "log_batch_result",
+    "quiet",
+    "resumed",
+    "run_logger",
+    "silence",
+]
 
 logging.getLogger("piazzi").addHandler(logging.NullHandler())
 
-# The problem whose generator a batched run is advancing, which the records of a single-problem solver run inside it
-# carry as ``problem``. Set by the batched driver around each step of a problem; ``None`` outside a batched run.
+BATCHED = logging.getLogger("piazzi.batched")  # the batched runs as a whole, and the problems that the phases end
+
+# Where a run is being made, for the records of its solver (the solver does not know). All three are set by the batched
+# driver around the steps of a problem's generator, and are false or ``None`` for a single run.
 current_problem: contextvars.ContextVar[int | None] = contextvars.ContextVar("piazzi_problem", default=None)
+resumed: contextvars.ContextVar[bool] = contextvars.ContextVar("piazzi_resumed", default=False)  # handed off to it
+quiet: contextvars.ContextVar[bool] = contextvars.ContextVar("piazzi_quiet", default=False)  # not a run: no records
 
 
-# Whether the records of a run are suppressed: the checks of a batched run start a generator of a single run only to
-# validate the options, and are not a run.
-silenced: contextvars.ContextVar[bool] = contextvars.ContextVar("piazzi_silenced", default=False)
+@contextlib.contextmanager
+def silence() -> Iterator[None]:
+    """Log nothing about the generators started inside: a batched run starts one only to check the options."""
+    token = quiet.set(True)
+    try:
+        yield
+    finally:
+        quiet.reset(token)
 
 
 def run_logger(solver: str) -> logging.Logger:
@@ -40,35 +61,38 @@ def run_logger(solver: str) -> logging.Logger:
 class LazyScalar:
     """A scalar tensor that is read from its device only when it is formatted or converted.
 
-    It is the value of a log field that no handler may ever read: ``str`` and ``float`` read it (a host
-    synchronisation on a GPU), constructing it does not.
+    It is the value of a log field that no handler may ever read: ``str``, ``float`` and ``int`` read it (a host
+    synchronisation on a GPU), constructing it does not. It formats as a float (``.6e``), or with ``integer=True``
+    as an integer (a count).
     """
 
-    __slots__ = ("tensor",)
+    __slots__ = ("integer", "tensor")
 
-    def __init__(self, tensor: torch.Tensor):
-        self.tensor = tensor
+    def __init__(self, tensor: torch.Tensor, integer: bool = False):
+        self.tensor, self.integer = tensor, integer
 
     def __float__(self) -> float:
         return float(self.tensor.item())
 
+    def __int__(self) -> int:
+        return int(self.tensor.item())
+
     def __format__(self, spec: str) -> str:
-        return format(float(self), spec or ".6e")
+        return format(int(self), spec or "d") if self.integer else format(float(self), spec or ".6e")
 
     def __str__(self) -> str:
-        return format(self, ".6e")
+        return format(self, "")
 
     __repr__ = __str__
 
 
 def log_batch_path(method: str, batch: int, in_phases: bool, reason: str | None) -> None:
     """``INFO`` record of how a batched run goes: in vectorised phases, or one generator per problem and why."""
-    log = logging.getLogger("piazzi.batched")
-    if not log.isEnabledFor(logging.INFO):
+    if not BATCHED.isEnabledFor(logging.INFO):
         return
     path = "vectorised phases" if in_phases else "one generator per problem"
     why = "" if in_phases or reason is None else f" (the phases do not cover it: {reason})"
-    log.info(
+    BATCHED.info(
         "%s: %d problems in %s%s",
         method,
         batch,
@@ -80,11 +104,10 @@ def log_batch_path(method: str, batch: int, in_phases: bool, reason: str | None)
 
 def log_batch_result(method: str, converged: torch.Tensor) -> None:
     """``INFO`` record of how many problems of a batched run converged, read from the device only when formatted."""
-    log = logging.getLogger("piazzi.batched")
-    if not log.isEnabledFor(logging.INFO):
+    if not BATCHED.isEnabledFor(logging.INFO):
         return
-    count = LazyScalar(converged.sum())
-    log.info(
+    count = LazyScalar(converged.sum(), integer=True)
+    BATCHED.info(
         "%s: %s of %d problems converged",
         method,
         count,

@@ -17,6 +17,7 @@ from .._charts import FixedAnchor, ScaledVariables, chart_for
 from .._manifolds import Manifold, XScale
 from .._numpy import n2t, t2n
 from .._poll import noise, poll_points, poll_step
+from .._progress import with_progress
 from .._results import Callback, IterationInfo, OptimizeResult
 from .._tensors import check_x0, detach_tree, split_aux
 
@@ -60,7 +61,7 @@ def minimize(
     x_scale: XScale | None = None,
     has_aux: bool = False,
     callback: Callback | None = None,
-    verbose: bool = False,
+    verbose: bool | int = False,
     final_poll: bool = False,
     options: dict[str, Any] | None = None,
 ) -> OptimizeResult:
@@ -151,7 +152,9 @@ def minimize(
         callback (Callable, optional): called with a :class:`piazzi.IterationInfo` at each iteration,
             which is an evaluation that lowers the best value. Returning True stops the run.
             Default: ``None``
-        verbose (bool, optional): print one line per iteration. Default: ``False``
+        verbose (bool or int, optional): print a table of the run's progress with :func:`piazzi.print_progress`
+            before calling ``callback``: ``True`` prints every iteration, an integer ``k`` every ``k``-th.
+            Default: ``False``
         final_poll (bool, optional): confirm convergence with a poll of ``fun`` around the final point
             (see above), at the cost of up to ``2 n`` evaluations. Default: ``False``
         options (dict, optional): NLopt settings by name, applied to the ``nlopt.opt`` object.
@@ -193,6 +196,7 @@ def minimize(
         if not bool(torch.isinf(lower).all() and torch.isinf(upper).all()):
             box = lower, upper
             x0 = torch.clamp(flat, lower, upper).reshape(user_shape)  # an x0 outside the box is projected onto it
+    callback = with_progress(callback, verbose)  # before the chart wraps it: the table is in the units of x
     chart = chart_for(x0, manifold, x_scale)  # NLopt has neither x_scale nor manifolds of its own
     if box is not None and isinstance(chart, FixedAnchor):
         raise ValueError("bounds are not supported with manifold=")
@@ -266,8 +270,6 @@ def minimize(
                 best_fun = best
                 best_aux = detach_tree(aux, clone=True)
                 n_iter += 1
-                if verbose:
-                    print(f"iteration {n_iter - 1}: fun = {float(f):.6g} after {n_fun + n_fun_grad} evaluations")
                 if callback is not None:
                     info = IterationInfo(
                         n_iter - 1,

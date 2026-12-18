@@ -38,7 +38,7 @@ A `DEBUG` record with an `event` field says what a run decided. Its fields are P
 |:--|:--|:--|
 | `evaluation` | every solver | an evaluation of the objective (a line-search or trust-region trial included), with `fun` as a float and the counts at that point |
 | `step_rejected` | `lm`, `dogleg`, `trf` | a trust-region trial that was not accepted: `rho` (gain ratio), `pred`, `fun_trial`, `fun_start` |
-| `gradient_step` | `gn`, `lm` | the Gauss-Newton step was not a descent direction (or its solve failed): steepest descent instead |
+| `gradient_step` | `gn` | the Gauss-Newton step was not a descent direction (or its solve failed): steepest descent instead |
 | `restart` | `lbfgs`, `bfgs`, `hzcg` | the direction was not a descent direction (or a conjugate search failed): restart from steepest descent |
 | `line_search_failed` | `lbfgs`, `bfgs` | a line search found no acceptable step: how many in a row, and whether from the memory |
 | `pair_skipped` | `lbfgs`, `bfgs` | a curvature pair `(s, y)` was left out of the memory: rounding noise (`noisy`) or no positive curvature (`sy`) |
@@ -53,23 +53,24 @@ Every record carries its data as attributes, so that a JSON formatter or a log c
 | Field | In | Meaning |
 |:--|:--|:--|
 | `solver` | all | the logger's solver name |
-| `iteration`, `accepted` | `DEBUG`, `WARNING` | the iteration, and whether its step was accepted (`DEBUG`) |
-| `fun`, `fun_start` | `DEBUG`, `INFO` (end) | the objective after the iteration and at its start, the final one at the end |
+| `iteration` | `DEBUG`, `WARNING` | the iteration |
+| `accepted` | `DEBUG` (iterations) | whether the iteration's step was accepted |
+| `fun` | `DEBUG`, `INFO` (end) | the objective after the iteration (a float for an evaluation), the final one at the end |
+| `fun_start` | `DEBUG` (iterations) | the objective at the start of the iteration |
 | `n_fun_grad`, `n_fun`, `n_system`, `n_linear_iter` | `DEBUG`, `INFO` (end) | the evaluations so far, by kind |
-| `info` | `DEBUG` | the {class}`piazzi.IterationInfo` that a callback would get |
 | `converged`, `verdict`, `n_iter` | `INFO` (end) | the result's `converged`, `message` and `n_iter` |
-| `event` | decision points | the name of the decision (above) |
+| `event` | all but iterations | `start`, `resumed` (a problem handed to its generator by the vectorised phases), `end`, `problem_ended`, `round`, or the name of a decision (above); an iteration record has none |
 | `problem` | all, in a batched run | the row of `x0` of the problem the record belongs to |
 | `batch_size`, `vectorised`, `reason`, `n_converged` | `piazzi.batched` | the batch, whether it ran in vectorised phases, why not, and the problems that converged |
 | `round`, `active`, `ended` | `piazzi.batched`, `DEBUG` | a round of the batched driver: the problems still running, and the rows that ended in it |
 
-`fun` and `n_converged` are lazy scalars: `float(record.fun)` or `%s` reads the value.
+`fun` (except in an evaluation record) and `n_converged` are lazy scalars: `float(record.fun)` or `%s` reads the value. A record holds no tensor, so a handler that keeps records (`QueueHandler`, `MemoryHandler`, `caplog`) does not keep the iterates of a run alive; the loss it holds is a copy, not the solver's tensor, and the {class}`piazzi.IterationInfo` of a `callback` is not shared with the log.
 
-In a batched run, the records of a problem that runs in its own generator carry its `problem`. The vectorised phases (`vectorised="auto"`, with no callback) advance the whole batch at once, so they log per problem only when it ends (`piazzi.batched`, `INFO`, `event="problem_ended"`, with `problem`, `converged`, `verdict` and `n_iter`), and once per round for the batch (`DEBUG`, `event="round"`: the problems still running and the rows that ended in it), not an iteration record per problem: that would be a Python loop over the rows at every step, which the phases exist to avoid. A problem that they hand to its generator logs from there on as a single run does. For every problem's iterations, pass a `callback` (it moves the run to the generators, and the `piazzi.batched` record says so).
+In a batched run, the records of a problem that runs in its own generator carry its `problem`. The vectorised phases (`vectorised="auto"`, with no callback) advance the whole batch at once, so they log per problem only when it ends (`piazzi.batched`, `INFO`, `event="problem_ended"`, with `problem`, `converged`, `verdict` and `n_iter`), and once per round for the batch (`DEBUG`, `event="round"`: the problems still running and the rows that ended in it), not an iteration record per problem: that would be a Python loop over the rows at every step, which the phases exist to avoid. A problem that they hand to its generator logs from there on as a single run does, starting with a `resumed` record in place of `start`. For every problem's iterations, pass a `callback` (it moves the run to the generators, and the `piazzi.batched` record says so).
 
 ## Printing the table from the log
 
-{class}`piazzi.ProgressHandler` is a {class}`logging.Handler` that prints, from each `DEBUG` iteration record, the table of `verbose=True`, with the same code (the output is identical):
+{class}`piazzi.ProgressHandler` is a {class}`logging.Handler` that prints, from the fields of each `DEBUG` iteration record, the table of `verbose=True`, with the same code (the output is identical):
 
 ```python
 logging.getLogger("piazzi").addHandler(piazzi.ProgressHandler(every=5))
@@ -84,7 +85,7 @@ Reading a scalar from a GPU tensor (`.item()`) synchronises the device, so loggi
 
 - with the loggers disabled (the default), a run makes the same evaluations and the same reads from the device as one without logging;
 - enabling a logger changes neither what a run evaluates nor when it synchronises; only a handler that formats `fun` reads it, once per record;
-- the clone of the iterate that `info` holds is made only when `DEBUG` is enabled, and is a device copy, not a read.
+- the two copies of the loss that an iteration record holds are made only when `DEBUG` is enabled, and are device copies, not reads.
 
 `tests/test_logging.py` checks this by counting the calls of `Tensor.item` in a run with logging off and with a handler that collects the records without formatting them.
 

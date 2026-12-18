@@ -1,5 +1,7 @@
 """Tests of the structured logging of solver runs (#207)."""
 
+import contextlib
+import io
 import json
 import logging
 
@@ -49,21 +51,65 @@ class Collect(logging.Handler):
         self.records.append(record)
 
 
+@contextlib.contextmanager
+def capturing(handler=None, level=logging.DEBUG):
+    """Log to ``handler`` (a :class:`Collect` by default) at ``level``, and to nobody else.
+
+    Not propagating keeps pytest's own handler off the records: it formats each of them, which reads the loss.
+    """
+    logger = logging.getLogger("piazzi")
+    handler = Collect() if handler is None else handler
+    saved = logger.level, logger.propagate
+    logger.addHandler(handler)
+    logger.setLevel(level)
+    logger.propagate = False
+    try:
+        yield handler
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(saved[0])
+        logger.propagate = saved[1]
+
+
 @pytest.fixture
 def collect():
-    logger = logging.getLogger("piazzi")
-    handler, level = Collect(), logger.level
-    logger.addHandler(handler)
-    logger.setLevel(logging.DEBUG)
-    yield handler
-    logger.removeHandler(handler)
-    logger.setLevel(level)
+    with capturing() as handler:
+        yield handler
+
+
+@pytest.fixture
+def item_calls(monkeypatch):
+    """The list that grows by one at each ``Tensor.item`` call."""
+    calls = []
+    original = torch.Tensor.item
+
+    def counting(self):
+        calls.append(1)
+        return original(self)
+
+    monkeypatch.setattr(torch.Tensor, "item", counting)
+    return calls
+
+
+def phases_run(batch=40):
+    """A batched Levenberg-Marquardt run that the vectorised phases cover."""
+    x0 = X0.expand(batch, -1) + torch.linspace(0, 0.5, batch, dtype=D)[:, None]
+    args = (y.expand(batch, -1),)
+    return piazzi.least_squares_batched(batched_residuals, x0, args=args, method="lm", vectorised=True)
 
 
 def test_silent_by_default():
     logger = logging.getLogger("piazzi")
     assert any(isinstance(h, logging.NullHandler) for h in logger.handlers)
-    assert not logging.getLogger("piazzi.lm").isEnabledFor(logging.INFO)  # the root's WARNING applies
+    root = logging.getLogger()
+    saved = root.level, logger.level
+    root.setLevel(logging.WARNING)
+    logger.setLevel(logging.NOTSET)
+    try:
+        assert not logging.getLogger("piazzi.lm").isEnabledFor(logging.INFO)
+    finally:
+        root.setLevel(saved[0])
+        logger.setLevel(saved[1])
 
 
 @pytest.mark.parametrize("name", RUNS)
@@ -82,7 +128,7 @@ def test_every_solver_logs_its_start_iterations_and_end(name, collect):
     assert (end.n_fun_grad, end.n_fun, end.n_system) == (res.n_fun_grad, res.n_fun, res.n_system)
     assert float(end.fun) == res.fun.item()
     assert float(iterations[-1].fun) == infos[-1].fun.item()
-    assert iterations[-1].info.iteration == infos[-1].iteration  # the IterationInfo is the DEBUG payload
+    assert not any(isinstance(v, torch.Tensor) for r in records for v in r.__dict__.values())  # nothing retained
 
 
 def test_records_are_json_serialisable_by_a_formatter(collect):
@@ -93,51 +139,32 @@ def test_records_are_json_serialisable_by_a_formatter(collect):
         assert r.getMessage()  # the lazily read loss formats
 
 
-def test_logging_does_not_change_the_run(collect):
-    quiet = logging.getLogger("piazzi")
-    quiet.setLevel(logging.WARNING)
-    off = RUNS["lm"]()
-    quiet.setLevel(logging.DEBUG)
-    on = RUNS["lm"]()
+def test_logging_does_not_change_the_run():
+    with capturing(level=logging.WARNING):
+        off = RUNS["lm"]()
+    with capturing():
+        on = RUNS["lm"]()
     assert torch.equal(on.x, off.x) and on.n_iter == off.n_iter
     assert (on.n_fun_grad, on.n_fun, on.n_system) == (off.n_fun_grad, off.n_fun, off.n_system)
 
 
 @pytest.mark.parametrize("name", RUNS)
-def test_a_disabled_logger_reads_nothing_from_tensors(name, monkeypatch):
-    calls = []
-    original = torch.Tensor.item
-
-    def counting(self):
-        calls.append(1)
-        return original(self)
-
-    logging.getLogger("piazzi").setLevel(logging.WARNING)
-    monkeypatch.setattr(torch.Tensor, "item", counting)
-    RUNS[name]()
-    disabled = len(calls)
+def test_a_disabled_logger_reads_nothing_from_tensors(name, item_calls):
+    with capturing(level=logging.WARNING):
+        RUNS[name]()
+    disabled = len(item_calls)
     assert disabled > 0  # the solver reads its own scalars
 
     # Enabled and collected without formatting: the same reads (the records hold the loss lazily).
-    logger = logging.getLogger("piazzi")
-    handler = Collect()
-    logger.addHandler(handler)
-    logger.setLevel(logging.DEBUG)
-    logger.propagate = False  # pytest's own handler on the root logger formats every record, which reads the loss
-    try:
-        calls.clear()
+    with capturing() as handler:
+        item_calls.clear()
         RUNS[name]()
-        assert len(calls) == disabled
-        assert handler.records
-        # A handler that formats the records does read the loss.
-        calls.clear()
-        for r in handler.records:
-            r.getMessage()
-        assert calls
-    finally:
-        logger.propagate = True
-        logger.removeHandler(handler)
-        logger.setLevel(logging.NOTSET)
+        assert handler.records and len(item_calls) == disabled
+    # A handler that formats the records does read the loss.
+    item_calls.clear()
+    for r in handler.records:
+        r.getMessage()
+    assert item_calls
 
 
 def test_non_finite_trial_is_a_warning(collect):
@@ -148,7 +175,7 @@ def test_non_finite_trial_is_a_warning(collect):
     warnings = [x for x in collect.records if x.levelno == logging.WARNING]
     assert warnings
     assert warnings[0].name == "piazzi.dogleg" and "non-finite" in warnings[0].getMessage()
-    assert isinstance(warnings[0].iteration, int)
+    assert warnings[0].event == "non_finite_trial" and isinstance(warnings[0].iteration, int)
 
 
 def test_batched_generator_runs_carry_their_problem(collect):
@@ -161,20 +188,22 @@ def test_batched_generator_runs_carry_their_problem(collect):
     summary = [r for r in collect.records if r.name == "piazzi.batched"]
     assert summary[0].vectorised is False and summary[0].batch_size == 3
     assert float(summary[-1].n_converged) == 3
+    assert summary[-1].getMessage() == "lm: 3 of 3 problems converged"  # a count, not 3.000000e+00
     assert not any(hasattr(r, "problem") for r in collect.records if r.name == "piazzi.batched")
 
 
-def test_batched_phases_log_one_record_per_batch(collect):
-    batch = 40
-    x0 = X0.expand(batch, -1) + torch.linspace(0, 0.5, batch, dtype=D)[:, None]
-    piazzi.least_squares_batched(batched_residuals, x0, args=(y.expand(batch, -1),), method="lm", vectorised=True)
+def test_batched_phases_log_one_record_at_each_end_of_the_batch(collect):
+    phases_run()
     # One record at each end of the batch. A problem that the phases hand to its generator (what they do not cover)
-    # logs as a single run does, with its row.
+    # logs as a single run does, with its row, and its run resumes, not starts.
     batched = [r for r in collect.records if r.name == "piazzi.batched" and not hasattr(r, "event")]
     assert collect.records[0] is batched[0] and len(batched) == 2
     assert batched[0].vectorised is True
-    assert float(batched[1].n_converged) == batch
-    assert all(hasattr(r, "problem") for r in collect.records if r.name == "piazzi.lm")
+    assert float(batched[1].n_converged) == 40
+    solver_records = [r for r in collect.records if r.name == "piazzi.lm"]
+    assert all(hasattr(r, "problem") for r in solver_records)
+    assert not events(collect, "lm", "start")
+    assert all(r.event in ("resumed", "end", "evaluation") or not hasattr(r, "event") for r in solver_records)
 
 
 def test_the_fallback_to_generators_gives_its_reason(collect):
@@ -250,12 +279,9 @@ def test_gauss_newton_logs_its_fall_back_to_steepest_descent(collect):
 
 def test_phases_log_each_problem_that_ends_and_one_record_per_round(collect):
     batch = 40
-    x0 = X0.expand(batch, -1) + torch.linspace(0, 0.5, batch, dtype=D)[:, None]
-    res = piazzi.least_squares_batched(batched_residuals, x0, args=(y.expand(batch, -1),), method="lm", vectorised=True)
+    res = phases_run(batch)
     ended = [r for r in collect.records if getattr(r, "event", None) == "problem_ended"]
-    from_generators = {
-        r.problem for r in collect.records if r.name == "piazzi.lm" and getattr(r, "converged", None) is not None
-    }
+    from_generators = {r.problem for r in events(collect, "lm", "end")}
     # Every problem has one end record: from the phases, or from its generator after a hand-off.
     assert sorted({r.problem for r in ended} | from_generators) == list(range(batch))
     by_problem = {r.problem: r for r in ended}
@@ -273,32 +299,14 @@ def test_round_records_are_logged_for_generators_too(collect):
     assert [r for r in collect.records if getattr(r, "event", None) == "round"]
 
 
-def test_the_phases_read_no_more_from_tensors_with_logging_on(monkeypatch):
-    batch = 40
-    x0 = X0.expand(batch, -1) + torch.linspace(0, 0.5, batch, dtype=D)[:, None]
-
-    def run():
-        piazzi.least_squares_batched(batched_residuals, x0, args=(y.expand(batch, -1),), method="lm", vectorised=True)
-
-    calls = []
-    original = torch.Tensor.item
-    monkeypatch.setattr(torch.Tensor, "item", lambda self: (calls.append(1), original(self))[1])
-    logger = logging.getLogger("piazzi")
-    logger.setLevel(logging.WARNING)
-    run()
-    disabled = len(calls)
-    handler = Collect()
-    logger.addHandler(handler)
-    logger.setLevel(logging.DEBUG)
-    logger.propagate = False
-    try:
-        calls.clear()
-        run()
-        assert handler.records and len(calls) == disabled
-    finally:
-        logger.propagate = True
-        logger.removeHandler(handler)
-        logger.setLevel(logging.NOTSET)
+def test_the_phases_read_no_more_from_tensors_with_logging_on(item_calls):
+    with capturing(level=logging.WARNING):
+        phases_run()
+    disabled = len(item_calls)
+    with capturing() as handler:
+        item_calls.clear()
+        phases_run()
+        assert handler.records and len(item_calls) == disabled
 
 
 # --- verbose and the log -----------------------------------------------------------------------------------------
@@ -306,39 +314,44 @@ def test_the_phases_read_no_more_from_tensors_with_logging_on(monkeypatch):
 
 @pytest.mark.parametrize("name", ["lm", "dogleg", "lbfgs", "hzcg"])
 def test_progress_handler_prints_the_table_of_verbose(name, capsys):
-    import io
-
     RUNS[name](verbose=True)
     expected = capsys.readouterr().out
     out = io.StringIO()
-    handler = piazzi.ProgressHandler(file=out)
-    logger = logging.getLogger("piazzi")
-    logger.addHandler(handler)
-    logger.setLevel(logging.DEBUG)
-    try:
+    with capturing(piazzi.ProgressHandler(file=out)):
         RUNS[name]()
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(logging.NOTSET)
     assert out.getvalue() == expected and expected
 
 
 def test_progress_handler_prints_the_problem_of_a_batched_run():
-    import io
-
     out = io.StringIO()
-    handler = piazzi.ProgressHandler(file=out)
-    logger = logging.getLogger("piazzi")
-    logger.addHandler(handler)
-    logger.setLevel(logging.DEBUG)
-    try:
+    with capturing(piazzi.ProgressHandler(file=out)):
         x0 = torch.stack([X0, X0 + 0.5])
         piazzi.least_squares_batched(batched_residuals, x0, args=(y.expand(2, -1),), method="lm", vectorised=False)
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(logging.NOTSET)
     lines = out.getvalue().splitlines()
     assert lines[0].split()[0] == "problem" and {line.split()[0] for line in lines[1:]} == {"0", "1"}
+
+
+def test_records_hold_no_tensors_and_the_callback_does_not_share_with_the_log(collect):
+    seen = []
+
+    def callback(info):
+        seen.append(float(info.fun))
+        info.fun.zero_()  # a callback that writes into its copy
+        info.x.zero_()
+
+    RUNS["lm"](callback=callback)
+    logged = [float(r.fun) for r in collect.records if r.name == "piazzi.lm" and not hasattr(r, "event")]
+    assert (logged == seen and logged[-1] > 0) or logged[-1] == seen[-1]
+    assert not any(isinstance(v, torch.Tensor) for r in collect.records for v in r.__dict__.values())
+
+
+@pytest.mark.parametrize("module", ["nlopt", "cma"])
+def test_wrappers_print_the_shared_table_for_verbose(module, capsys):
+    pytest.importorskip(module)
+    mod = pytest.importorskip(f"piazzi.{module}")
+    mod.minimize(cost, X0, verbose=True)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].split() == ["iter", "fun", "rel_decrease", "step", "n_fun_grad", "n_fun", "n_system"]
 
 
 def test_progress_handler_checks_every():

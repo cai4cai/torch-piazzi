@@ -30,7 +30,7 @@ from ._gauss_newton import gauss_newton
 from ._least_squares import AuxTensors, _check_x_scale, jacobian_in_dtype_of
 from ._levenberg_marquardt import LevenbergMarquardtPhases
 from ._linear_solvers import resolve_linear_solver
-from ._logging import log_batch_path, log_batch_result, silenced
+from ._logging import log_batch_path, log_batch_result, silence
 from ._losses import Loss, check_loss, robust_cost_rows, robust_terms
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
 from ._progress import start_batched_run, with_progress
@@ -712,11 +712,8 @@ def _in_phases(
         **options,
     }
     primer = requests(_not_called, host[0], **row_options)
-    token = silenced.set(True)  # a check of the options, not a run: no record
-    try:
+    with silence():  # a check of the options, not a run
         next(primer)  # the checks of a single run, with its messages, come before its first request
-    finally:
-        silenced.reset(token)
     primer.close()
 
     driver = BatchDriver(
