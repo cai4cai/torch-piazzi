@@ -184,18 +184,17 @@ def gradient_small_for_loss(g_max: Any, x_max: Any, x0_max: Any, f: Any, f0: Any
     """Whether the gradient is not clearly large for the loss, which the failed-search verdicts rest on alone.
 
     ``g_max * max(x_max, x0_max) <= R * max(abs(f), floor)`` with ``R = GRADIENT_MARGIN * eps ** (1 / 3)`` and
-    ``floor = min(eps ** (2 / 3) * abs(f0), 1)``: the measure without units of :func:`relative_gradient_small`, with
+    ``floor = min(sqrt(eps) * abs(f0), 1)``: the measure without units of :func:`relative_gradient_small`, with
     a floor for the loss that scales with the start's loss like the rounding noise of a gradient (a zero residual passes
     by the floor), and is at most 1, since from a far start ``f0`` is huge and a floor from it lets almost any gradient
     pass (#210; :func:`relative_gradient_small` floors at ``r * abs(f0)``). The margin is a gradient only a few times
     the stall rule's bound, as a float32 zero-residual fit leaves (1.2 times it in registration seed 148); the far
     float32 start of #210 is 1,000 times it, and the float64 plateau of MGH17 (loss 0.0123, certified 2.7e-5) 7 times
-    the margin.
+    the margin. The floor is ``sqrt(eps)`` of the start's loss, not less: a float32 registration with points 100 units
+    from the pivot leaves a gradient of rounding noise 2 times the bound with a floor of ``eps ** (2 / 3)`` of it.
     """
     rel = GRADIENT_MARGIN * eps ** (1 / 3)
-    return g_max * torch.maximum(x_max, x0_max) <= rel * torch.maximum(
-        abs(f), torch.clamp(eps ** (2 / 3) * abs(f0), max=1.0)
-    )
+    return g_max * torch.maximum(x_max, x0_max) <= rel * torch.maximum(abs(f), torch.clamp(eps**0.5 * abs(f0), max=1.0))
 
 
 def zero_step_verdict(pred: Any, noise: Any, step0_small: Any, grad_small: Any = True) -> Any:
