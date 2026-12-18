@@ -1,6 +1,7 @@
 """Tests of the structured logging of solver runs (#207)."""
 
 import contextlib
+import importlib
 import io
 import json
 import logging
@@ -355,9 +356,7 @@ def test_records_hold_no_tensors_and_the_callback_does_not_share_with_the_log(co
 
 @pytest.mark.parametrize("module", ["nlopt", "cma"])
 def test_wrappers_print_the_shared_table_for_verbose(module, capsys):
-    pytest.importorskip(module)
-    mod = pytest.importorskip(f"piazzi.{module}")
-    mod.minimize(cost, X0, verbose=True)
+    backend(module).minimize(cost, X0, verbose=True)
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].split() == ["iter", "fun", "rel_decrease", "step", "n_fun_grad", "n_fun", "n_system"]
 
@@ -370,14 +369,21 @@ def test_progress_handler_checks_every():
 # --- the wrappers of third-party solvers -------------------------------------------------------------------------
 
 
+def backend(name):
+    """``piazzi.<name>``, or a skip when its third-party package is missing (the import of ``piazzi.<name>`` raises
+    ImportError, which ``importorskip`` does not skip on)."""
+    pytest.importorskip(name)
+    return importlib.import_module(f"piazzi.{name}")
+
+
 # logger -> a run of a wrapper, which takes a callback
 WRAPPERS = {
-    "scipy": lambda **kw: pytest.importorskip("piazzi.scipy").minimize(cost, X0, method="BFGS", **kw),
-    "scipy-ls": lambda **kw: pytest.importorskip("piazzi.scipy").least_squares(residuals, X0, **kw),
-    "nlopt": lambda **kw: pytest.importorskip("piazzi.nlopt").minimize(cost, X0, **kw),
-    "cma": lambda **kw: pytest.importorskip("piazzi.cma").minimize(cost, X0, **kw),
-    "torchmin": lambda **kw: pytest.importorskip("piazzi.torchmin").minimize(cost, X0, **kw),
-    "pypose": lambda **kw: pytest.importorskip("piazzi.pypose").least_squares(residuals, X0, **kw),
+    "scipy": lambda **kw: backend("scipy").minimize(cost, X0, method="BFGS", **kw),
+    "scipy-ls": lambda **kw: backend("scipy").least_squares(residuals, X0, **kw),
+    "nlopt": lambda **kw: backend("nlopt").minimize(cost, X0, **kw),
+    "cma": lambda **kw: backend("cma").minimize(cost, X0, **kw),
+    "torchmin": lambda **kw: backend("torchmin").minimize(cost, X0, **kw),
+    "pypose": lambda **kw: backend("pypose").least_squares(residuals, X0, **kw),
     "torch_optim": lambda **kw: piazzi.minimize(cost, X0, method=torch.optim.LBFGS, **kw),
 }
 
