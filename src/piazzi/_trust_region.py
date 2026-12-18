@@ -341,6 +341,8 @@ def trust_region(
         else:
             f_new, aux_new, mc_new = yield from eval_trial(x_new)
         fn = f_new.item()
+        if not math.isfinite(fn):  # the host float already read above: nothing more is read for the record
+            run.warn("non-finite trial value, rejected", iteration=it, fun=fn)
         trial_point = (x_new, f_new, d)  # before the line search: what a later trial is compared with
         searched = projected and moved and not identical and max_line_search_iter > 0 and slope < 0
         if searched:

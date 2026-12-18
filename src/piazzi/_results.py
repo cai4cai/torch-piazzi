@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from typing import Any
 
 import torch
 
+from ._logging import LazyScalar, fields, run_logger, silenced
 from ._tensors import detach_tree
 
 
@@ -227,18 +229,32 @@ class EvaluationCounts:
 
 
 class RunReport:
-    """The reporting side of a run: the shape of ``x0``, the callback and the counts.
+    """The reporting side of a run: the shape of ``x0``, the callback, the counts and the log.
 
     The solver passes its current point to :meth:`notify` and :meth:`result`, so that there is one copy of its state.
     The callback receives its own copy of every tensor (``x``, ``fun``, ``fun_start``, ``aux`` and ``best_fun``): a
     callback that writes into them cannot change the run.
+
+    The run is also logged, to ``piazzi.<solver>`` (:mod:`piazzi._logging`): ``INFO`` at the start and the end,
+    ``DEBUG`` after every iteration. Every record is built only if its level is enabled, from numbers the run holds
+    and the loss as a :class:`~piazzi._logging.LazyScalar`, so that a disabled logger costs no evaluation and no read
+    from a device, and an enabled one reads only what a handler formats.
     """
 
-    def __init__(self, shape: torch.Size, callback: Callback | None):
+    def __init__(self, shape: torch.Size, callback: Callback | None, solver: str = "piazzi"):
         self.shape = shape
         self.callback = callback
+        self.solver = solver
+        self.log = run_logger(solver)
         self.counts = EvaluationCounts()
         self.recorded_best: tuple[torch.Tensor, torch.Tensor, float] | None = None  # (x, loss, loss as a float)
+        if self.log.isEnabledFor(logging.INFO) and not silenced.get():
+            self.log.info("%s: start, %d variables", solver, shape.numel(), extra=fields({"solver": solver}))
+
+    def warn(self, message: str, **extra: Any) -> None:
+        """Log a ``WARNING`` about the run: an event that the user should see, with ``extra`` as fields."""
+        if self.log.isEnabledFor(logging.WARNING):
+            self.log.warning("%s: %s", self.solver, message, extra=fields({"solver": self.solver, **extra}))
 
     def record(self, x: torch.Tensor, loss: torch.Tensor) -> None:
         """Note an evaluation: the lowest finite loss so far and its point (copied), the earliest on ties."""
@@ -257,8 +273,9 @@ class RunReport:
         accepted: bool,
         best_fun: torch.Tensor | None = None,
     ) -> bool:
-        """Call the callback after an iteration; whether it asks to stop the run."""
-        if self.callback is None:
+        """Call the callback after an iteration, and log it; whether the callback asks to stop the run."""
+        debug = self.log.isEnabledFor(logging.DEBUG)
+        if self.callback is None and not debug:
             return False
         counts = self.counts
         info = IterationInfo(
@@ -274,13 +291,57 @@ class RunReport:
             n_linear_iter=counts.n_linear_iter,
             best_fun=None if best_fun is None else best_fun.clone(),
         )
-        return bool(self.callback(info))
+        if debug:
+            self.log.debug(
+                "%s: iteration %d, fun=%s, %s",
+                self.solver,
+                iteration,
+                LazyScalar(info.fun),
+                "accepted" if accepted else "rejected",
+                extra=fields(
+                    {
+                        "solver": self.solver,
+                        "iteration": iteration,
+                        "accepted": accepted,
+                        "fun": LazyScalar(info.fun),
+                        "fun_start": LazyScalar(info.fun_start),
+                        "n_fun_grad": counts.n_fun_grad,
+                        "n_fun": counts.n_fun,
+                        "n_system": counts.n_system,
+                        "n_linear_iter": counts.n_linear_iter,
+                        "info": info,
+                    }
+                ),
+            )
+        return False if self.callback is None else bool(self.callback(info))
 
     def result(
         self, x: torch.Tensor, f: torch.Tensor, aux: Any, n_iter: int, converged: bool, message: str
     ) -> OptimizeResult:
         """The result of a run that ends at ``x``."""
         counts = self.counts
+        if self.log.isEnabledFor(logging.INFO):
+            self.log.info(
+                "%s: %s after %d iterations (%s): %s",
+                self.solver,
+                "converged" if converged else "stopped",
+                n_iter,
+                f"n_fun_grad={counts.n_fun_grad}, n_fun={counts.n_fun}, n_system={counts.n_system}",
+                message,
+                extra=fields(
+                    {
+                        "solver": self.solver,
+                        "converged": converged,
+                        "verdict": message,
+                        "n_iter": n_iter,
+                        "fun": LazyScalar(f),
+                        "n_fun_grad": counts.n_fun_grad,
+                        "n_fun": counts.n_fun,
+                        "n_system": counts.n_system,
+                        "n_linear_iter": counts.n_linear_iter,
+                    }
+                ),
+            )
         return OptimizeResult(
             x=x.reshape(self.shape),
             fun=f,

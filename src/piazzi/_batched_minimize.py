@@ -37,6 +37,7 @@ from ._batched import (
 from ._evaluation import tangent_leaf
 from ._hzcg import ConjugateGradientPhases, hzcg
 from ._lbfgs import QuasiNewtonPhases, bfgs, lbfgs
+from ._logging import log_batch_path, log_batch_result, silenced
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._requests import FUN_GRAD, TRIAL, VALUE, requests_of
 from ._results import Callback
@@ -285,22 +286,26 @@ def minimize_batched(
         scales=scales,
         state_device=state_device,
     )
+    log_batch_path(method, batch, in_phases, reason)
     if in_phases:
         row_scale = None if scales is None else scales.rows[0]
-        return _in_phases(method, x0, answer, manifold, row_scale, args, max_batch, options, settings)
-    return _solve_batch(
-        _SOLVERS[method],
-        x0,
-        answer,
-        row_options,
-        args=args,
-        callback=callback,
-        max_batch=max_batch,
-        state_device=state_device,
-        has_aux=has_aux,
-        manifold=manifold,
-        **options,
-    )
+        result = _in_phases(method, x0, answer, manifold, row_scale, args, max_batch, options, settings)
+    else:
+        result = _solve_batch(
+            _SOLVERS[method],
+            x0,
+            answer,
+            row_options,
+            args=args,
+            callback=callback,
+            max_batch=max_batch,
+            state_device=state_device,
+            has_aux=has_aux,
+            manifold=manifold,
+            **options,
+        )
+    log_batch_result(method, result.converged)
+    return result
 
 
 # The vectorised phases of each method that has them.
@@ -361,7 +366,11 @@ def _in_phases(
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     host = x0.detach().to("cpu")
     primer = requests_of(_SOLVERS[method])(_not_called, host[0], manifold=manifold, x_scale=x_scale, **options)
-    next(primer)  # the checks of a single run, with its messages, come before its first request
+    token = silenced.set(True)  # a check of the options, not a run: no record
+    try:
+        next(primer)  # the checks of a single run, with its messages, come before its first request
+    finally:
+        silenced.reset(token)
     primer.close()
     driver = BatchDriver(batch, answer, args=args, shape=shape, device=device, max_batch=max_batch)
     x = host.reshape(batch, -1).clone()

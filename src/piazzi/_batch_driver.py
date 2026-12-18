@@ -30,6 +30,7 @@ import torch
 import torch.utils._pytree as pytree
 
 from ._batch import _slice_tree
+from ._logging import current_problem
 from ._requests import GRADIENT, SYSTEM, TRIAL, VALUE, Requests
 from ._results import OptimizeResult
 
@@ -280,12 +281,15 @@ class BatchDriver:
         """
         gen, kept = self._rows[i], self._kept[i]
         while True:
+            token = current_problem.set(i)  # the records of the problem's solver carry its row
             try:
                 request = next(gen) if first else gen.send(reply)
             except StopIteration as stop:
                 self.results[i] = stop.value
                 self._pending.pop(i, None)
                 return
+            finally:
+                current_problem.reset(token)
             first = False
             hit = next(
                 (k for k, (kind, x, _) in enumerate(kept) if kind == request.kind and torch.equal(x, request.x)), -1

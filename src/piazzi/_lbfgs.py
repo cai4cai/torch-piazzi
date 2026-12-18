@@ -397,7 +397,7 @@ def quasi_newton(
             assert rescales_vectors(manifold)  # plain vectors, maybe scaled: any other manifold was refused above
             scale = coordinate_scale(manifold, x, x.reshape(-1))
             scale_h = transfer(scale, "cpu", torch.float64)
-    run = RunReport(shape, callback)
+    run = RunReport(shape, callback, "bfgs" if history_size is None else "lbfgs")
     # The evaluations, as requests: the value and gradient; a trial's value with its graph kept, whose gradient
     # (the deferred backward pass) is requested only if the trial is accepted; and value_fun's loss.
     evaluator = ScalarEvaluator(fun, value_fun, run, has_aux=has_aux, manifold=manifold)

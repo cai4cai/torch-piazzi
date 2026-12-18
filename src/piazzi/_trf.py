@@ -336,7 +336,7 @@ def trf(
         if not in_box(x, lb, ub):
             raise ValueError("x0 is infeasible: it lies outside the bounds")
         x = make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
-    run = RunReport(shape, callback)
+    run = RunReport(shape, callback, "trf")
     evaluator = SystemEvaluator(
         system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="trf"
     )

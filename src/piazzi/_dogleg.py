@@ -610,7 +610,7 @@ def dogleg(
     limits = feasible_bounds((None, None) if bounds is None else bounds, x, shape) if bounded else None
     # Private: the hand-off of a batched run's vectorised phases, which cover traditional dog-leg without bounds.
     assert _resume is None or (not bounded and dogleg_type == "traditional")
-    run = RunReport(shape, callback)
+    run = RunReport(shape, callback, "dogleg")
     evaluator = SystemEvaluator(
         system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="dogleg"
     )

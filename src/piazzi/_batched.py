@@ -30,6 +30,7 @@ from ._gauss_newton import gauss_newton
 from ._least_squares import AuxTensors, _check_x_scale, jacobian_in_dtype_of
 from ._levenberg_marquardt import LevenbergMarquardtPhases
 from ._linear_solvers import resolve_linear_solver
+from ._logging import log_batch_path, log_batch_result, silenced
 from ._losses import Loss, check_loss, robust_cost_rows, robust_terms
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
 from ._progress import start_batched_run, with_progress
@@ -651,26 +652,31 @@ def least_squares_system_batched(
     reason = _not_in_phases(method, bounds, callback, has_aux, x_scale, manifolds, state_device, options)
     if vectorised is True and reason is not None:
         raise ValueError(f"vectorised=True: the vectorised phases do not cover this run ({reason})")
-    if reason is None and (vectorised is True or (vectorised == "auto" and batch >= PHASES_MIN_BATCH)):
+    in_phases = reason is None and (vectorised is True or (vectorised == "auto" and batch >= PHASES_MIN_BATCH))
+    log_batch_path(method, batch, in_phases, reason)
+    if in_phases:
         shared = manifold if x_scale is None else manifolds[0]
-        return _in_phases(
+        result = _in_phases(
             method, system, value_fun, x0, shared, args, max_batch, state_device, solve_device, solve_dtype, options
         )
-    return _solve_batch(
-        {"dogleg": dogleg, "trf": trf}.get(method, gauss_newton),
-        x0,
-        _least_squares_answer(system, value_fun, has_aux, state_device, solve_device, solve_dtype),
-        lambda i: {"manifold": manifolds[i], "bounds": problem_bounds[i]},
-        args=args,
-        callback=callback,
-        max_batch=max_batch,
-        state_device=state_device,
-        has_aux=has_aux,
-        value_fun=None if value_fun is None else _not_called,
-        solve_dtype=solve_dtype,
-        solve_device=solve_device,
-        **options,
-    )
+    else:
+        result = _solve_batch(
+            {"dogleg": dogleg, "trf": trf}.get(method, gauss_newton),
+            x0,
+            _least_squares_answer(system, value_fun, has_aux, state_device, solve_device, solve_dtype),
+            lambda i: {"manifold": manifolds[i], "bounds": problem_bounds[i]},
+            args=args,
+            callback=callback,
+            max_batch=max_batch,
+            state_device=state_device,
+            has_aux=has_aux,
+            value_fun=None if value_fun is None else _not_called,
+            solve_dtype=solve_dtype,
+            solve_device=solve_device,
+            **options,
+        )
+    log_batch_result(method, result.converged)
+    return result
 
 
 # The solvers that run in vectorised phases, by method: the generator that a problem is handed to, and the program.
@@ -706,7 +712,11 @@ def _in_phases(
         **options,
     }
     primer = requests(_not_called, host[0], **row_options)
-    next(primer)  # the checks of a single run, with its messages, come before its first request
+    token = silenced.set(True)  # a check of the options, not a run: no record
+    try:
+        next(primer)  # the checks of a single run, with its messages, come before its first request
+    finally:
+        silenced.reset(token)
     primer.close()
 
     driver = BatchDriver(

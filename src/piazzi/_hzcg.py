@@ -253,7 +253,7 @@ def hzcg(
     callback = with_progress(callback, verbose)
     x, shape = check_x0(x0, manifold)
     manifold = scaled_manifold(manifold, x_scale)
-    run = RunReport(shape, callback)
+    run = RunReport(shape, callback, "hzcg")
     evaluator = ScalarEvaluator(fun, None, run, has_aux=has_aux, manifold=manifold)
     # At most two search budgets: retain a failed conjugate search through its retry.
     cache: list[tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor]] = []

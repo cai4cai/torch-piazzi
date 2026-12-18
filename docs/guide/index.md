@@ -10,6 +10,7 @@ separable
 manifolds
 sparse
 devices-precision
+logging
 torch-optim
 backends
 benchmark
