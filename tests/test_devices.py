@@ -740,11 +740,12 @@ def test_minimize_batched_in_vectorised_phases(device, dtype, method):
 @device_dtype
 @placement
 @pytest.mark.parametrize("damping", ["identity", "marquardt"])
-@pytest.mark.parametrize("method", ["lm", "dogleg", "gn"])
+@pytest.mark.parametrize("method", ["lm", "dogleg", "gn", "trf"])
 def test_least_squares_batched_in_vectorised_phases(device, dtype, placement, damping, method):
-    """The vectorised phases of lm, dogleg and gn: the calls run on the device of x0, the state on the CPU, the solves
-    on the solve side, and the results come back to the device of x0, with a shared float64 scale and a problem that
-    starts at NaN (its NaN filler), and the noise-floor ends of float32 (lm's handed to the generators)."""
+    """The vectorised phases of the least-squares methods: the calls run on the device of x0, the state on the CPU, the
+    solves on the solve side, and the results come back to the device of x0, with a shared float64 scale (float64 bounds
+    for trf, which takes no scale) and a problem that starts at NaN (its NaN filler), and the noise-floor ends of
+    float32 (lm's handed to the generators)."""
     t = torch.linspace(0, 4, 40, dtype=dtype, device=device)
     expected = tensor([[2.5, 1.3], [1.2, 0.7], [3.0, 2.2]] * 6, device, dtype)
     y = expected[:, :1] * torch.exp(-expected[:, 1:] * t)
@@ -756,15 +757,19 @@ def test_least_squares_batched_in_vectorised_phases(device, dtype, placement, da
 
     x0 = tensor([[1.0, 1.0]] * 18 + [[float("nan"), 1.0]], device, dtype)
     y = torch.cat([y, y[:1]])
-    scale = torch.tensor([1.0, 0.5], dtype=torch.float64)
+    options: dict = {"x_scale": torch.tensor([1.0, 0.5], dtype=torch.float64)}
+    if method == "trf":
+        x0[18] = expected[0]  # feasible: with bounds, a start at NaN raises
+        y[18] = float("nan")
+        options = {"bounds": (torch.tensor([0.0, 0.5], dtype=torch.float64), 4.0)}
     res = piazzi.least_squares_batched(
         residuals,
         x0,
         args=(y,),
-        x_scale=scale,
         damping=damping,
         method=method,
         vectorised=True,
+        **options,
         **solve_options(placement, device, dtype),
     )
     assert res.converged[:18].all(), res.message

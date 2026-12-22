@@ -152,6 +152,26 @@ def parse_strict_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[tor
     return lb, ub
 
 
+def strict_bound_rows(bounds: list, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`parse_strict_bounds` for the problems of a batch: flat ``(lb, ub)`` like ``x``, one row per problem.
+
+    ``bounds`` has a ``(lb, ub)`` pair per problem, all of the same form (a shared bound is one object in every pair),
+    whose first the caller has parsed: that checked the form. Also checks that ``x`` lies within them, as ``trf`` does.
+    """
+
+    def rows(values):
+        if all(v is values[0] for v in values):
+            return torch.as_tensor(values[0], dtype=x.dtype, device=x.device).expand(shape).reshape(-1).expand_as(x)
+        return torch.stack(values).to(x).reshape(x.shape)
+
+    lb, ub = (rows(list(side)) for side in zip(*bounds, strict=True))
+    if not bool((lb < ub).all()):
+        raise ValueError("each lower bound must be strictly less than the upper bound")
+    if not bool(rows_in_box(x, lb, ub).all()):
+        raise ValueError("x0 is infeasible: it lies outside the bounds")
+    return lb, ub
+
+
 def in_box(x: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> bool:
     """Whether every entry of ``x`` is within its bounds (a NaN is not)."""
     return bool(rows_in_box(x, lb, ub))

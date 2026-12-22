@@ -23,7 +23,7 @@ from typing import Any
 import torch
 
 from ._arguments import check_choice, check_tolerances
-from ._bounds import first_bound, in_box, make_strictly_feasible, parse_strict_bounds
+from ._bounds import first_bound, in_box, make_strictly_feasible, parse_strict_bounds, rows_in_box
 from ._evaluation import SystemEvaluator
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._manifolds import Manifold
@@ -42,6 +42,7 @@ from ._stopping import (
     trial_small,
     unmoved,
 )
+from ._system_phases import CONFIRM, STEP, TRIAL, SystemPhases
 from ._tensors import (
     LINALG_ERROR,
     check_x0,
@@ -58,7 +59,7 @@ from ._tensors import (
 )
 from ._trust_region import Subspace
 
-__all__ = ["trf"]
+__all__ = ["TrustRegionReflectivePhases", "trf"]
 
 THETA_MIN = 0.995  # how far a step may go towards a bound (SciPy's theta)
 
@@ -751,3 +752,379 @@ def trf(
             if stop:
                 return result(it + 1, False, "stopped by callback")
     return result(max_iter, False, "max_iter reached")
+
+
+@dataclass
+class _PhaseModel:
+    """Each problem's linearisation in the scaled variables (:class:`_Scaled`), with ``H`` diagonalised.
+
+    ``newton`` says whether ``B_h`` has full rank, and ``gn_h``, its norm, its predicted decrease and ``distance``
+    (``d gn_h``, the Gauss-Newton step in ``x``) hold only there. ``alpha`` is the multiplier of the last step from the
+    point, NaN for none.
+    """
+
+    scale_inv: torch.Tensor
+    d: torch.Tensor
+    g_h: torch.Tensor
+    diag_h: torch.Tensor
+    lam: torch.Tensor
+    V: torch.Tensor
+    gt: torch.Tensor
+    gn_h: torch.Tensor
+    distance: torch.Tensor
+    newton: torch.Tensor
+    gn_norm: torch.Tensor
+    gn_pred: torch.Tensor
+    theta: torch.Tensor
+    alpha: torch.Tensor
+
+
+@dataclass
+class _PhaseRegion:
+    """Each problem's trust region, its current trial and its rejected ones."""
+
+    radius: torch.Tensor
+    radius0: torch.Tensor
+    full_first: torch.Tensor
+    pred: torch.Tensor
+    step_max: torch.Tensor
+    step_norm: torch.Tensor
+    fn: torch.Tensor  # the loss that the trial was accepted on, while its system is evaluated
+    rejections: torch.Tensor
+    has_rejected: torch.Tensor  # on a manifold: the last rejected point, and its loss
+    rejected_x: torch.Tensor
+    rejected_f: torch.Tensor
+
+
+class TrustRegionReflectivePhases(SystemPhases):
+    """Trust Region Reflective as vectorised phases (:class:`piazzi._batch_driver.PhaseProgram`), bounds included.
+
+    The loop of :func:`piazzi.trf` with the exact subproblem solver, for the problems at the same stage together: the
+    Coleman-Li scaling and one batched eigendecomposition at each new point; the Gauss-Newton step, or the step on the
+    trust-region boundary, whose root findings (:func:`_more_root`, one generator per problem) are answered together;
+    with bounds, the reflected and Cauchy steps; and the acceptance test, the radius update and the stops. Every rule of
+    the runs it covers is here, so no problem is handed to its generator. The rules are those of a single run, the
+    functions of tensors of this module and of :mod:`piazzi._stopping`.
+
+    ``bounds`` are the lower and upper bounds, one flat row per problem, or ``None``; ``settings`` the keyword arguments
+    of :func:`piazzi.trf` with their defaults.
+    """
+
+    OPTIONS = frozenset(
+        {
+            "tr_solver",
+            "max_iter",
+            "step_tol",
+            "ftol",
+            "gtol",
+            "xtol",
+            "initial_radius",
+            "max_rejections",
+            "first_trial",
+            "damping",
+        }
+    )
+    BOUNDS = True
+
+    @staticmethod
+    def refuses(settings: dict[str, Any]) -> str | None:
+        """Why the phases do not cover a run with these ``settings``, or None if they do."""
+        return "tr_solver='subspace'" if settings.get("tr_solver") == "subspace" else None
+
+    def __init__(self, driver, x: torch.Tensor, *, settings: dict[str, Any], bounds=None, **kwargs):
+        self.bounded = bounds is not None
+        self.lb, self.ub = (torch.full_like(x, end) for end in (-math.inf, math.inf)) if bounds is None else bounds
+        if self.bounded:
+            x = make_strictly_feasible(x, self.lb, self.ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
+        super().__init__(driver, x, settings=settings, **kwargs)
+        self.initial_radius, self.first_trial = settings["initial_radius"], settings["first_trial"]
+        self.marquardt = settings["damping"] == "marquardt"
+        g, H, batch, f64 = self.point.g, self.point.H, x.shape[0], torch.float64
+        # The bounds on the solve side, where the steps are made (on a manifold these are tangent, without bounds).
+        self.lb_h = transfer(self.lb, g.device, g.dtype) if self.bounded else torch.full_like(g, -math.inf)
+        self.ub_h = transfer(self.ub, g.device, g.dtype) if self.bounded else torch.full_like(g, math.inf)
+        self.model = _PhaseModel(
+            scale_inv=torch.zeros_like(g),  # below any column norm: the first point's is taken
+            d=torch.zeros_like(g),
+            g_h=torch.zeros_like(g),
+            diag_h=torch.zeros_like(g),
+            lam=torch.zeros_like(g),
+            V=torch.zeros_like(H),
+            gt=torch.zeros_like(g),
+            gn_h=torch.zeros_like(g),
+            distance=torch.zeros_like(g),
+            newton=torch.zeros(batch, dtype=torch.bool),
+            gn_norm=torch.zeros(batch, dtype=f64),
+            gn_pred=torch.zeros(batch, dtype=f64),
+            theta=torch.zeros(batch, dtype=f64),
+            alpha=torch.zeros(batch, dtype=f64),
+        )
+        self.region = _PhaseRegion(
+            radius=torch.zeros(batch, dtype=f64),
+            radius0=torch.zeros(batch, dtype=f64),
+            full_first=torch.full((batch,), self.first_trial != "value"),
+            pred=torch.zeros(batch, dtype=f64),
+            step_max=torch.zeros(batch, dtype=f64),
+            step_norm=torch.zeros(batch, dtype=f64),
+            fn=torch.zeros(batch, dtype=f64),
+            rejections=torch.zeros(batch, dtype=torch.long),
+            has_rejected=torch.zeros(batch, dtype=torch.bool),
+            rejected_x=x.clone(),
+            rejected_f=torch.zeros(batch, dtype=f64),
+        )
+
+    def receive(self, rows, reply):
+        stage = self._arrived(rows, reply)
+        trial, confirm = stage == TRIAL, stage == CONFIRM
+        if bool(trial.any()):
+            t, tr = rows.where(trial), reply.where(trial)
+            fn = lane(tr.loss)
+            ok = self._accepts(t, fn)
+            if tr.g is None:  # an accepted value-only trial: its system next
+                t.where(ok).put(self.stage, CONFIRM)
+                t.where(ok).put(self.region.fn, fn[ok])
+                self._settle(t.where(~ok), fn[~ok], ok[~ok], None)
+            else:
+                self._settle(t, fn, ok, tr)
+        if bool(confirm.any()):
+            c, cr = rows.where(confirm), reply.where(confirm)
+            fn, ok = c.take(self.region.fn), torch.ones(len(c), dtype=torch.bool)
+            if self.manifold is not None:  # checked against the system's loss
+                fn, f_val = lane(cr.loss), c.take(self.point.f_val)
+                ok = confirmed(fn, f_val, rounding_noise(f_val, self.loss_dtype))
+            self._settle(c, fn, ok, cr)
+
+    def _scaled_point(self, rows) -> torch.Tensor:
+        """Each problem's point on the solve side, where the bounds act: on a manifold, the origin of its tangent."""
+        g = rows.take(self.point.g)
+        return (
+            torch.zeros_like(g) if self.manifold is not None else transfer(rows.take(self.point.x), g.device, g.dtype)
+        )
+
+    def _scale_inverse(self, rows, previous=None) -> torch.Tensor:
+        diag = rows.take(self.point.H).diagonal(dim1=-2, dim2=-1) if self.marquardt else None
+        return _scale_inverse(rows.take(self.point.g), diag, previous)
+
+    def _initial(self, rows):
+        radius: Any = self.initial_radius
+        if radius is None:
+            limits = rows.take(self.lb_h), rows.take(self.ub_h)
+            scale_inv = self._scale_inverse(rows)
+            radius = _default_radius(self._scaled_point(rows), rows.take(self.point.g), *limits, scale_inv)
+        rows.put(self.region.radius, radius)
+        rows.put(self.region.radius0, radius)
+
+    def _gradient_size(self, rows):
+        """Scale each new model, and return the max-norm of the scaled gradient."""
+        m, g = self.model, rows.take(self.point.g)
+        scale_inv = self._scale_inverse(rows, rows.take(m.scale_inv))
+        limits = rows.take(self.lb_h), rows.take(self.ub_h)
+        g_norm, d, diag_h, g_h = _scale_model(self._scaled_point(rows), g, *limits, scale_inv, self.bounded)
+        for kept, value in (
+            (m.scale_inv, scale_inv),
+            (m.d, d),
+            (m.diag_h, diag_h),
+            (m.g_h, g_h),
+            (m.theta, (1.0 - g_norm).clamp(min=THETA_MIN)),
+            (m.alpha, math.nan),
+        ):
+            rows.put(kept, value)
+        return g_norm
+
+    def _scaled(self, rows) -> _Scaled:
+        H, m = rows.take(self.point.H), self.model
+        return _Scaled(rows.take(m.d), rows.take(m.g_h), rows.take(m.diag_h), lambda v: self._product(H, v))
+
+    def _linearise(self, rows):
+        """Diagonalise each new model, and take its Gauss-Newton step where it has full rank."""
+        if not len(rows):
+            return
+        m, scaled = self.model, self._scaled(rows)
+        lam, V, gt, newton = _eigenbasis(rows.take(self.point.H), scaled.d, scaled.diag_h, scaled.g_h)
+        gn_h = torch.where(newton.to(lam.device)[:, None], -_times(V, gt / lam), 0.0)
+        for kept, value in (
+            (m.lam, lam),
+            (m.V, V),
+            (m.gt, gt),
+            (m.newton, newton),
+            (m.gn_h, gn_h),
+            (m.distance, scaled.d * gn_h),
+            (m.gn_norm, lane(safe_norm(gn_h))),
+            (m.gn_pred, -scaled.value(gn_h)),
+        ):
+            rows.put(kept, value)
+
+    def _region_step(self, rows) -> torch.Tensor:
+        """Each problem's step in its trust region: the Gauss-Newton step where it fits, or one on the boundary."""
+        m, radius = self.model, rows.take(self.region.radius)
+        newton = rows.take(m.newton)
+        inside = newton & (rows.take(m.gn_norm) <= radius)
+        p_h = rows.take(m.gn_h)
+        rows.where(inside).put(m.alpha, 0.0)
+        cut = rows.where(~inside)
+        if len(cut):
+            p_h[(~inside).to(p_h.device)] = self._boundary_step(cut, newton[~inside], radius[~inside])
+        return p_h
+
+    def _boundary_step(self, rows, newton: torch.Tensor, radius: torch.Tensor) -> torch.Tensor:
+        """:func:`_solve_more` for each problem, with the questions of their root findings answered together."""
+        m = self.model
+        lam, V, gt, alpha = rows.take(m.lam), rows.take(m.V), rows.take(m.gt), rows.take(m.alpha)
+        gt_norm = lane(safe_norm(gt))
+        settings = zip(newton.tolist(), gt_norm.tolist(), radius.tolist(), alpha.tolist(), strict=True)
+        searches = [_more_root(full, norm, r, None if math.isnan(a) else a) for full, norm, r, a in settings]
+        alpha = torch.full_like(alpha, math.nan)  # what a search that under- or overflows leaves
+        answers: list[Any] = [None] * len(searches)
+        asking = list(range(len(searches)))
+        while asking:
+            questions, still = [], []
+            for j in asking:
+                try:
+                    questions.append(searches[j].send(answers[j]))
+                    still.append(j)
+                except StopIteration as found:
+                    alpha[j] = found.value
+                except ArithmeticError:
+                    pass
+            asking = still
+            if asking:
+                at = torch.tensor(asking, device=lam.device)
+                denom = lam[at] + per_row(torch.tensor(questions, dtype=torch.float64), lam)
+                norms, slopes = (gt[at] / denom).norm(dim=-1), ((gt[at] ** 2) / denom**3).sum(-1)
+                for j, norm, slope in zip(asking, lane(norms).tolist(), lane(slopes).tolist(), strict=True):
+                    answers[j] = norm, slope
+        p = -_times(V, gt / (lam + per_row(alpha, lam)))
+        norm = lane(safe_norm(p))
+        found = (norm > 0) & torch.isfinite(norm)
+        rows.put(m.alpha, torch.where(found, alpha, math.nan))
+        steepest = -_times(V, gt / per_row(gt_norm, gt)) * per_row(radius, gt)
+        return torch.where(found.to(p.device)[:, None], p * per_row(radius / norm, p), steepest)
+
+    def _step(self, rows):
+        """Check the new models, then make each problem's trial: those that need no evaluation are judged at once."""
+        while True:
+            rows, fresh = self._check_new_models(self._continuing(rows))
+            if not len(rows):
+                return
+            self._linearise(fresh)
+            known, fn = self._try(rows)
+            if not len(known):
+                return
+            self._settle(known, fn, torch.zeros(len(known), dtype=torch.bool), None)
+            rows = known.where(~self.driver.done[known.idx])  # rejected: a shorter step from the same point
+
+    def _try(self, rows):
+        """Each problem's step and trial point. Returns the trials that need no evaluation, and their losses.
+
+        Those are the ones that leave ``x`` where it is, repeat the last rejected point, or leave the numbers.
+        """
+        region, scaled = self.region, self._scaled(rows)
+        x, x_h = rows.take(self.point.x), self._scaled_point(rows)
+        p_h = self._region_step(rows)
+        p, pred = scaled.d * p_h, -scaled.value(p_h)
+        if self.bounded:
+            lb, ub = rows.take(self.lb_h), rows.take(self.ub_h)
+            out = ~rows_in_box(x_h + p, lb, ub)
+            if bool(out.any()):
+                o = rows.where(out.cpu())
+                radius, theta = o.take(region.radius), o.take(self.model.theta)
+                step = _constrained_step(self._scaled(o), x_h[out], lb[out], ub[out], p[out], p_h[out], radius, theta)
+                p[out], p_h[out], pred[out.cpu()] = step
+        x_new = self._retract(x, p)
+        if self.bounded:
+            x_new = make_strictly_feasible(x_new, rows.take(self.lb), rows.take(self.ub))
+        first = rows.take(region.rejections) == 0
+        for kept, value in (
+            (region.pred, pred),
+            (region.step_max, max_lane(p)),
+            (region.step_norm, lane(safe_norm(p_h))),
+            (self.trial_x, x_new),
+            (self.trial_system, (first & rows.take(region.full_first)) | (not self.has_value_fun)),
+        ):
+            rows.put(kept, value)
+        f_val = rows.take(self.point.f_val)
+        still = (x_new == x).all(-1)
+        fn, known = f_val, still
+        if self.manifold is not None:
+            repeated = ~still & rows.take(region.has_rejected) & (x_new == rows.take(region.rejected_x)).all(-1)
+            lost = ~still & ~torch.isfinite(x_new).all(-1)
+            fn = torch.where(repeated, rows.take(region.rejected_f), torch.where(lost, math.inf, f_val))
+            known = still | repeated | lost
+        rows.where(~known).put(self.stage, TRIAL)
+        return rows.where(known), fn[known]
+
+    def _accepts(self, rows, fn: torch.Tensor) -> torch.Tensor:
+        """The acceptance test of each evaluated trial, on its loss ``fn``."""
+        f_val, region = rows.take(self.point.f_val), self.region
+        small = trial_small(
+            rows.take(region.step_max), fn, f_val, rounding_noise(f_val, self.loss_dtype), self.step_tol
+        )
+        return accept_trial(flag(True), fn, f_val, rows.take(region.pred), f_val - fn, small, 0.0)
+
+    def _settle(self, rows, fn: torch.Tensor, ok: torch.Tensor, reply):
+        """After each trial, accepted (``ok``) on the loss ``fn`` or rejected: the radius, the move and the stops.
+
+        ``reply`` is the system's at the accepted trials (``None`` where there is none).
+        """
+        if not len(rows):
+            return
+        region, m = self.region, self.model
+        f_val, pred, radius = rows.take(self.point.f_val), rows.take(region.pred), rows.take(region.radius)
+        noise = rounding_noise(f_val, self.loss_dtype)
+        small = trial_small(rows.take(region.step_max), fn, f_val, noise, self.step_tol)
+        stalled = small & trial_stalled(fn, pred, noise, radius, rows.take(region.radius0))
+        if self.first_trial == "auto":
+            first = rows.take(region.rejections) == 0
+            rows.where(first).put(region.full_first, ok[first])
+        after = radius_after_trial(fn, f_val, pred, rows.take(region.step_norm), radius)
+        rows.put(region.radius, after)
+        # SciPy keeps the multiplier in step with the radius
+        rows.put(m.alpha, rows.take(m.alpha) * torch.where((radius > 0) & (after > 0), radius / after, 1.0))
+        rows.put(self.stage, STEP)
+        if reply is not None:
+            self._accept(rows.where(ok), fn[ok], stalled[ok], reply.where(ok))
+        self._reject(rows.where(~ok), fn[~ok], stalled[~ok], after[~ok])
+
+    def _accept(self, rows, fn, stalled, reply):
+        """Move each problem to its accepted trial, and the stops there."""
+        if not len(rows):
+            return
+        x, distance = rows.take(self.point.x), rows.take(self.model.distance)
+        x_gn = self._retract(x, distance) if self.xtol > 0 else x
+        close = rows.take(self.model.newton) & self._step_small(x, max_lane(distance), x_gn)
+        ftol_hit = function_change_small(self.ftol, rows.take(self.point.f_val), fn) & ~close
+        stalled = stalled & ~close & ~ftol_hit
+        it = self._move(rows, lane(reply.loss), reply)
+        rows.put(self.region.rejections, 0)
+        rows.put(self.region.has_rejected, False)
+        self.driver.finish(rows.where(close), True, "step below step_tol", it[close])
+        self.driver.finish(rows.where(ftol_hit), True, "function change below ftol", it[ftol_hit])
+        self.driver.finish(rows.where(stalled), True, "predicted decrease below rounding noise", it[stalled])
+
+    def _reject(self, rows, fn, stalled, radius):
+        """Count each rejected trial, and the stops after it."""
+        if not len(rows):
+            return
+        region, m, x = self.region, self.model, rows.take(self.point.x)
+        if self.manifold is not None:
+            x_new = rows.take(self.trial_x)
+            moved = (x_new != x).any(-1)
+            at = rows.where(moved)
+            at.put(region.rejected_x, x_new[moved])
+            at.put(region.rejected_f, fn[moved])
+            at.put(region.has_rejected, True)
+        region.rejections[rows.idx] += 1
+        self.point.it[rows.idx] += 1
+        it = rows.take(self.point.it)
+        judged = rows.take(m.newton) & torch.isfinite(fn) & ~stalled
+        still = judged & unmoved(self.manifold, x, self._retract(x, rows.take(m.distance)), batch=True)
+        noisy = judged & ~still & below_noise(rows.take(m.gn_pred), fn, rows.take(self.point.f_val), self.loss_dtype)
+        going = ~stalled & ~still & ~noisy
+        collapsed = going & ~(radius > 0)
+        stuck = going & ~collapsed & (rows.take(region.rejections) >= self.max_rejections)
+        self.driver.finish(
+            rows.where(stalled | noisy), True, "predicted decrease below rounding noise", it[stalled | noisy]
+        )
+        self.driver.finish(rows.where(still), True, "step below the resolution of x", it[still])
+        self.driver.finish(rows.where(collapsed), False, "trust region collapsed", it[collapsed])
+        self.driver.finish(rows.where(stuck), False, "too many rejected steps in a row", it[stuck])

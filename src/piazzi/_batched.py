@@ -4,13 +4,13 @@ Each problem runs its own copy of a solver written as a generator of evaluation 
 :func:`piazzi.gauss_newton` (``method="lm"`` or ``"gn"``), :func:`piazzi.dogleg` or :func:`piazzi.trf`, the same code as
 a single problem runs, with its own damping or radius, acceptance, line search, stopping rules, counts and message. The
 driver, :class:`piazzi._batch_driver.BatchDriver`, collects the pending request of every unfinished problem, groups them
-by kind, and answers each group with one call of the user's batched function on just those rows; for ``lm``, ``gn`` and
-``dogleg`` it can also run the vectorised phases (:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases` and
-:class:`piazzi._dogleg.DoglegPhases`, on :class:`piazzi._trust_region_phases.TrustRegionPhases`, and
-:class:`piazzi._gauss_newton.GaussNewtonPhases`). Each problem's state lives on the state device (the CPU by default),
-in the dtype of ``x0``; the points of a call move to the device of ``x0`` together, and the losses, gradients and
-curvatures of a call come back together (``g`` and ``H`` to the solve device in the solve dtype), so that the solver's
-per-problem decisions never wait on the device row by row.
+by kind, and answers each group with one call of the user's batched function on just those rows; it can also run the
+vectorised phases of each method (:class:`piazzi._levenberg_marquardt.LevenbergMarquardtPhases` and
+:class:`piazzi._dogleg.DoglegPhases`, on :class:`piazzi._trust_region_phases.TrustRegionPhases`,
+:class:`piazzi._gauss_newton.GaussNewtonPhases` and :class:`piazzi._trf.TrustRegionReflectivePhases`). Each problem's
+state lives on the state device (the CPU by default), in the dtype of ``x0``; the points of a call move to the device of
+``x0`` together, and the losses, gradients and curvatures of a call come back together (``g`` and ``H`` to the solve
+device in the solve dtype), so that the solver's per-problem decisions never wait on the device row by row.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ import torch
 import torch.utils._pytree as pytree
 
 from ._batch_driver import Answer, BatchDriver, Reply
+from ._bounds import strict_bound_rows
 from ._dogleg import DoglegPhases, dogleg
 from ._gauss_newton import GaussNewtonPhases, gauss_newton
 from ._least_squares import AuxTensors, _check_x_scale, jacobian_in_dtype_of
@@ -38,7 +39,7 @@ from ._progress import ProgressHandler, progress_handler, start_batched_run
 from ._requests import SYSTEM, VALUE, requests_of
 from ._results import Callback, IterationInfo, OptimizeResult, _evaluation_cost
 from ._tensors import detach_tree, quiet_jvp_warnings, split_aux, transfer
-from ._trf import trf
+from ._trf import TrustRegionReflectivePhases, trf
 
 __all__ = ["BatchedOptimizeResult", "least_squares_batched", "least_squares_system_batched"]
 
@@ -592,17 +593,18 @@ def least_squares_system_batched(
             Default: ``"cpu"``
         solve_dtype (torch.dtype, optional): the dtype of the normal equations. Default: ``torch.float64``
         solve_device (str or torch.device, optional): where the normal equations are solved. Default: ``"cpu"``
-        vectorised (bool or str, optional): whether ``method="lm"``, ``"gn"`` or ``"dogleg"`` runs in vectorised
-            phases: the problems at the same stage advance together in tensor operations (the linear solves in one
-            batched LU, the trial steps, the acceptance tests and backtracking, the damping or radius updates and the
-            stopping tests), with the rules of a single run, and a problem that meets a rule that the phases leave to
-            its generator (for ``lm`` and ``dogleg``, a failed solve or a repeated trial point, and for ``lm`` the
-            evidence at a minimiser that needs a Gauss-Newton solve; ``gn`` leaves none) continues there from where it
-            was, with nothing evaluated twice. This removes most of the per-problem Python work, which matters when
-            the evaluations are cheap. The phases cover ``lm``, ``gn`` and traditional ``dogleg`` in the ellipsoid,
-            without bounds, ``callback``, ``verbose`` or ``has_aux``, with a shared ``manifold`` and ``x_scale``, the
-            default dense linear solver and the state on the CPU. ``"auto"`` uses them when they cover the run and there
-            are at least 16 problems; ``True`` requires them (a run that they do not cover raises a
+        vectorised (bool or str, optional): whether the method runs in vectorised phases: the problems at the same stage
+            advance together in tensor operations (the linear solves in one batched LU, or for ``trf`` one batched
+            eigendecomposition, the trial steps, the acceptance tests and backtracking, the damping or radius updates
+            and the stopping tests), with the rules of a single run, and a problem that meets a rule that the phases
+            leave to its generator (for ``lm`` and ``dogleg``, a failed solve or a repeated trial point, and for ``lm``
+            the evidence at a minimiser that needs a Gauss-Newton solve; ``gn`` and ``trf`` leave none) continues there
+            from where it was, with nothing evaluated twice. This removes most of the per-problem Python work, which
+            matters when the evaluations are cheap. The phases cover ``lm``, ``gn`` and traditional ``dogleg`` in the
+            ellipsoid without bounds, and ``trf`` with ``tr_solver="exact"``, with or without bounds (shared or one row
+            per problem), all without ``callback``, ``verbose`` or ``has_aux``, with a shared ``manifold`` and
+            ``x_scale``, the default dense linear solver and the state on the CPU. ``"auto"`` uses them when they cover
+            the run and there are at least 16 problems; ``True`` requires them (a run that they do not cover raises a
             :class:`ValueError`); ``False`` runs every problem in its generator. Default: ``"auto"``
         **kwargs: other keyword arguments of the method's solver, :func:`piazzi.gauss_newton`, :func:`piazzi.dogleg` or
             :func:`piazzi.trf` (``max_iter``, ``step_tol``, ``tau``, ``damping``, ...), applied to every problem. A
@@ -665,6 +667,7 @@ def least_squares_system_batched(
             value_fun,
             x0,
             shared,
+            None if bounds is None else problem_bounds,
             args,
             max_batch,
             state_device,
@@ -700,6 +703,7 @@ _PHASES: dict[str, tuple[Callable, Any]] = {
     "lm": (gauss_newton, LevenbergMarquardtPhases),
     "gn": (gauss_newton, GaussNewtonPhases),
     "dogleg": (dogleg, DoglegPhases),
+    "trf": (trf, TrustRegionReflectivePhases),
 }
 
 
@@ -709,6 +713,7 @@ def _in_phases(
     value_fun: Callable | None,
     x0: torch.Tensor,
     manifold: Manifold | None,
+    bounds: list | None,
     args: tuple,
     max_batch: int | None,
     state_device: torch.device,
@@ -724,6 +729,7 @@ def _in_phases(
     requests = requests_of(solver)
     row_options = {
         "manifold": manifold,
+        "bounds": None if bounds is None else bounds[0],
         "value_fun": None if value_fun is None else _not_called,
         "solve_dtype": solve_dtype,
         "solve_device": solve_device,
@@ -749,9 +755,11 @@ def _in_phases(
     if manifold is not None:  # as check_x0: onto the manifold
         x = torch.stack([manifold.project(row).reshape(-1) for row in x])
     defaults = {n: p.default for n, p in inspect.signature(requests).parameters.items() if p.default is not p.empty}
+    limits = {} if bounds is None else {"bounds": strict_bound_rows(bounds, x, shape)}
     program = phases(
         driver,
         x,
+        **limits,
         manifold=manifold,
         has_value_fun=value_fun is not None,
         solve_device=solve_device,
@@ -777,9 +785,8 @@ def _not_in_phases(
     options: dict[str, Any],
 ) -> str | None:
     """Why the vectorised phases do not cover a batched run, or None if they do."""
-    if method not in _PHASES:
-        return f"method={method!r}: they cover {', '.join(repr(m) for m in _PHASES)}"
-    if bounds is not None:
+    program = _PHASES[method][1]
+    if bounds is not None and not program.BOUNDS:
         return "bounds"
     if callback is not None or progress is not None:
         return "a callback or verbose"
@@ -791,7 +798,6 @@ def _not_in_phases(
         return f"state_device={state_device.type!r}: the state must be on the CPU"
     if options.get("linear_solver") not in (None, "dense"):
         return "a linear solver other than the dense one"
-    program = _PHASES[method][1]
     other = sorted(set(options) - program.OPTIONS - {"linear_solver"})
     if other:
         return ", ".join(other)
