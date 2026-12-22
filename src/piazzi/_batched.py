@@ -30,7 +30,7 @@ from ._gauss_newton import gauss_newton
 from ._least_squares import AuxTensors, _check_x_scale, jacobian_in_dtype_of
 from ._levenberg_marquardt import LevenbergMarquardtPhases
 from ._linear_solvers import resolve_linear_solver
-from ._logging import log_batch_path, log_batch_result, silence
+from ._logging import log_batch_path, log_batch_result, new_run, silence
 from ._losses import Loss, check_loss, robust_cost_rows, robust_terms
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
 from ._progress import start_batched_run, with_progress
@@ -269,6 +269,7 @@ def _solve_batch(
     callback: Callback | None,
     max_batch: int | None,
     state_device: torch.device,
+    run_id: int,
     **options: Any,
 ) -> BatchedOptimizeResult:
     """Run ``solver`` on each problem of the batch, its state on ``state_device``, answered by ``answer``.
@@ -279,7 +280,7 @@ def _solve_batch(
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     host = x0.detach().to(state_device)
     requests = requests_of(solver)
-    driver = BatchDriver(batch, answer, args=args, shape=shape, device=device, max_batch=max_batch)
+    driver = BatchDriver(batch, answer, args=args, shape=shape, device=device, max_batch=max_batch, run_id=run_id)
     for i in range(batch):
         row = requests(_not_called, host[i], callback=_row_callback(callback, i, device), **options, **row_options(i))
         driver.adopt(i, row)
@@ -653,11 +654,23 @@ def least_squares_system_batched(
     if vectorised is True and reason is not None:
         raise ValueError(f"vectorised=True: the vectorised phases do not cover this run ({reason})")
     in_phases = reason is None and (vectorised is True or (vectorised == "auto" and batch >= PHASES_MIN_BATCH))
-    log_batch_path(method, batch, in_phases, reason)
+    run_id = new_run()
+    log_batch_path(method, batch, in_phases, reason, run_id)
     if in_phases:
         shared = manifold if x_scale is None else manifolds[0]
         result = _in_phases(
-            method, system, value_fun, x0, shared, args, max_batch, state_device, solve_device, solve_dtype, options
+            method,
+            system,
+            value_fun,
+            x0,
+            shared,
+            args,
+            max_batch,
+            state_device,
+            solve_device,
+            solve_dtype,
+            options,
+            run_id,
         )
     else:
         result = _solve_batch(
@@ -669,13 +682,14 @@ def least_squares_system_batched(
             callback=callback,
             max_batch=max_batch,
             state_device=state_device,
+            run_id=run_id,
             has_aux=has_aux,
             value_fun=None if value_fun is None else _not_called,
             solve_dtype=solve_dtype,
             solve_device=solve_device,
             **options,
         )
-    log_batch_result(method, result.converged)
+    log_batch_result(method, result.converged, run_id)
     return result
 
 
@@ -698,6 +712,7 @@ def _in_phases(
     solve_device: str | torch.device,
     solve_dtype: torch.dtype,
     options: dict[str, Any],
+    run_id: int,
 ) -> BatchedOptimizeResult:
     """Run ``method`` on every problem of ``x0`` in vectorised phases, handing problems to its generator."""
     solver, phases = _PHASES[method]
@@ -723,6 +738,7 @@ def _in_phases(
         shape=shape,
         device=device,
         max_batch=max_batch,
+        run_id=run_id,
         solve_device=solve_device,
         make_row=lambda i, state: requests(_not_called, host[i], _resume=state, **row_options),
     )

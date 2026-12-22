@@ -37,7 +37,7 @@ from ._batched import (
 from ._evaluation import tangent_leaf
 from ._hzcg import ConjugateGradientPhases, hzcg
 from ._lbfgs import QuasiNewtonPhases, bfgs, lbfgs
-from ._logging import log_batch_path, log_batch_result, silence
+from ._logging import log_batch_path, log_batch_result, new_run, silence
 from ._manifolds import Manifold, XScale, scaled_manifold
 from ._requests import FUN_GRAD, TRIAL, VALUE, requests_of
 from ._results import Callback
@@ -286,10 +286,11 @@ def minimize_batched(
         scales=scales,
         state_device=state_device,
     )
-    log_batch_path(method, batch, in_phases, reason)
+    run_id = new_run()
+    log_batch_path(method, batch, in_phases, reason, run_id)
     if in_phases:
         row_scale = None if scales is None else scales.rows[0]
-        result = _in_phases(method, x0, answer, manifold, row_scale, args, max_batch, options, settings)
+        result = _in_phases(method, x0, answer, manifold, row_scale, args, max_batch, options, settings, run_id)
     else:
         result = _solve_batch(
             _SOLVERS[method],
@@ -300,11 +301,12 @@ def minimize_batched(
             callback=callback,
             max_batch=max_batch,
             state_device=state_device,
+            run_id=run_id,
             has_aux=has_aux,
             manifold=manifold,
             **options,
         )
-    log_batch_result(method, result.converged)
+    log_batch_result(method, result.converged, run_id)
     return result
 
 
@@ -361,6 +363,7 @@ def _in_phases(
     max_batch: int | None,
     options: dict[str, Any],
     settings: dict[str, Any],
+    run_id: int,
 ) -> BatchedOptimizeResult:
     """Run ``method`` on every problem of ``x0`` in its vectorised phases (:data:`_PHASES`)."""
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
@@ -369,7 +372,7 @@ def _in_phases(
     with silence():  # a check of the options, not a run
         next(primer)  # the checks of a single run, with its messages, come before its first request
     primer.close()
-    driver = BatchDriver(batch, answer, args=args, shape=shape, device=device, max_batch=max_batch)
+    driver = BatchDriver(batch, answer, args=args, shape=shape, device=device, max_batch=max_batch, run_id=run_id)
     x = host.reshape(batch, -1).clone()
     if manifold is not None:  # as check_x0: onto the manifold
         x = torch.stack([manifold.project(row).reshape(-1) for row in x])

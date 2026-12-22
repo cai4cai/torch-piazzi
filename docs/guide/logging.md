@@ -59,7 +59,8 @@ Every record carries its data as attributes, so that a JSON formatter or a log c
 
 | Field | In | Meaning |
 |:--|:--|:--|
-| `solver` | all | the logger's solver name |
+| `solver` | all but `round` and `problem_ended` | the solver's name, as in the logger's |
+| `run` | all | the run's number: unique in the process and increasing, but not consecutive. A batched run has one, shared by its problems and its `piazzi.batched` records |
 | `iteration` | `DEBUG`, `WARNING` | the iteration |
 | `accepted` | `DEBUG` (iterations) | whether the iteration's step was accepted |
 | `fun` | `DEBUG`, `INFO` (end) | the objective after the iteration (a float for an evaluation), the final one at the end |
@@ -72,6 +73,14 @@ Every record carries its data as attributes, so that a JSON formatter or a log c
 | `round`, `active`, `ended` | `piazzi.batched`, `DEBUG` | a round of the batched driver: the problems still running, and the rows that the vectorised phases ended in it (a problem in its own generator has its own end record) |
 
 `fun` (except in an evaluation record) and `n_converged` are lazy scalars: `float(record.fun)` or `%s` reads the value. A record holds no tensor, so a handler that keeps records (`QueueHandler`, `MemoryHandler`, `caplog`) does not keep the iterates of a run alive; the loss it holds is a copy, not the solver's tensor, and the {class}`piazzi.IterationInfo` of a `callback` is not shared with the log.
+
+The runs of a solver share its logger, and `run` tells them apart, for example two threads that run L-BFGS at the same time, or a solver called inside another run's objective. To follow one run, filter on it:
+
+```python
+handler.addFilter(lambda record: getattr(record, "run", None) == 17)  # other libraries' records have none
+```
+
+The number is a field and not part of the logger's name (`piazzi.lbfgs.17`) because `logging` keeps every named logger until the process ends, and nobody could configure a logger whose name is not known before the run. Processes count separately: use it with the record's `process` when several write to one log.
 
 In a batched run, the records of a problem that runs in its own generator carry its `problem`. The vectorised phases (`vectorised="auto"`, with no callback) advance the whole batch at once, so they log per problem only when it ends (`piazzi.batched`, `INFO`, `event="problem_ended"`, with `problem`, `converged`, `verdict` and `n_iter`), and once per round for the batch (`DEBUG`, `event="round"`: the problems still running and the rows that ended in it), not an iteration record per problem: that would be a Python loop over the rows at every step, which the phases exist to avoid. A problem that they hand to its generator logs from there on as a single run does, starting with a `resumed` record in place of `start`. For every problem's iterations, pass a `callback` (it moves the run to the generators, and the `piazzi.batched` record says so).
 

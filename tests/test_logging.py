@@ -1,10 +1,12 @@
 """Tests of the structured logging of solver runs (#207)."""
 
+import concurrent.futures
 import contextlib
 import importlib
 import io
 import json
 import logging
+import threading
 
 import pytest
 import torch
@@ -228,6 +230,85 @@ def test_the_fallback_to_generators_gives_its_reason(collect):
     assert first.vectorised is False and first.reason == "a callback or verbose"
 
 
+# --- the run's number --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", RUNS)
+def test_every_record_of_a_run_carries_its_number(name, collect):
+    RUNS[name]()
+    first = {r.run for r in collect.records}
+    collect.records.clear()
+    RUNS[name]()
+    second = {r.run for r in collect.records}
+    assert len(first) == len(second) == 1 and max(second) > max(first)
+
+
+@pytest.mark.parametrize("vectorised", [False, True])
+@pytest.mark.parametrize("entry", ["least_squares", "minimize"])
+def test_a_batched_run_has_one_number(entry, vectorised, collect):
+    x0 = X0.expand(40, -1) + torch.linspace(0, 0.5, 40, dtype=D)[:, None]
+    args = (y.expand(40, -1),)
+    if entry == "least_squares":
+        piazzi.least_squares_batched(batched_residuals, x0, args=args, method="lm", vectorised=vectorised)
+    else:
+        fun = lambda p, y_: 0.5 * batched_residuals(p, y_).square().sum(-1)  # noqa: E731
+        piazzi.minimize_batched(fun, x0, args=args, vectorised=vectorised)
+    assert {"round", None} <= {getattr(r, "event", None) for r in collect.records}
+    assert len({r.run for r in collect.records}) == 1  # the batch's records and its problems'
+
+
+def test_concurrent_runs_are_told_apart(collect):
+    barrier = threading.Barrier(2, timeout=30)
+
+    def run(_):
+        def callback(info):
+            if info.iteration == 0:
+                barrier.wait()  # both runs are under way
+
+        return RUNS["lbfgs"](callback=callback)
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(run, range(2)))
+    runs = {r.run for r in collect.records}
+    assert len(runs) == 2
+    for number in runs:
+        mine = [r.iteration for r in collect.records if r.run == number and not hasattr(r, "event")]
+        assert mine == list(range(results[0].n_iter))
+
+
+def test_a_run_inside_a_batched_callback_is_not_of_the_batch(collect):
+    def callback(info):
+        if info.iteration == 0 and info.problem == 1:
+            RUNS["lbfgs"]()
+
+    x0 = torch.stack([X0, X0 + 0.5])
+    piazzi.least_squares_batched(batched_residuals, x0, args=(y.expand(2, -1),), method="lm", callback=callback)
+    inner = [r for r in collect.records if r.name == "piazzi.lbfgs"]
+    batch = {r.run for r in collect.records if r.name != "piazzi.lbfgs"}
+    assert inner and not any(hasattr(r, "problem") for r in inner)
+    assert len(batch) == 1 and len({r.run for r in inner} | batch) == 2
+
+
+def test_a_run_inside_a_batched_linear_solver_is_not_of_the_batch(collect):
+    from piazzi._linear_solvers import resolve_linear_solver
+
+    dense = resolve_linear_solver("dense")
+
+    def linear_solver(*args, **kwargs):
+        RUNS["lbfgs"]()
+        return dense(*args, **kwargs)
+
+    x0 = torch.stack([X0, X0 + 0.5])
+    piazzi.least_squares_batched(
+        batched_residuals, x0, args=(y.expand(2, -1),), method="gn", linear_solver=linear_solver
+    )
+    inner = [r for r in collect.records if r.name == "piazzi.lbfgs"]
+    batch = [r for r in collect.records if r.name != "piazzi.lbfgs"]
+    assert inner and not any(hasattr(r, "problem") for r in inner)
+    assert len({r.run for r in batch}) == 1 and not {r.run for r in batch} & {r.run for r in inner}
+    assert {r.problem for r in batch if r.name == "piazzi.gn"} == {0, 1}
+
+
 # --- decision points ---------------------------------------------------------------------------------------------
 
 
@@ -420,6 +501,7 @@ def test_a_wrapper_logs_its_start_its_iterations_and_its_end(name, collect):
     assert [r.iteration for r in iterations] == [i.iteration for i in infos] and iterations
     assert [r.accepted for r in iterations] == [i.accepted for i in infos]
     assert not any(isinstance(v, torch.Tensor) for r in records for v in r.__dict__.values())
+    assert len({r.run for r in records}) == 1
 
 
 @pytest.mark.parametrize("name", WRAPPERS)
