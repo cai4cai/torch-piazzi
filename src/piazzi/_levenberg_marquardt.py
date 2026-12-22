@@ -310,7 +310,7 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
     ``settings`` are the keyword arguments of :func:`piazzi.gauss_newton` with their defaults.
     """
 
-    # The options of piazzi.gauss_newton that the phases implement (with lm, the line-search ones are unused): any other
+    # The options of piazzi.gauss_newton that the phases implement, with either method (each uses its own): any other
     # (bounds, a callback, inexact solves, a linear solver other than the dense one, ...) runs the generators.
     OPTIONS = frozenset(
         {

@@ -10,7 +10,7 @@ row of a least-squares batch differs from its single run only by the batched red
 equations: a few runs that depend abruptly on rounding (``PLATFORM_SENSITIVE``, and ``BATCH_SENSITIVE`` below) may end
 elsewhere, and are an ``xfail`` when they do. The objective of a scalar batch is the benchmark's, row by row, and its
 gradients come from one backward of their sum, which gives each row its own backward: those rows take their single
-paths. ``lm`` and ``dogleg`` run each unbounded batch twice: in their generators and in the vectorised phases
+paths. ``lm``, ``gn`` and ``dogleg`` run each unbounded batch twice: in their generators and in the vectorised phases
 (``vectorised=True``), which hold to the same rules. A few lm and lbfgs batches (``DEFAULT_BATCHES``), whose three runs
 are all in the fast MGH test, are in the default run too; the others are marked slow.
 """
@@ -27,6 +27,7 @@ from test_mgh_benchmark import BASELINE, DIGITS_SLACK, EVALS_SLACK
 import piazzi
 
 METHODS = ("lm", "gn", "dogleg", "trf")
+PHASES = ("lm", "gn", "dogleg")  # the methods that also run in vectorised phases
 SCALAR_METHODS = ("lbfgs", "bfgs", "hzcg")
 BUDGET = 1000  # MGH_RESIDUAL_BUDGET, the iterations of the residual solvers in the MGH benchmark
 
@@ -72,7 +73,7 @@ def cases():
             fast = f"{method}|{problem}" in DEFAULT_BATCHES
             marks = [] if fast else [pytest.mark.slow]
             yield pytest.param(method, problem, False, id=f"{method}|{problem}", marks=marks)
-            if method in ("lm", "dogleg") and problem in bench.PROBLEMS:  # and in the vectorised phases (no bounds)
+            if method in PHASES and problem in bench.PROBLEMS:  # and in the vectorised phases (no bounds)
                 yield pytest.param(method, problem, True, id=f"{method}+phases|{problem}", marks=marks)
 
 

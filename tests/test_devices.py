@@ -740,10 +740,10 @@ def test_minimize_batched_in_vectorised_phases(device, dtype, method):
 @device_dtype
 @placement
 @pytest.mark.parametrize("damping", ["identity", "marquardt"])
-@pytest.mark.parametrize("method", ["lm", "dogleg"])
+@pytest.mark.parametrize("method", ["lm", "dogleg", "gn"])
 def test_least_squares_batched_in_vectorised_phases(device, dtype, placement, damping, method):
-    """The vectorised phases of lm and dogleg: the calls run on the device of x0, the state on the CPU, the solves on
-    the solve side, and the results come back to the device of x0, with a shared float64 scale and a problem that
+    """The vectorised phases of lm, dogleg and gn: the calls run on the device of x0, the state on the CPU, the solves
+    on the solve side, and the results come back to the device of x0, with a shared float64 scale and a problem that
     starts at NaN (its NaN filler), and the noise-floor ends of float32 (lm's handed to the generators)."""
     t = torch.linspace(0, 4, 40, dtype=dtype, device=device)
     expected = tensor([[2.5, 1.3], [1.2, 0.7], [3.0, 2.2]] * 6, device, dtype)

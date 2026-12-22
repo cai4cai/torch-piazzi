@@ -2,7 +2,7 @@
 
 :class:`SystemPhases` is the base of a batched least-squares solver's phase program (a
 :class:`piazzi._batch_driver.PhaseProgram`): :class:`piazzi._trust_region_phases.TrustRegionPhases` (Levenberg-Marquardt
-and dog-leg). It holds the state that every problem has (its point,
+and dog-leg) and :class:`piazzi._gauss_newton.GaussNewtonPhases`. It holds the state that every problem has (its point,
 loss, model, iteration, counts and the lowest loss evaluated), the first evaluation and its stops, the checks at a new
 point, the evaluations of a round and the columns of the results, as :class:`piazzi._scalar_phases.ScalarPhases` does
 for the scalar minimisers.

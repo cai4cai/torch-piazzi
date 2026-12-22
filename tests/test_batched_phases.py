@@ -1,4 +1,4 @@
-"""The vectorised phases of batched Levenberg-Marquardt and dog-leg, against the problems' generators.
+"""The vectorised phases of batched Levenberg-Marquardt, dog-leg and Gauss-Newton, against the problems' generators.
 
 With ``vectorised=True`` the problems advance together in tensor operations, and a problem that meets a rule that the
 phases leave to its generator is handed to it, resumed where it was (``piazzi._batch_driver``,
@@ -30,6 +30,9 @@ import piazzi._trust_region_phases
 # The settings each comparison runs. For lm: the defaults, Marquardt damping, a far damping and none, and xtol in place
 # of step_tol (the batched relative step test against a single run's). For dogleg: the defaults, Marquardt scaling,
 # each first_trial, a small initial radius (many rejections, each a cut of the same path), every gain accepted, xtol.
+# For gn: the defaults, Marquardt damping, both non-monotone searches, a ridge so large that the step is no distance
+# estimate (the lightly ridged one is), short steps (many iterations, few halvings), a tolerance that few steps reach
+# (the verdicts after a failed search) and xtol.
 OPTIONS = [
     *({"method": "lm", **o} for o in ({}, {"damping": "marquardt"}, {"tau": 1e-14}, {"tau": 0.0})),
     *(
@@ -43,9 +46,21 @@ OPTIONS = [
             {"min_gain": 0.0},
         )
     ),
-    *({"method": m, "xtol": 1e-6, "step_tol": 0.0} for m in ("lm", "dogleg")),
+    *(
+        {"method": "gn", **o}
+        for o in (
+            {},
+            {"damping": "marquardt"},
+            {"line_search": "gll"},
+            {"line_search": "zh_average"},
+            {"gn_ridge": 0.1},
+            {"max_step": 0.3, "max_backtracks": 1},
+            {"step_tol": 1e-12},
+        )
+    ),
+    *({"method": m, "xtol": 1e-6, "step_tol": 0.0} for m in ("lm", "dogleg", "gn")),
 ]
-METHODS = ["lm", "dogleg"]
+METHODS = ["lm", "dogleg", "gn"]
 
 
 @pytest.fixture
@@ -164,10 +179,12 @@ def test_the_phases_make_the_evaluations_of_the_generators(options, hand_offs):
                     per_row[i] += n
             assert [per_row[i] for i in range(64)] == counts.tolist()
     assert logs[True] == logs[False]
-    assert hand_offs["n"] >= 1
+    assert (hand_offs["n"] >= 1) == (options["method"] != "gn")  # Gauss-Newton's phases have every rule
 
 
-@pytest.mark.parametrize("options", [{"tau": 1e-14}, {"method": "dogleg", "first_trial": "value"}], ids=str)
+@pytest.mark.parametrize(
+    "options", [{"tau": 1e-14}, {"method": "dogleg", "first_trial": "value"}, {"method": "gn"}], ids=str
+)
 def test_without_value_fun_every_trial_is_a_system(options):
     x0, args = exponential_batch(16, noise=0.01)
     a = piazzi.least_squares_system_batched(exponential_system, x0, args=args, vectorised=False, **options)
@@ -189,7 +206,7 @@ def test_stopping_rules_of_the_phases(method):
     """A non-finite start, max_iter, ftol, gtol and max_rejections, decided in the phases, as the generators decide."""
     x0, args = exponential_batch(16, noise=0.01)
     x0[3] = float("nan")
-    far = {"tau": 1e-14} if method == "lm" else {"initial_radius": 1e3}
+    far = {"lm": {"tau": 1e-14}, "dogleg": {"initial_radius": 1e3}, "gn": {}}[method]
     for options in ({"max_iter": 2}, {"ftol": 1e-3}, {"gtol": 1e-2}, {"max_rejections": 1, **far}):
         a = piazzi.least_squares_batched(exponential, x0, args=args, method=method, vectorised=False, **options)
         b = piazzi.least_squares_batched(exponential, x0, args=args, method=method, vectorised=True, **options)
@@ -240,8 +257,9 @@ def test_auto_runs_the_phases_from_sixteen_problems(method, monkeypatch):
 @pytest.mark.parametrize(
     ("options", "match"),
     [
-        ({"method": "gn"}, "method='gn': they cover 'lm' and 'dogleg'"),
-        ({"method": "trf"}, "method='trf'"),
+        ({"method": "trf"}, "method='trf': they cover 'lm', 'gn', 'dogleg'"),
+        ({"method": "gn", "bounds": (0.0, 5.0)}, "bounds"),
+        ({"method": "gn", "inexact_linear": True}, "inexact_linear"),
         ({"method": "dogleg", "dogleg_type": "subspace"}, "dogleg_type='subspace'"),
         ({"method": "dogleg", "region": "box"}, "region='box'"),
         ({"method": "dogleg", "bounds": (0.0, 5.0)}, "bounds"),
@@ -425,7 +443,7 @@ def test_a_problem_handed_off_carries_what_its_rejected_trials_measured(monkeypa
     assert MEASURED_MESSAGE in b.message
 
 
-@pytest.mark.parametrize("method", ["lm", "dogleg"])
+@pytest.mark.parametrize("method", METHODS)
 def test_no_free_parameters_ends_at_the_first_evaluation(method):
     """A problem with no free parameters ends before any phase computes a max-norm of its rows, where ``max_lane``
     returns 0 for an empty row (``amax`` raised): the zero is never read as a zero gradient."""
@@ -433,3 +451,86 @@ def test_no_free_parameters_ends_at_the_first_evaluation(method):
         lambda x: x, torch.zeros(3, 0, dtype=torch.float64), method=method, vectorised=True
     )
     assert res.message == ["no free parameters"] * 3 and res.converged.all()
+
+
+def far_exponential_batch(dtype):
+    """64 noisy fits from starts far on both sides of the minimisers: long searches, and steps that overflow."""
+    x0, args = exponential_batch(64, dtype=dtype, noise=0.3)
+    return x0 * torch.linspace(-3, 4, 64, dtype=dtype)[:, None], args
+
+
+@pytest.mark.parametrize("value_fun", [None, exponential_value], ids=["system", "value_fun"])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@pytest.mark.parametrize("line_search", ["armijo", "gll", "zh_average"])
+def test_gauss_newton_searches_from_far_starts_as_its_generator(line_search, dtype, value_fun):
+    """Backtracked trials (by the system without a value_fun), failed searches, and non-monotone acceptances."""
+    x0, args = far_exponential_batch(dtype)
+    messages = []
+    for max_backtracks in (10, 1):
+        search = {"line_search": line_search, "max_backtracks": max_backtracks, "max_step": 1e3}
+        options = {"args": args, "value_fun": value_fun, "method": "gn", **search}
+        a = piazzi.least_squares_system_batched(exponential_system, x0, vectorised=False, **options)
+        b = piazzi.least_squares_system_batched(exponential_system, x0, vectorised=True, **options)
+        same_runs(a, b)
+        messages += b.message
+        evaluations = b.n_fun if value_fun is not None else b.n_system - b.n_iter
+        assert (evaluations > 1).any()  # some searches backtrack
+    assert {"line search failed", "step below step_tol"} <= set(messages)
+
+
+def test_gauss_newton_takes_gradient_steps_as_its_generator():
+    """Where the solve fails or gives no descent direction, the step is down the gradient: a double well with its exact
+    (indefinite) Hessian, and a loss whose curvature is negative everywhere, which ends after ``max_rejections`` short
+    gradient steps in a row."""
+
+    def well(x):
+        x0, x1 = x[:, 0], x[:, 1]
+        g = torch.stack([x0, -x1 + x1**3], dim=-1)
+        H = torch.diag_embed(torch.stack([torch.ones_like(x0), -1.0 + 3.0 * x1**2], dim=-1))
+        return 0.5 * x0**2 - 0.5 * x1**2 + 0.25 * x1**4, g, H
+
+    def slope(x):
+        return 1e-6 * x.sum(-1), torch.full_like(x, 1e-6), -torch.eye(2, dtype=x.dtype).expand(len(x), 2, 2)
+
+    def singular(x):
+        return x.sum(-1), torch.ones_like(x), torch.zeros(len(x), 2, 2, dtype=x.dtype)
+
+    gen = torch.Generator().manual_seed(3)
+    x0 = torch.randn(32, 2, generator=gen, dtype=torch.float64) * torch.tensor([1.0, 0.1], dtype=torch.float64)
+    messages = {}
+    for system in (well, slope, singular):
+        options = {"method": "gn", "max_iter": 30, "max_rejections": 5}
+        a = piazzi.least_squares_system_batched(system, x0, vectorised=False, **options)
+        b = piazzi.least_squares_system_batched(system, x0, vectorised=True, **options)
+        same_runs(a, b)
+        messages[system] = set(b.message)
+    assert "step below step_tol" in messages[well]
+    assert messages[slope] == {"no descent direction from the curvature model"}
+    assert messages[singular] == {"max_iter reached"}
+
+
+def test_gauss_newton_checks_the_system_at_a_value_only_trial_of_a_non_monotone_search():
+    """A value_fun lower than the system's loss: the accepted trial's system loss fails the non-monotone test, and the
+    run ends there, in the phases as in the generators (a monotone search goes on)."""
+    x0, args = far_exponential_batch(torch.float64)
+
+    def value_fun(x, t, y):
+        return 0.01 * exponential_value(x, t, y)
+
+    for line_search, disagrees in (("gll", True), ("armijo", False)):
+        options = {"args": args, "value_fun": value_fun, "method": "gn", "line_search": line_search, "max_step": 1e3}
+        a = piazzi.least_squares_system_batched(exponential_system, x0, vectorised=False, **options)
+        b = piazzi.least_squares_system_batched(exponential_system, x0, vectorised=True, **options)
+        same_runs(a, b)
+        assert ("value_fun disagrees with objective at accepted trial" in b.message) == disagrees
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("loss", ["soft_l1", "cauchy"])
+def test_robust_losses_take_the_paths_of_the_generators(method, loss):
+    x0, args = exponential_batch(32, noise=0.05)
+    options = {"args": args, "jac": exponential_jac, "method": method, "loss": loss, "f_scale": 0.05}
+    a = piazzi.least_squares_batched(exponential, x0, vectorised=False, **options)
+    b = piazzi.least_squares_batched(exponential, x0, vectorised=True, **options)
+    same_runs(a, b)
+    assert b.converged.all()

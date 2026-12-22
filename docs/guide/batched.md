@@ -58,11 +58,13 @@ Each problem's solver state is kept on `state_device`, the CPU by default, in th
 
 The per-problem decisions read each problem's small tensors one at a time, which on an accelerator waits for the device at every read. `state_device` keeps the state elsewhere than the device of `x0`, where the user's function runs, as `solve_device` does for the normal equations; it must support the dtype of `x0` (MPS has no float64). On the exponential fits below on MPS in float32, keeping the state on MPS rather than the CPU made `lm` 7.6 to 10 times slower (512 and 2,048 problems) and `trf` 6.1 to 7.6 times slower, so the CPU is the default; a device whose small reads cost less, or problems with a larger state, may balance differently.
 
-### Vectorised phases of Levenberg-Marquardt and dog-leg
+### Vectorised phases of Levenberg-Marquardt, Gauss-Newton and dog-leg
 
-For `method="lm"` and `method="dogleg"`, the trust-region methods, the per-problem Python work can go too. With `vectorised=True`, or by default (`"auto"`) from 16 problems, the problems that are at the same stage advance together in tensor operations on one entry per problem: the linear solves in one batched LU, the trial points, the acceptance test, the damping or radius update and the stopping tests. These are the rules of a single run, written once for numbers and for tensors, not a second solver: the trust-region loop once for both methods, and each method's own step and update. Dog-leg solves once per new point (its Gauss-Newton step, with the ridge raised where the solve gives no descent step) and, after a rejection, cuts the same path through the Cauchy and Gauss-Newton points at the smaller radius, for every problem at once. The phases leave the rare rules to the generators: a failed solve, a Marquardt damping beyond the largest number of the solve dtype (which the generator rescales), a step that does not move `x` or repeats the last rejected point, and, for `lm`, the evidence at a minimiser that needs a Gauss-Newton step of its own and the noise-floor verdicts (dog-leg's need no solve, and the phases reach them themselves). A problem that meets one of them is handed to its generator, which resumes at the start of that iteration with the evaluations that the phases made, so nothing is evaluated twice, and runs the problem to its end. On the tests' batches of 64 fits, in float32 and float64, with and without a `value_fun`, every problem takes its generator's path bit for bit, hand-offs included.
+For `method="lm"`, `method="gn"` and `method="dogleg"`, the per-problem Python work can go too. With `vectorised=True`, or by default (`"auto"`) from 16 problems, the problems that are at the same stage advance together in tensor operations on one entry per problem: the linear solves in one batched LU, the trial points, the acceptance test, the damping or radius update and the stopping tests. These are the rules of a single run, written once for numbers and for tensors, not a second solver: the trust-region loop once for `lm` and `dogleg`, each with its own step and update, and Gauss-Newton's line-search loop. Dog-leg solves once per new point (its Gauss-Newton step, with the ridge raised where the solve gives no descent step) and, after a rejection, cuts the same path through the Cauchy and Gauss-Newton points at the smaller radius, for every problem at once. Gauss-Newton's problems search together: those whose full step fails the Armijo test (or the non-monotone one, `line_search="gll"` or `"zh_average"`) halve it and are evaluated again in one call, while the others move on to their next step.
 
-The phases cover `lm` and traditional `dogleg` in the ellipsoid (not `dogleg_type="subspace"` or `region="box"`), without bounds, `callback`, `verbose` or `has_aux`, with a manifold and an `x_scale` shared by all problems, the default dense linear solver and the state on the CPU. Any other run uses the generators, and `vectorised=True` then raises a {class}`ValueError` that says why. `vectorised=False` always uses the generators. Below about 16 problems, the fixed cost of a round's tensor operations outweighs the per-problem work that they save.
+The phases of `lm` and `dogleg` leave the rare rules to the generators: a failed solve, a Marquardt damping beyond the largest number of the solve dtype (which the generator rescales), a step that does not move `x` or repeats the last rejected point, and, for `lm`, the evidence at a minimiser that needs a Gauss-Newton step of its own and the noise-floor verdicts (dog-leg's need no solve, and the phases reach them themselves). A problem that meets one of them is handed to its generator, which resumes at the start of that iteration with the evaluations that the phases made, so nothing is evaluated twice, and runs the problem to its end. Gauss-Newton's phases implement every rule of the runs that they cover, the steepest-descent fallback, a failed search and the noise-floor stops included, and hand nothing off. On the tests' batches of 64 fits, in float32 and float64, with and without a `value_fun`, every problem takes its generator's path bit for bit, hand-offs included.
+
+The phases cover `lm`, `gn` and traditional `dogleg` in the ellipsoid (not `dogleg_type="subspace"` or `region="box"`), without bounds, `callback`, `verbose` or `has_aux`, with a manifold and an `x_scale` shared by all problems, the default dense linear solver and the state on the CPU. Any other run uses the generators, and `vectorised=True` then raises a {class}`ValueError` that says why. `vectorised=False` always uses the generators. Below about 16 problems, the fixed cost of a round's tensor operations outweighs the per-problem work that they save.
 
 ### Vectorised phases of L-BFGS, BFGS and HZCG
 
@@ -126,7 +128,30 @@ The phases of `dogleg` on the same fits, measured in another session, with `lm`'
 | `lm` | CPU, float64 | analytic | 2,048 | 776 | 20.8 | 37.2 |
 | `lm` | MPS, float32 | analytic | 2,048 | 904 | 257 | 3.5 |
 
-On the float32 registrations, the phases take 0.41 to 0.51 s per 1,000 problems on the CPU and on MPS, against 1.27 to 1.39 s for the generators (2.6 to 3.1 times faster, with no problem off its minimiser either way): there the autodiff evaluations on SE(3) are most of the time.
+The phases of Gauss-Newton on the same fits, with `lm`'s measured alongside, on another machine (one thread of a cloud Intel Xeon at 2.8 GHz, several times slower than the M2 Pro and noisier: medians of 11 runs up to 32 problems and of three from 512, after a warm-up). Compare the two methods with each other here, not with the tables above:
+
+| Method | Device, dtype | Jacobian | Problems | Generators (ms) | Phases (ms) | Speed-up |
+|---|---|---|---:|---:|---:|---:|
+| `gn` | CPU, float64 | analytic | 1 | 4.7 | 15.4 | 0.3 |
+| `gn` | CPU, float64 | analytic | 8 | 22.0 | 24.0 | 0.9 |
+| `gn` | CPU, float64 | analytic | 12 | 37.7 | 28.9 | 1.3 |
+| `gn` | CPU, float64 | analytic | 16 | 47.2 | 13.7 | 3.4 |
+| `gn` | CPU, float64 | analytic | 32 | 78.7 | 18.5 | 4.3 |
+| `gn` | CPU, float64 | analytic | 512 | 1,574 | 37.9 | 41.5 |
+| `gn` | CPU, float64 | analytic | 2,048 | 5,519 | 56.8 | 97.1 |
+| `gn` | CPU, float64 | autodiff | 16 | 52.1 | 28.4 | 1.8 |
+| `gn` | CPU, float64 | autodiff | 2,048 | 5,185 | 81.9 | 63.3 |
+| `gn` | CPU, float32 | analytic | 8 | 19.5 | 19.2 | 1.0 |
+| `gn` | CPU, float32 | analytic | 16 | 43.6 | 39.0 | 1.1 |
+| `gn` | CPU, float32 | analytic | 32 | 74.5 | 26.1 | 2.9 |
+| `gn` | CPU, float32 | analytic | 2,048 | 5,525 | 151 | 36.6 |
+| `lm` | CPU, float64 | analytic | 16 | 45.2 | 15.8 | 2.9 |
+| `lm` | CPU, float64 | analytic | 2,048 | 6,155 | 68.6 | 89.8 |
+| `lm` | CPU, float32 | analytic | 2,048 | 7,075 | 1,154 | 6.1 |
+
+The two break even at 8 to 16 problems, as `lm` does. In float32, where these fits end at the noise floor of the loss, Gauss-Newton gains more than `lm`: its phases weigh that evidence themselves, where `lm`'s hand those problems to their generators. On 250 of the float32 registrations on SE(3) (autodiff, `max_step=100`), `gn` takes 2.6 to 2.9 s in the generators and 0.51 to 0.65 s in the phases on that machine, 4.5 to 5.2 times faster over the four orders, with no problem off its minimiser either way.
+
+On the float32 registrations, `lm`'s phases take 0.41 to 0.51 s per 1,000 problems on the CPU and on MPS, against 1.27 to 1.39 s for the generators (2.6 to 3.1 times faster, with no problem off its minimiser either way): there the autodiff evaluations on SE(3) are most of the time.
 
 ### Scalar objectives
 
