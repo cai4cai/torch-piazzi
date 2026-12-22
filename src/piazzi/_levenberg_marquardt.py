@@ -374,9 +374,8 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
         else:
             damp = lam.expand_as(g)
         d, info = torch.linalg.solve_ex(H + torch.diag_embed(damp), -g)
-        d_max = d.abs().amax(-1)
-        d = d * torch.clamp(self.max_step / torch.clamp(d_max, min=1e-12), max=1.0)[:, None]
-        solved = ((info == 0) & torch.isfinite(d_max)).cpu()
+        d, d_max = self._capped(d, self.max_step)
+        solved = (info == 0).cpu() & torch.isfinite(d_max)
         rows.put(lm.damp, damp)
         self._hand_off(rows.where(~solved), step_known=False)  # the generator raises the damping and its floor
         return rows.where(solved), d[solved.to(d.device)]
@@ -384,7 +383,7 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
     def _accepted(self, rows):
         lm = self.state
         lightly = (rows.take(lm.damp) <= 1e-3 * rows.take(self.point.H).diagonal(dim1=-2, dim2=-1).abs()).all(-1).cpu()
-        x_new = rows.take(self.trial.x)
+        x_new = rows.take(self.trial_x)
         short = self._step_small(rows.take(self.point.x), rows.take(self.trial.step_max), x_new)
         gn_check = short & ~lightly  # the Gauss-Newton step must judge the distance: the generator's rule
         self._hand_off(rows.where(gn_check), step_known=True)
@@ -403,7 +402,7 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
         lm = self.state
         first = rows.take(self.rejected.rejections) == 0
         pred_first = torch.where(first, rows.take(self.trial.pred), rows.take(lm.pred_first))
-        first_x = torch.where(first[:, None], rows.take(self.trial.x), rows.take(lm.first_x))
+        first_x = torch.where(first[:, None], rows.take(self.trial_x), rows.take(lm.first_x))
         has_first = first | rows.take(lm.has_first)
         f_val, finite = rows.take(self.point.f_val), torch.isfinite(fn)
         noise = rounding_noise(f_val, self.loss_dtype)
@@ -440,5 +439,5 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
             pred_first=float(lm.pred_first[i]) if has_first else math.inf,
             first_x=lm.first_x[i].clone() if has_first else None,
             step=self.trial.d[i].clone() if step_known else None,
-            point=self.trial.x[i].clone() if step_known else None,
+            point=self.trial_x[i].clone() if step_known else None,
         )

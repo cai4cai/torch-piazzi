@@ -24,6 +24,7 @@ import piazzi
 import piazzi._batched as batched
 import piazzi._dogleg as dl
 import piazzi._levenberg_marquardt as lm
+import piazzi._system_phases
 import piazzi._trust_region_phases
 
 # The settings each comparison runs. For lm: the defaults, Marquardt damping, a far damping and none, and xtol in place
@@ -109,7 +110,7 @@ def test_dogleg_ends_on_the_evidence_at_a_minimiser_in_the_phases(monkeypatch):
     same_runs(a, b)
     verdicts = set(dl.REJECTION_VERDICTS.values())
     assert sum(message in verdicts for message in b.message) > len(stages)
-    assert set(stages) <= {piazzi._trust_region_phases._STEP}
+    assert set(stages) <= {piazzi._system_phases.STEP}
 
 
 def test_a_failed_solve_is_handed_off(hand_offs):
