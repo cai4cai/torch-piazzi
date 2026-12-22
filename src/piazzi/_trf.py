@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 
 from ._arguments import check_choice, check_tolerances
-from ._bounds import in_box, make_strictly_feasible, parse_strict_bounds, step_to_bound
+from ._bounds import first_bound, in_box, make_strictly_feasible, parse_strict_bounds
 from ._evaluation import SystemEvaluator
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._manifolds import Manifold
@@ -30,15 +32,30 @@ from ._requests import Requests, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, is_sparse
 from ._stopping import (
+    accept_trial,
     below_noise,
     function_change_small,
     gradient_verdict,
     rounding_noise,
     start_verdict,
     step_small,
+    trial_small,
     unmoved,
 )
-from ._tensors import LINALG_ERROR, check_x0, num, retract, transfer, underflow_safe_norm
+from ._tensors import (
+    LINALG_ERROR,
+    check_x0,
+    flag,
+    lane,
+    max_lane,
+    num,
+    nums,
+    per_row,
+    retract,
+    safe_norm,
+    transfer,
+    underflow_safe_norm,
+)
 from ._trust_region import Subspace
 
 __all__ = ["trf"]
@@ -60,19 +77,53 @@ def _cl_scaling(x, g, lb, ub):
     return v, dv
 
 
-def _intersect_trust_region(x, s, radius):
-    """The negative and positive ``t`` with ``|x + t s| = radius`` for ``x`` inside the ball."""
-    a = torch.dot(s, s).item()
-    b = torch.dot(x, s).item()
-    c = torch.dot(x, x).item() - radius**2
-    d = math.sqrt(max(b * b - a * c, 0.0))
-    q = -(b + math.copysign(d, b))
-    t1, t2 = q / a, (c / q if q != 0 else 0.0)
-    return (t1, t2) if t1 < t2 else (t2, t1)
+def _inner(a, b):
+    """``a^T b`` of two vectors, or of each row of a batch.
+
+    A single run keeps ``torch.dot``, and ``V @ v`` in :func:`_times`, whose kernels no batched operator reproduces: a
+    batch may round differently in the last bits.
+    """
+    return torch.dot(a, b) if a.dim() == 1 else (a * b).sum(-1)
 
 
-def _minimize_quadratic_1d(a, b, lo, hi, c=0.0):
-    """Minimum ``(t, value)`` of ``a t^2 + b t + c`` on ``[lo, hi]``."""
+def _times(M, v):
+    """``M v`` of a matrix and a vector, or of each row of a batch (see :func:`_inner`)."""
+    return M @ v if v.dim() == 1 else (M @ v[..., None])[..., 0]
+
+
+def _by_row(rule, *columns):
+    """``rule``, a function of numbers, for each problem: ``columns`` are float64 tensors with one entry per problem.
+
+    Returns its results as columns too (zero-dimensional in a single run). The searches along the reflected and Cauchy
+    steps are such rules: only the problems whose step leaves the box need them, and on tensors their many branches
+    would slow a single run down.
+    """
+    values = [c.tolist() for c in columns]
+    single = columns[0].dim() == 0
+    out = rule(*values) if single else [rule(*row) for row in zip(*values, strict=True)]
+    return torch.tensor(out, dtype=torch.float64, device="cpu").unbind(-1)
+
+
+def _reflected_range(p_stride, to_bound, ss, ps, pp, radius, theta):
+    """The stretch ``(lo, hi)`` of the reflected step ``s`` from the step ``p`` cut at a bound; ``lo > hi`` for none.
+
+    It goes up to the next bound (at ``to_bound``) or to the trust-region boundary, the positive ``t`` with
+    ``|p + t s| = radius`` for ``p`` inside the ball: ``ss``, ``ps`` and ``pp`` are the products of ``s`` and ``p``.
+    """
+    c = pp - radius**2
+    d = math.sqrt(max(ps * ps - ss * c, 0.0))
+    q = -(ps + math.copysign(d, ps))
+    to_tr = max(q / ss, c / q if q != 0 else 0.0)
+    stride = min(to_bound, to_tr)
+    if not stride > 0:
+        return 0.0, -1.0
+    return (1 - theta) * p_stride / stride, theta * to_bound if stride == to_bound else to_tr
+
+
+def _minimize_quadratic_1d(a, b, c, lo, hi):
+    """Minimum ``(t, value)`` of ``a t^2 + b t + c`` on ``[lo, hi]``, on numbers; ``(0, inf)`` if ``lo > hi``."""
+    if not lo <= hi:
+        return 0.0, math.inf
     candidates = [lo, hi]
     if a != 0:
         extremum = -0.5 * b / a
@@ -83,81 +134,222 @@ def _minimize_quadratic_1d(a, b, lo, hi, c=0.0):
     return candidates[i], values[i]
 
 
-def _scale_inverse(mc, damping, previous=None):
+def _minimize_cauchy(a, b, c, norm, to_bound, radius, theta):
+    """The length along the scaled steepest descent, of 2-norm ``norm``, that minimises the model, and its value."""
+    to_tr = radius / norm
+    return _minimize_quadratic_1d(a, b, c, 0.0, theta * to_bound if to_bound < to_tr else to_tr)
+
+
+def _best(p_value, r_value, ag_value):
+    """Which step has the lowest value: 0 for ``p``, 1 for the reflected one, 2 for the Cauchy one, also on ties."""
+    if p_value < r_value and p_value < ag_value:
+        return (0,)
+    return (1,) if r_value < p_value and r_value < ag_value else (2,)
+
+
+def _scale_inverse(g, diag, previous=None):
     """Inverse variable scale: 1, or with Marquardt damping the column norms ``sqrt(diag H)`` (the largest seen).
 
-    The diagonal is the one ``mc`` caches, and is only read with Marquardt damping.
+    ``diag`` is the diagonal of ``H``, or ``None`` with identity damping.
     """
-    if damping == "identity":
-        return torch.ones_like(mc.g)
-    norms = mc.diag().clamp(min=0).sqrt()
-    norms[norms == 0] = 1.0
+    if diag is None:
+        return torch.ones_like(g)
+    norms = diag.clamp(min=0).sqrt()
+    norms = torch.where(norms == 0, 1.0, norms)
     return norms if previous is None else torch.maximum(previous, norms)
 
 
-def _default_radius(x, mc, lb, ub, damping):
-    """SciPy's initial radius: the norm of ``x`` in the scaled variables, or 1 if that is 0."""
-    v, dv = _cl_scaling(x, mc.g, lb, ub)
-    scale_inv = _scale_inverse(mc, damping)
-    v[dv != 0] *= scale_inv[dv != 0]
-    return (x * scale_inv / v.sqrt()).norm().item() or 1.0
+def _default_radius(x, g, lb, ub, scale_inv):
+    """SciPy's initial radius: the norm of ``x`` in the scaled variables, or 1 if that is 0. Of one point or per row."""
+    v, dv = _cl_scaling(x, g, lb, ub)
+    v = torch.where(dv != 0, v * scale_inv, v)
+    norm = lane((x * scale_inv / v.sqrt()).norm(dim=-1))
+    return torch.where(norm == 0, 1.0, norm)
 
 
-def _solve_more(lam, V, gt, radius, alpha0, rtol=0.01, max_iter=10):
-    """More's trust-region solve in the eigenbasis of ``B_h`` (SciPy's ``solve_lsq_trust_region``).
+@dataclass
+class _Scaled:
+    """The model at a point in the scaled ("hat") variables, ``p = d p_h``, or at one point per row.
 
-    ``lam`` are the (non-negative) eigenvalues, ``V`` the eigenvectors and ``gt = V^T g_h``. Returns
-    ``(p_h, alpha)`` with ``(B_h + alpha I) p_h = -g_h`` and ``|p_h| = radius`` (or the Newton step, ``alpha = 0``).
-    When the scaling is so extreme that the root finding under- or overflows (bounds near the largest float),
-    it returns the steepest-descent step to the trust-region boundary and ``alpha = None``.
+    ``product`` gives ``H v``; ``g_h = d g`` and ``B_h = d H d + diag(diag_h)``. Its numbers are float64 tensors on the
+    CPU (:func:`piazzi._tensors.lane`), with one entry per problem: zero-dimensional in a single run.
     """
-    eps = torch.finfo(lam.dtype).eps
-    full_rank = lam[-1].item() > 0 and lam[0].item() > eps * lam.numel() * lam[-1].item()  # ascending order
 
-    def phi_and_derivative(alpha):
-        denom = lam + alpha
-        p_norm = (gt / denom).norm().item()
-        slope = ((gt**2) / denom**3).sum().item()
+    d: torch.Tensor
+    g_h: torch.Tensor
+    diag_h: torch.Tensor
+    product: Callable
+
+    def bh(self, p):
+        return self.d * self.product(self.d * p) + self.diag_h * p
+
+    def value(self, p):
+        """The change of the loss that the model predicts for ``p``."""
+        return lane(_inner(self.g_h, p) + 0.5 * _inner(p, self.bh(p)))
+
+    def along(self, s, s0=None):
+        """``(a, b, c)`` of the model along ``s0 + t s``: ``a t^2 + b t + c``."""
+        bs = self.bh(s)
+        a, b = 0.5 * lane(_inner(s, bs)), lane(_inner(self.g_h, s))
+        if s0 is None:
+            return a, b, torch.zeros_like(a)
+        bs0 = self.bh(s0)
+        return a, b + lane(_inner(s0, bs)), 0.5 * lane(_inner(s0, bs0)) + lane(_inner(self.g_h, s0))
+
+
+def _scale_model(x, g, lb, ub, scale_inv, bounded):
+    """The scaling of the model at ``x``: ``(g_norm, d, diag_h, g_h)``, of one point or of one per row.
+
+    ``g_norm`` is the max-norm of the scaled gradient ``v * g``, the optimality measure.
+    """
+    scale = 1.0 / scale_inv
+    if not bounded:  # v = 1 and dv = 0 (see _cl_scaling)
+        return max_lane(g), scale, torch.zeros_like(g), scale * g
+    v, dv = _cl_scaling(x, g, lb, ub)
+    d = torch.where(dv != 0, v * scale_inv, v).sqrt() * scale
+    return max_lane(g * v), d, g * dv * scale, d * g
+
+
+def _eigenbasis(H, d, diag_h, g_h):
+    """The eigendecomposition of ``B_h``: ``(lam, V, V^T g_h, full_rank)``, with ``lam`` ascending and clamped at 0."""
+    B = d[..., :, None] * H * d[..., None, :]
+    B.diagonal(dim1=-2, dim2=-1).add_(diag_h)
+    lam, V = torch.linalg.eigh((B + B.mT) / 2)
+    lam = lam.clamp(min=0)
+    top = lam[..., -1]
+    full_rank = (top > 0) & (lam[..., 0] > torch.finfo(lam.dtype).eps * lam.shape[-1] * top)
+    return lam, V, _times(V.mT, g_h), full_rank.cpu()
+
+
+def _constrained_step(model, x, lb, ub, p, p_h, radius, theta):
+    """The best of the trust-region step ``p`` (``p_h`` scaled), which leaves the box, and its two alternatives.
+
+    These are ``p`` cut at the first bound that it meets, that step reflected there, and the Cauchy step, each kept
+    strictly inside the box by ``theta``. Returns ``(step, step_h, predicted decrease)``, for one point or one per row.
+    """
+    p_stride, faces = first_bound(x, p, lb, ub)
+    r_h = torch.where(faces & (p != 0), -p_h, p_h)
+    r = model.d * r_h
+    p, p_h = p * p_stride[..., None], p_h * p_stride[..., None]  # restrict the step so that it hits the bound
+    to_bound = lane(first_bound(x + p, r, lb, ub)[0])
+    products = (lane(_inner(r_h, r_h)), lane(_inner(p_h, r_h)), lane(_inner(p_h, p_h)))
+    lo, hi = _by_row(_reflected_range, lane(p_stride), to_bound, *products, radius, theta)
+    if bool((lo <= hi).any()):  # the reflected step is available
+        t, r_value = _by_row(_minimize_quadratic_1d, *model.along(r_h, p_h), lo, hi)
+        r_h = r_h * per_row(t, r_h) + p_h
+        r = r_h * model.d
+    else:
+        r_value = torch.full_like(lo, math.inf)
+    p, p_h = p * per_row(theta, p), p_h * per_row(theta, p_h)  # make p strictly interior
+    p_value = model.value(p_h)
+    ag_h = -model.g_h
+    ag = model.d * ag_h
+    to_bound = lane(first_bound(x, ag, lb, ub)[0])
+    t, ag_value = _by_row(_minimize_cauchy, *model.along(ag_h), lane(safe_norm(ag_h)), to_bound, radius, theta)
+    ag_h, ag = ag_h * per_row(t, ag_h), ag * per_row(t, ag)
+    (best,) = _by_row(_best, p_value, r_value, ag_value)
+    if best.dim() == 0:
+        k = int(best)
+        return (p, r, ag)[k], (p_h, r_h, ag_h)[k], -(p_value, r_value, ag_value)[k]
+    rows, k = torch.arange(len(best)), best.long()
+    on, k_on = rows.to(p.device), k.to(p.device)
+    steps, steps_h = torch.stack([p, r, ag]), torch.stack([p_h, r_h, ag_h])
+    return steps[k_on, on], steps_h[k_on, on], -torch.stack([p_value, r_value, ag_value])[k, rows]
+
+
+def _more_root(full_rank, gt_norm, radius, alpha0, rtol=0.01, max_iter=10):
+    """The ``alpha`` that puts the step on the trust-region boundary (SciPy's ``solve_lsq_trust_region``), on numbers.
+
+    A generator of questions: it yields an ``alpha`` and receives ``(|p|, sum(gt^2 / (lam + alpha)^3))``, with
+    ``p = -gt / (lam + alpha)`` in the eigenbasis. A single run answers one search at a time (:func:`_solve_more`), the
+    vectorised phases those of all their problems at once. Raises :class:`ArithmeticError` when the scaling is so
+    extreme that the root finding under- or overflows.
+    """
+
+    def phi_and_derivative(p_norm, slope):
         if not (p_norm > 0 and slope > 0 and math.isfinite(p_norm) and math.isfinite(slope)):
             raise ArithmeticError  # an under- or overflow
         return p_norm - radius, -slope / p_norm
 
-    def iterate():
-        if full_rank:
-            p = -V @ (gt / lam)
-            if underflow_safe_norm(p) <= radius:
-                return p, 0.0
-        alpha_upper = underflow_safe_norm(gt) / radius
-        if full_rank:
-            phi, phi_prime = phi_and_derivative(0.0)
-            alpha_lower = -phi / phi_prime
-        else:
-            alpha_lower = 0.0
-        if alpha0 is None or (not full_rank and alpha0 == 0):
+    alpha_upper = gt_norm / radius
+    if full_rank:
+        phi, phi_prime = phi_and_derivative(*(yield 0.0))
+        alpha_lower = -phi / phi_prime
+    else:
+        alpha_lower = 0.0
+    if alpha0 is None or (not full_rank and alpha0 == 0):
+        alpha = max(0.001 * alpha_upper, (alpha_lower * alpha_upper) ** 0.5)
+    else:
+        alpha = alpha0
+    for _ in range(max_iter):
+        if alpha < alpha_lower or alpha > alpha_upper:
             alpha = max(0.001 * alpha_upper, (alpha_lower * alpha_upper) ** 0.5)
-        else:
-            alpha = alpha0
-        for _ in range(max_iter):
-            if alpha < alpha_lower or alpha > alpha_upper:
-                alpha = max(0.001 * alpha_upper, (alpha_lower * alpha_upper) ** 0.5)
-            phi, phi_prime = phi_and_derivative(alpha)
-            if phi < 0:
-                alpha_upper = alpha
-            ratio = phi / phi_prime
-            alpha_lower = max(alpha_lower, alpha - ratio)
-            alpha -= (phi + radius) * ratio / radius
-            if abs(phi) < rtol * radius:
+        phi, phi_prime = phi_and_derivative(*(yield alpha))
+        if phi < 0:
+            alpha_upper = alpha
+        ratio = phi / phi_prime
+        alpha_lower = max(alpha_lower, alpha - ratio)
+        alpha -= (phi + radius) * ratio / radius
+        if abs(phi) < rtol * radius:
+            break
+    return alpha
+
+
+def _solve_more(lam, V, gt, full_rank, radius, alpha0):
+    """More's trust-region solve in the eigenbasis of ``B_h``, where the Newton step does not fit in the region.
+
+    ``lam`` are the (non-negative) eigenvalues, ``V`` the eigenvectors and ``gt = V^T g_h``. Returns ``(p_h, alpha)``
+    with ``(B_h + alpha I) p_h = -g_h`` and ``|p_h| = radius``. When the root finding under- or overflows (bounds near
+    the largest float), it returns the steepest-descent step to the trust-region boundary and ``alpha = None``.
+    """
+    gt_norm = underflow_safe_norm(gt)
+    try:
+        search = _more_root(full_rank, gt_norm, radius, alpha0)
+        alpha = next(search)
+        while True:
+            denom = lam + alpha
+            try:
+                alpha = search.send(((gt / denom).norm().item(), ((gt**2) / denom**3).sum().item()))
+            except StopIteration as found:
+                alpha = found.value
                 break
         p = -V @ (gt / (lam + alpha))
         p_norm = underflow_safe_norm(p)
         if not (p_norm > 0 and math.isfinite(p_norm)):
             raise ArithmeticError
         return p * (radius / p_norm), alpha
-
-    try:
-        return iterate()
     except ArithmeticError:
-        return -V @ (gt / underflow_safe_norm(gt)) * radius, None
+        return -V @ (gt / gt_norm) * radius, None
+
+
+def confirmed(fn: Any, f_val: Any, noise: Any) -> Any:
+    """Whether the system's loss ``fn`` at a trial accepted on ``value_fun``'s is no measurable rise either."""
+    return torch.isfinite(fn) & (fn <= f_val + noise)
+
+
+def radius_after_trial(fn: Any, f_val: Any, pred: Any, step_norm: Any, radius: Any) -> Any:
+    """SciPy's radius rule, after a trial of loss ``fn`` that the model predicted to decrease ``f_val`` by ``pred``.
+
+    A quarter of the step (``step_norm``, in the scaled variables) after a non-finite loss or a gain ratio below 0.25;
+    twice the radius after one above 0.75 for a step that reached the boundary. Tensors of shape ``(B,)``.
+    """
+    actual = f_val - fn
+    ratio = torch.where(pred > 0, actual / pred, torch.where((pred == 0) & (actual == 0), 1.0, 0.0))
+    shrink = ~torch.isfinite(fn) | (ratio < 0.25)
+    grow = (ratio > 0.75) & (step_norm > 0.95 * radius)
+    return torch.where(shrink, 0.25 * step_norm, torch.where(grow, 2.0 * radius, radius))
+
+
+def trial_stalled(fn: Any, pred: Any, noise: Any, radius: Any, radius0: Any) -> Any:
+    """Whether a small trial shows that no step at its scale can improve the loss, as at a singular minimiser.
+
+    A small trial is a step below ``step_tol`` without a measurable rise (:func:`piazzi._stopping.trial_small`); it does
+    when its loss is finite and its predicted decrease ``pred`` is below the rounding ``noise`` (there the Gauss-Newton
+    step is no distance estimate and the radius collapses). Only a ``radius`` that has shrunk below its initial value
+    ``radius0`` counts as collapsed: an ``x0`` on a bound starts with a radius of about 1e-10, whose tiny first steps
+    say nothing about the minimiser. Tensors of shape ``(B,)``.
+    """
+    return torch.isfinite(fn) & (pred <= noise) & (radius < radius0)
 
 
 @solver
@@ -354,6 +546,9 @@ def trf(
     def notify(it, f_start, accepted):
         return run.notify(it, x, f, f_start, aux, accepted)
 
+    def curvature(mc):  # the diagonal is the one mc caches, and is only read with Marquardt damping
+        return mc.diag() if damping == "marquardt" else None
+
     scale_inv_state: list[torch.Tensor | None] = [None]  # largest column norm seen so far (marquardt)
 
     class Model:
@@ -361,42 +556,32 @@ def trf(
 
         def __init__(self, mc, x_h, radius):
             Hc, gc = mc.H, mc.g
-            n = gc.numel()
             self.mc = mc
-            v, dv = _cl_scaling(x_h, gc, lb_h, ub_h)
-            self.g_norm = (gc * v).abs().max().item()
-            scale_inv = _scale_inverse(mc, damping, scale_inv_state[0])
+            scale_inv = _scale_inverse(gc, curvature(mc), scale_inv_state[0])
             scale_inv_state[0] = scale_inv
-            scale = 1.0 / scale_inv
-            v_s = v.clone()
-            v_s[dv != 0] *= scale_inv[dv != 0]
-            self.d = v_s.sqrt() * scale
-            self.diag_h = gc * dv * scale
-            self.g_h = self.d * gc
+            g_norm, self.d, diag_h, g_h = _scale_model(x_h, gc, lb_h, ub_h, scale_inv, bounds is not None)
+            self.g_norm = g_norm.item()
+            self.scaled = _Scaled(self.d, g_h, diag_h, mc.matvec)
             self.theta = max(THETA_MIN, 1.0 - self.g_norm)
             self.exact = tr_solver == "exact" or (tr_solver == "auto" and not is_sparse(Hc))
             self.alpha: float | None = None
-            self.gn_h = self.gn_pred = None
+            self.gn_h = None
+            self.gn_norm, self.gn_pred = math.inf, num(math.inf)  # of the Gauss-Newton step, where there is one
             self.distance = None  # the Gauss-Newton step in x coordinates, when it estimates the distance
             if self.exact:
-                B = self.d[:, None] * Hc * self.d[None, :]
-                B.diagonal().add_(self.diag_h)
-                lam, self.V = torch.linalg.eigh((B + B.T) / 2)
-                self.lam = lam.clamp(min=0)
-                self.gt = self.V.T @ self.g_h
-                eps = torch.finfo(lam.dtype).eps
-                if self.lam[-1] > 0 and self.lam[0] > eps * n * self.lam[-1]:
+                self.lam, self.V, self.gt, full_rank = _eigenbasis(Hc, self.d, diag_h, g_h)
+                if full_rank:
                     self.gn_h = -self.V @ (self.gt / self.lam)
                     self.distance = self.d * self.gn_h
             else:
-                bh_diag = self.d**2 * mc.diag() + self.diag_h
+                bh_diag = self.d**2 * mc.diag() + diag_h
                 unit = max(bh_diag.mean().item(), torch.finfo(gc.dtype).tiny)
                 reg = self._reg_term(radius)
                 # A singular H (and no regularisation) makes the linear solve fail, or return a step that is
                 # not a descent direction: retry with a ridge that grows from 1e-10 of the curvature.
                 for extra in (0.0, *(unit * 10.0**k for k in range(-10, 1, 2))):
                     try:
-                        gn = solve(mc, (self.diag_h + reg + extra) / self.d**2)
+                        gn = solve(mc, (diag_h + reg + extra) / self.d**2)
                     except LINALG_ERROR:
                         continue
                     if all_finite(gn) and torch.dot(gc, gn).item() < 0:
@@ -406,91 +591,47 @@ def trf(
                         break
                 self.subspace = None
             if self.gn_h is not None:
-                self.gn_pred = -self.value(self.gn_h)
-
-        def bh(self, p):
-            return self.d * self.mc.matvec(self.d * p) + self.diag_h * p
-
-        def value(self, p):
-            return (torch.dot(self.g_h, p) + 0.5 * torch.dot(p, self.bh(p))).item()
-
-        def quad_1d(self, s, s0=None):
-            """``(a, b, c)`` of the model along ``s0 + t s``."""
-            bs = self.bh(s)
-            a, b = 0.5 * torch.dot(s, bs).item(), torch.dot(self.g_h, s).item()
-            if s0 is None:
-                return a, b, 0.0
-            bs0 = self.bh(s0)
-            return a, b + torch.dot(s0, bs).item(), 0.5 * torch.dot(s0, bs0).item() + torch.dot(self.g_h, s0).item()
+                self.gn_norm = underflow_safe_norm(self.gn_h)
+                self.gn_pred = -self.scaled.value(self.gn_h)
 
         def _reg_term(self, radius):
-            ag_h = -self.g_h
-            g_h_norm = underflow_safe_norm(self.g_h)
+            ag_h = -self.scaled.g_h
+            g_h_norm = underflow_safe_norm(ag_h)
             if g_h_norm == 0:  # a scaled gradient of zero: the run stops before using the model
                 return 0.0
-            a, b, _ = self.quad_1d(ag_h)
-            to_tr = radius / g_h_norm
-            _, ag_value = _minimize_quadratic_1d(a, b, 0.0, to_tr)
-            return max(-ag_value / radius / radius, 0.0)  # not radius**2, which underflows to 0 below about 1e-162
+            a, b, c = (v.item() for v in self.scaled.along(ag_h))
+            _, ag_value = _minimize_quadratic_1d(a, b, c, 0.0, radius / g_h_norm)
+            return max(-ag_value / radius / radius, 0.0)  # not radius**2, which underflows below about 1e-162
 
         def tr_step(self, radius):
             """The trust-region step in the hat variables."""
-            if self.exact:
-                p_h, self.alpha = _solve_more(self.lam, self.V, self.gt, radius, self.alpha)
-                return p_h
-            if self.gn_h is None:  # no usable Gauss-Newton step: along the gradient to the boundary
-                return -(radius / underflow_safe_norm(self.g_h)) * self.g_h
-            if underflow_safe_norm(self.gn_h) <= radius:
+            if self.gn_h is not None and self.gn_norm <= radius:
+                self.alpha = 0.0
                 return self.gn_h
+            if self.exact:
+                p_h, self.alpha = _solve_more(self.lam, self.V, self.gt, self.gn_h is not None, radius, self.alpha)
+                return p_h
+            g_h = self.scaled.g_h
+            if self.gn_h is None:  # no usable Gauss-Newton step: along the gradient to the boundary
+                return -(radius / underflow_safe_norm(g_h)) * g_h
             if self.subspace is None:
-                self.subspace = Subspace(self.g_h, self.gn_h, self.bh)
-            p_h = self.subspace.step(self.g_h, radius)
-            return p_h if p_h is not None else -(radius / underflow_safe_norm(self.g_h)) * self.g_h
+                self.subspace = Subspace(g_h, self.gn_h, self.scaled.bh)
+            p_h = self.subspace.step(g_h, radius)
+            return p_h if p_h is not None else -(radius / underflow_safe_norm(g_h)) * g_h
 
         def select(self, x_h, radius):
-            """The best of the trust-region, reflected and Cauchy steps: ``(step, step_h, predicted decrease)``."""
+            """The best of the trust-region, reflected and Cauchy steps.
+
+            Returns ``(step, |step_h|, predicted decrease)``, ``step_h`` the step in the hat variables.
+            """
             p_h = self.tr_step(radius)
             p = self.d * p_h
-            if manifold is not None or in_box(x_h + p, lb_h, ub_h):
-                return p, p_h, -self.value(p_h)
-            theta, d = self.theta, self.d
-            p_stride, faces = step_to_bound(x_h, p, lb_h, ub_h)
-            hits = faces * torch.sign(p)
-            r_h = p_h.clone()
-            r_h[hits != 0] *= -1
-            r = d * r_h
-            p, p_h = p * p_stride, p_h * p_stride  # restrict the step so that it hits the bound
-            x_on_bound = x_h + p
-            _, to_tr = _intersect_trust_region(p_h, r_h, radius)
-            to_bound, _ = step_to_bound(x_on_bound, r, lb_h, ub_h)
-            r_stride = min(to_bound, to_tr)
-            if r_stride > 0:
-                r_stride_l = (1 - theta) * p_stride / r_stride
-                r_stride_u = theta * to_bound if r_stride == to_bound else to_tr
-            else:
-                r_stride_l, r_stride_u = 0.0, -1.0
-            if r_stride_l <= r_stride_u:  # the reflected step is available
-                a, b, c = self.quad_1d(r_h, s0=p_h)
-                r_stride, r_value = _minimize_quadratic_1d(a, b, r_stride_l, r_stride_u, c)
-                r_h = r_h * r_stride + p_h
-                r = r_h * d
-            else:
-                r_value = math.inf
-            p, p_h = p * theta, p_h * theta  # make p strictly interior
-            p_value = self.value(p_h)
-            ag_h = -self.g_h
-            ag = d * ag_h
-            to_tr = radius / underflow_safe_norm(ag_h)
-            to_bound, _ = step_to_bound(x_h, ag, lb_h, ub_h)
-            ag_stride = theta * to_bound if to_bound < to_tr else to_tr
-            a, b, _ = self.quad_1d(ag_h)
-            ag_stride, ag_value = _minimize_quadratic_1d(a, b, 0.0, ag_stride)
-            ag_h, ag = ag_h * ag_stride, ag * ag_stride
-            if p_value < r_value and p_value < ag_value:
-                return p, p_h, -p_value
-            if r_value < p_value and r_value < ag_value:
-                return r, r_h, -r_value
-            return ag, ag_h, -ag_value
+            if bounds is None or in_box(x_h + p, lb_h, ub_h):
+                if p_h is self.gn_h:
+                    return p, self.gn_norm, self.gn_pred.item()
+                return p, underflow_safe_norm(p_h), -self.scaled.value(p_h).item()
+            step, step_h, pred = _constrained_step(self.scaled, x_h, lb_h, ub_h, p, p_h, num(radius), num(self.theta))
+            return step, underflow_safe_norm(step_h), pred.item()
 
     f, aux, mc = yield from eval_sys(x)
     if (verdict := start_verdict(f, mc.g.numel())) is not None:
@@ -504,8 +645,9 @@ def trf(
         x_h = tangent_origin
         lb_h, ub_h = torch.full_like(x_h, -math.inf), torch.full_like(x_h, math.inf)
     lb_cpu, ub_cpu = lb.cpu(), ub.cpu()  # make_strictly_feasible works on the CPU, at every trial
-    radius = initial_radius if initial_radius is not None else _default_radius(x_h, mc, lb_h, ub_h, damping)
-    radius0 = radius
+    if initial_radius is None:
+        initial_radius = _default_radius(x_h, mc.g, lb_h, ub_h, _scale_inverse(mc.g, curvature(mc))).item()
+    radius = radius0 = initial_radius
     new_model, rejections = True, 0
     model: Model | None = None
     gn_unmoved: bool | None = None
@@ -523,8 +665,7 @@ def trf(
             if (message := gradient_verdict(model.g_norm, gtol)) is not None:
                 return result(it, True, message)
         assert model is not None
-        step, step_h, pred = model.select(x_h, radius)
-        step_h_norm = underflow_safe_norm(step_h)
+        step, step_h_norm, pred = model.select(x_h, radius)
         x_new = retract(manifold, x, transfer(step, x.device, x.dtype))
         if bounds is not None:
             x_new = make_strictly_feasible(x_new, lb_cpu, ub_cpu)
@@ -542,13 +683,13 @@ def trf(
         else:
             f_new, aux_new, mc_new = yield from eval_trial(x_new)
         fn = f_new.item()
-        finite = math.isfinite(fn)
-        short = step.abs().max().item() < step_tol
-        accept = (
-            moved
-            and not repeated
-            and finite
-            and (fn < f_val or (pred <= 0 and fn <= f_val) or (short and fn <= f_val + rounding_noise(f_val, f.dtype)))
+        noise = rounding_noise(f_val, f.dtype)
+        loss, current, predicted, step_max, step_norm, noise_, radius_, radius0_ = nums(
+            fn, f_val, pred, step.abs().max().item(), step_h_norm, noise, radius, radius0
+        )
+        small = trial_small(step_max, loss, current, noise_, step_tol)
+        accept = (moved and not repeated) and bool(
+            accept_trial(flag(True), loss, current, predicted, current - loss, small, 0.0)
         )
         if manifold is not None and accept and mc_new is None:
             # A value-only trial on a manifold is checked against the system's loss before it is accepted. The system
@@ -556,24 +697,14 @@ def trf(
             # and rejecting it would throw away the evaluation of the system.
             f_new, aux_new, mc_new = yield from eval_sys(x_new)
             fn = f_new.item()
-            finite = math.isfinite(fn)
-            accept = finite and fn <= f_val + rounding_noise(f_val, f.dtype)
-        actual = f_val - fn
-        ratio = actual / pred if pred > 0 else (1.0 if pred == actual == 0 else 0.0)
+            loss = num(fn)
+            accept = bool(confirmed(loss, current, noise_))
+            small = trial_small(step_max, loss, current, noise_, step_tol)
         radius_before = radius
-        small = short and fn <= f_val + rounding_noise(f_val, f.dtype)
-        # No measurable decrease from a trial step below step_tol: no step at that scale can improve the loss
-        # (a singular minimiser, where the Gauss-Newton step is no distance estimate and the radius collapses).
-        # Only a radius that has shrunk below its initial value counts as collapsed: an x0 on a bound starts
-        # with a radius of about 1e-10, whose tiny first steps say nothing about the minimiser.
-        stalled = small and finite and pred <= rounding_noise(f_val, f.dtype) and radius_before < radius0
+        stalled = bool(small) and bool(trial_stalled(loss, predicted, noise_, radius_, radius0_))
         if first_trial == "auto" and rejections == 0:
             full_first = accept
-        # SciPy's radius rule, on every trial.
-        if not finite or ratio < 0.25:
-            radius = 0.25 * step_h_norm
-        elif ratio > 0.75 and step_h_norm > 0.95 * radius:
-            radius *= 2.0
+        radius = radius_after_trial(loss, current, predicted, step_norm, radius_).item()
         if model.alpha is not None and radius_before > 0 and radius > 0:
             model.alpha *= radius_before / radius  # SciPy keeps the multiplier in step with the radius
         if accept:
@@ -583,7 +714,7 @@ def trf(
                 f_next = f_new.item()
             d_gn = model.distance
             converged = d_gn is not None and step_small(d_gn, x, manifold, step_tol, xtol)
-            ftol_hit = bool(function_change_small(ftol, num(f_val), num(fn)))
+            ftol_hit = bool(function_change_small(ftol, current, loss))
             x, f, aux, f_val = x_new, f_new, aux_new, f_next
             x_h = host(x) if tangent_origin is None else tangent_origin
             mc = mc_new
@@ -605,13 +736,13 @@ def trf(
             stop = notify(it, f_start, False)
             if stalled:
                 return result(it + 1, True, "predicted decrease below rounding noise")
-            if model.distance is not None and finite:
+            if model.distance is not None and math.isfinite(fn):
                 if gn_unmoved is None:
                     gn_x = retract(manifold, x, transfer(model.distance, x.device, x.dtype))
                     gn_unmoved = unmoved(manifold, x, gn_x)
                 if gn_unmoved:
                     return result(it + 1, True, "step below the resolution of x")
-                if model.gn_pred is not None and bool(below_noise(num(model.gn_pred), num(fn), num(f_val), f.dtype)):
+                if bool(below_noise(model.gn_pred, loss, current, f.dtype)):
                     return result(it + 1, True, "predicted decrease below rounding noise")
             if not radius > 0:
                 return result(it + 1, False, "trust region collapsed")

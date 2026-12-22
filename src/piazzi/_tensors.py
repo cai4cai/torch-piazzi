@@ -55,6 +55,8 @@ def transfer(t: torch.Tensor, device, dtype: torch.dtype) -> torch.Tensor:
 
 def lane(t: torch.Tensor) -> torch.Tensor:
     """``t`` on the CPU in float64, where the decisions of a batched run are made: cast on the CPU (MPS has none)."""
+    if t.dtype is torch.float64 and t.device.type == "cpu":  # the usual case, in every rule of a single run
+        return t
     return transfer(t, "cpu", torch.float64)
 
 
@@ -80,6 +82,13 @@ def flag(x: bool) -> torch.Tensor:
     return torch.tensor(bool(x), device="cpu")
 
 
+def safe_norm(v: torch.Tensor) -> torch.Tensor:
+    """The 2-norm of ``v`` over the last dimension, scaled by its largest entry (see :func:`underflow_safe_norm`)."""
+    top = v.abs().amax(-1)
+    # the quotient is NaN for the zero vector, which ``where`` replaces by its norm, 0
+    return torch.where(top == 0, top, top * (v / top[..., None]).norm(dim=-1))
+
+
 def underflow_safe_norm(v: torch.Tensor) -> float:
     """The 2-norm of ``v`` as a float, scaled by its largest entry so that squaring cannot underflow or overflow.
 
@@ -93,17 +102,16 @@ def underflow_safe_norm(v: torch.Tensor) -> float:
     Returns:
         float: ``v``'s 2-norm.
     """
-    top = v.abs().max()
-    # the quotient is NaN for the zero vector, which ``where`` replaces by its norm, 0
-    return torch.where(top == 0, top, top * (v / top).norm()).item()
+    return safe_norm(v).item()
 
 
 def per_row(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     """One number per row (decided on the CPU) as a column on the device and in the dtype of ``like``.
 
-    As a single run's float times a tensor: cast to the dtype of the tensor, then multiplied.
+    As a single run's float times a tensor: cast to the dtype of the tensor, then multiplied. A zero-dimensional number
+    for a vector ``(n,)`` becomes ``(1,)``.
     """
-    return transfer(values, like.device, like.dtype)[:, None]
+    return transfer(values, like.device, like.dtype)[..., None]
 
 
 def dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
