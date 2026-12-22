@@ -70,6 +70,11 @@ def num(x: float | int) -> torch.Tensor:
     return torch.tensor(x, dtype=torch.float64, device="cpu")
 
 
+def nums(*xs: float | int) -> tuple[torch.Tensor, ...]:
+    """Python numbers as zero-dimensional tensors, as :func:`num` one by one, with one allocation for all."""
+    return torch.tensor(xs, dtype=torch.float64, device="cpu").unbind()
+
+
 def flag(x: bool) -> torch.Tensor:
     """A Python bool as a zero-dimensional boolean tensor on the CPU: what a single run passes to a shared rule."""
     return torch.tensor(bool(x), device="cpu")

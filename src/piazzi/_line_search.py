@@ -282,15 +282,15 @@ def backtrack_steps(
     Returns:
         tuple: ``(t, f_t, ok)``, the last trial evaluated and whether it passed ``sufficient``.
     """
-    n = 0
-    while not sufficient(f_t, t) and n < max_backtracks:
+    n, ok = 0, sufficient(f_t, t)
+    while not ok and n < max_backtracks:
         t_next = next_step(t, f_t)
         f_next = yield t_next
         if f_next is None:
             break
         t, f_t = t_next, f_next
-        n += 1
-    return t, f_t, sufficient(f_t, t)
+        n, ok = n + 1, sufficient(f_t, t)
+    return t, f_t, ok
 
 
 def backtrack(
