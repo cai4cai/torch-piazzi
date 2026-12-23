@@ -90,7 +90,8 @@ def test_each_problem_ends_as_its_generator(options, dtype, bounded):
 
 
 def test_the_steps_that_leave_the_box_are_covered(monkeypatch):
-    """The bounded fits of these tests take all three candidates: the cut step, the reflected and the Cauchy step."""
+    """The bounded fits of these tests take all three candidates in the phases (whose runs alone are counted): the cut
+    step, the reflected and the Cauchy step."""
     import piazzi._trf as trf
 
     taken, original = collections.Counter(), trf._best
@@ -100,12 +101,17 @@ def test_the_steps_that_leave_the_box_are_covered(monkeypatch):
         taken[out[0]] += 1
         return out
 
-    monkeypatch.setattr(trf, "_best", best)
     for noise in (0.01, 0.3):
         x0, args = exponential_batch(64, noise=noise)
         lb, ub = box(x0)
         for start in (x0, far(x0)):
-            both(exponential_system, start.clamp(lb, ub), args=args, bounds=(lb, ub), initial_radius=10.0)
+            options = {"args": args, "bounds": (lb, ub), "initial_radius": 10.0}
+            both(exponential_system, start.clamp(lb, ub), **options)
+            with monkeypatch.context() as patch:
+                patch.setattr(trf, "_best", best)
+                piazzi.least_squares_system_batched(
+                    exponential_system, start.clamp(lb, ub), method="trf", vectorised=True, **options
+                )
     assert set(taken) == {0, 1, 2}
 
 
@@ -234,8 +240,16 @@ def test_a_value_only_trial_on_a_manifold_is_checked_by_the_system():
     x0, target = (4 * torch.randn(32, 2, generator=gen, dtype=D) for _ in range(2))
     options = {"manifold": piazzi.Euclidean(), "args": (target,), "value_fun": value_fun, "first_trial": "value"}
     res = both(system, x0, max_iter=60, **options)
-    rejected = res.n_system - 1 < res.n_fun
-    assert rejected.any() and (res.n_fun > 0).all()
+    # Every trial is value-only here, so each system after the first is at a trial that value_fun's loss accepted: those
+    # beyond the accepted iterations (which the callback of a run in the generators counts) are the system's rejections.
+    accepted = torch.zeros(32, dtype=torch.long)
+
+    def callback(info):
+        accepted[info.problem] += info.accepted
+
+    piazzi.least_squares_system_batched(system, x0, method="trf", max_iter=60, callback=callback, **options)
+    assert (res.n_system - 1 >= accepted).all() and (res.n_system - 1 > accepted).any()
+    assert (res.n_fun > 0).all()
 
 
 def test_singular_curvatures():

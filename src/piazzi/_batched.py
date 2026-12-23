@@ -729,13 +729,16 @@ def _in_phases(
     requests = requests_of(solver)
     row_options = {
         "manifold": manifold,
-        "bounds": None if bounds is None else bounds[0],
         "value_fun": None if value_fun is None else _not_called,
         "solve_dtype": solve_dtype,
         "solve_device": solve_device,
         **options,
     }
-    primer = requests(_not_called, host[0], **row_options)
+
+    def of_problem(i: int) -> dict[str, Any]:
+        return {**row_options, "bounds": None if bounds is None else bounds[i]}
+
+    primer = requests(_not_called, host[0], **of_problem(0))
     with silence():  # a check of the options, not a run
         next(primer)  # the checks of a single run, with its messages, come before its first request
     primer.close()
@@ -749,7 +752,7 @@ def _in_phases(
         max_batch=max_batch,
         run_id=run_id,
         solve_device=solve_device,
-        make_row=lambda i, state: requests(_not_called, host[i], _resume=state, **row_options),
+        make_row=lambda i, state: requests(_not_called, host[i], _resume=state, **of_problem(i)),
     )
     x = host.reshape(batch, -1).clone()
     if manifold is not None:  # as check_x0: onto the manifold
