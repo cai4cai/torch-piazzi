@@ -231,14 +231,14 @@ def trust_region(
     """Run a trust-region method from ``x`` (already checked against ``limits``) with ``strategy``.
 
     ``limits`` are the bounds (lower and upper, of the shape of ``x``) or None; ``projected`` says that the loop
-    projects the strategy's steps onto them with Ceres's line search (else the strategy builds its trial points).
-    A trial is accepted when its loss is finite and ``rho > min_gain``, or the model predicts no decrease and the loss
-    did not rise, or the step is below ``step_tol`` and the loss rose by no more than the rounding noise; with bounds,
-    only if the loss strictly falls (and passes Ceres's Armijo test after a search); with ``monotone``, only if the
-    loss did not rise. ``first_trial`` says what the first trial from a linearisation evaluates: ``"system"``,
-    ``"value"``, or ``"auto"`` (the full system after a first trial that was accepted at ``a = 1``, without
-    backtracking). A trial point equal to the last rejected one reuses its loss and is never accepted itself; the
-    projected search still runs from it unless the direction repeats too.
+    projects the strategy's steps onto them with Ceres's line search (else the strategy builds its trial points). A
+    trial is accepted when its loss is finite and ``rho > min_gain``, or the model predicts no decrease and the loss did
+    not rise, or the step is below ``step_tol`` and the loss rose by no more than the rounding noise; with bounds, only
+    if the loss strictly falls (and passes Ceres's Armijo test after a search); with ``monotone``, only if the loss did
+    not rise. The loss of the system that follows a value-only trial must be finite too. ``first_trial`` says what the
+    first trial from a linearisation evaluates: ``"system"``, ``"value"``, or ``"auto"`` (the full system after a first
+    trial that was accepted at ``a = 1``, without backtracking). A trial point equal to the last rejected one reuses its
+    loss and is never accepted itself; the projected search still runs from it unless the direction repeats too.
 
     With ``resume``, the run continues from that state (the strategy holds its own, set up by its solver): the start
     is neither evaluated nor checked again, ``strategy.start`` is not called, and the counts and the lowest loss
@@ -401,13 +401,25 @@ def trust_region(
             # The system computes the loss on another code path than value_fun: within the rounding noise it is the
             # same decrease, and rejecting it would throw away the evaluation of the system.
             accept = math.isfinite(fn) and fn <= f_val + noise
+        f_next = fn
+        if accept and mc_new is None:  # without bounds
+            f_new, aux_new, mc_new = yield from eval_sys(x_new)
+            f_next = f_new.item()
+            if not math.isfinite(f_next):
+                # The system has no value where value_fun has one: a non-finite trial from here on.
+                run.event(
+                    "non_finite_trial",
+                    "non-finite trial value, rejected",
+                    level=logging.WARNING,
+                    iteration=it,
+                    fun=f_next,
+                )
+                accept, small, fn, fn_tested = False, False, f_next, f_next
+                rho = rho_path = float(gain_ratio(num(f_val - fn), num(pred)))
+                trial_point = (x_new, f_new, d)
         if first_trial == "auto" and rejections == 0:
             # Bet on the full system after a first trial that was accepted, else value-only.
             full_first = accept and a == 1.0
-        f_next = fn
-        if accept and mc_new is None:
-            f_new, aux_new, mc_new = yield from eval_sys(x_new)
-            f_next = f_new.item()
         outcome = Trial(
             x=x_new,
             s=s,
