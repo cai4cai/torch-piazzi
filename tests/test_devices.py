@@ -4,7 +4,7 @@ Each test runs on the CPU and, when present, on CUDA and Apple MPS; unavailable 
 skipped, and so is float64 on MPS, which has no float64. CI runs only the CPU cases; run
 ``uv run pytest tests/test_devices.py`` on a Mac or a CUDA machine to cover the others.
 
-The least-squares tests cover both placements of the normal equations: the default (float64
+Most least-squares tests cover both placements of the normal equations: the default (float64
 on the CPU, whatever the device of the objective) and ``solve_device`` / ``solve_dtype`` set
 to the objective's own device and dtype.
 """
@@ -777,3 +777,172 @@ def test_least_squares_batched_in_vectorised_phases(device, dtype, placement, da
     assert set(seen) == {device}
     assert res.x.device.type == device and res.x.dtype == dtype and res.fun.device.type == device
     torch.testing.assert_close(res.x[:18].cpu(), expected.cpu(), atol=atol(dtype), rtol=0)
+
+
+# The ways a batched run keeps its problems' states: the vectorised phases (on the CPU), and one generator per problem,
+# with its state on the CPU or on the device of x0.
+batched_run = pytest.mark.parametrize("run", ["phases", "generators", "generators-on-device"])
+
+
+def run_options(run, device):
+    if run == "phases":
+        return {"vectorised": True}
+    return {"vectorised": False, "state_device": device if run == "generators-on-device" else "cpu"}
+
+
+def assert_batched_result(res, seen, device, dtype, expected):
+    assert res.converged.all(), res.message
+    assert set(seen) == {device}
+    assert res.x.device.type == device and res.x.dtype == dtype and res.fun.device.type == device
+    torch.testing.assert_close(res.x.cpu().double(), expected.double(), atol=atol(dtype), rtol=0)
+
+
+def exponential_fits(device, dtype, outlier=0.0):
+    """Seven exponential fits: the residuals, their Jacobian, the batched system and value_fun, the arguments, the
+    starts and the truth. Every 10th residual is off by ``outlier``."""
+    t = torch.linspace(0, 4, 40, dtype=dtype, device=device)
+    truth = torch.tensor([[2.5, 1.3], [1.2, 0.7], [3.0, 2.2], [2.0, 1.0], [1.5, 0.5], [2.8, 1.8], [1.8, 1.4]]).double()
+    y = truth[:, :1].to(dtype).to(device) * torch.exp(-truth[:, 1:].to(dtype).to(device) * t)
+    y = y - outlier * (torch.arange(40, device=device) % 10 == 0).to(dtype)
+    seen: list[str] = []  # the device of every call
+    sizes: list[int] = []  # and its number of problems
+
+    def residuals(p, y):
+        seen.append(p.device.type)
+        sizes.append(len(p))
+        return p[:, :1] * torch.exp(-p[:, 1:] * t) - y
+
+    def value(p, y):
+        return 0.5 * residuals(p, y).square().sum(-1)
+
+    def jac(p, y):
+        decay = torch.exp(-p[:, 1:] * t)
+        return torch.stack((decay, -p[:, :1] * t * decay), -1)
+
+    def system(p, y):
+        r, J = residuals(p, y), jac(p, y)
+        return 0.5 * r.square().sum(-1), (J.mT @ r[..., None])[..., 0], J.mT @ J
+
+    return residuals, jac, system, value, y, torch.ones(7, 2, dtype=dtype, device=device), truth, seen, sizes
+
+
+@device_dtype
+@batched_run
+@pytest.mark.parametrize(
+    ("method", "placement"),
+    [("lm", "cpu64"), ("lm", "device"), ("trf", "cpu64"), ("trf", "device"), ("lbfgs", "cpu64")],
+)
+def test_batched_se3_registration(device, dtype, run, method, placement):
+    """The points cross between the state and the objective through a manifold whose pivot stays on the objective's
+    device."""
+    g = torch.Generator().manual_seed(0)
+    centre = torch.tensor([1.0, 0.8, -0.6], dtype=torch.float64)
+    P = torch.randn(4, 20, 3, generator=g, dtype=torch.float64) + centre
+    T = piazzi.se3_exp(0.3 * torch.randn(4, 6, generator=g, dtype=torch.float64))
+    Q = P @ T[:, :3, :3].mT + T[:, None, :3, 3]
+    args = tuple(v.to(dtype).to(device) for v in (P, Q))
+    seen = []
+
+    def residuals(X, P, Q):
+        seen.append(X.device.type)
+        return (P @ X[:, :3, :3].mT + X[:, None, :3, 3] - Q).reshape(len(X), -1)
+
+    x0 = torch.eye(4, dtype=dtype, device=device).expand(4, 4, 4).clone()
+    options = {"args": args, "manifold": piazzi.SE3(pivot=centre.to(dtype).to(device)), **run_options(run, device)}
+    if method == "lbfgs":
+        res = piazzi.minimize_batched(
+            lambda X, P, Q: 0.5 * residuals(X, P, Q).square().sum(-1), x0, options={"max_iter": 500}, **options
+        )
+    else:
+        options |= solve_options(placement, device, dtype)
+        res = piazzi.least_squares_batched(residuals, x0, method=method, **options)
+    assert_batched_result(res, seen, device, dtype, T)
+
+
+@device_dtype
+@placement
+@batched_run
+@pytest.mark.parametrize("method", ["lm", "gn", "dogleg", "trf"])
+def test_batched_system_with_a_value_fun(device, dtype, placement, run, method):
+    """The values of the trials and the systems of the accepted ones come from separate calls on different problems."""
+    _, _, system, value, y, x0, truth, seen, _ = exponential_fits(device, dtype)
+    x0 = torch.full_like(x0, -0.5)  # far enough for several problems to backtrack in Gauss-Newton's search
+    calls = []
+
+    def value_fun(p, y):
+        calls.append(len(p))
+        return value(p, y)
+
+    first = {"first_trial": "value"} if method in ("dogleg", "trf") else {}
+    options = {**first, **run_options(run, device), **solve_options(placement, device, dtype)}
+    res = piazzi.least_squares_system_batched(system, x0, args=(y,), value_fun=value_fun, method=method, **options)
+    assert sum(calls) == res.n_fun.sum()
+    assert max(calls) > 1 and min(calls) < len(x0)  # calls on several problems, and on some of them only
+    assert_batched_result(res, seen, device, dtype, truth)
+
+
+@device_dtype
+@batched_run
+@pytest.mark.parametrize("method", ["lm", "gn", "dogleg", "trf"])
+def test_batched_value_only_trial_without_a_finite_system(device, dtype, run, method):
+    """value_fun accepts trials where the system's loss is NaN. Each run goes on as if value_fun had not been finite
+    there either, except Gauss-Newton's, which ends at its last point."""
+    without_loss = []  # the problems of each call whose system has no finite loss
+
+    def value_fun(x):
+        return 0.25 * (x**4).sum(-1)
+
+    def walled(x):
+        return torch.where((x.abs() < 0.9).any(-1), torch.nan, value_fun(x))
+
+    def system(x):
+        loss = walled(x)
+        without_loss.append(int(loss.isnan().sum()))
+        # Gauss-Newton gets a smaller H, whose full steps reach the wall.
+        return loss, x**3, torch.diag_embed(x**2 / 2 if method == "gn" else 3 * x**2)
+
+    first = {"first_trial": "value"} if method in ("dogleg", "trf") else {}
+    options = {**first, **run_options(run, device), **solve_options("device", device, dtype)}
+    x0 = -torch.linspace(1.0, 3.0, 6, dtype=dtype, device=device)[:, None]
+    options |= {"method": method, "max_iter": 40}
+    res = piazzi.least_squares_system_batched(system, x0, value_fun=value_fun, **options)
+    assert sum(without_loss) > 0  # the systems evaluated at trials that value_fun accepted
+    assert res.fun.isfinite().all() and (res.x.abs() >= 0.9).all()
+    assert res.x.device.type == device and res.fun.device.type == device
+    if method == "gn":
+        assert set(res.message) == {"value_fun disagrees with objective at accepted trial"}
+    else:
+        ordinary = piazzi.least_squares_system_batched(system, x0, value_fun=walled, **options)
+        assert torch.equal(res.n_iter, ordinary.n_iter)
+        torch.testing.assert_close(res.x, ordinary.x, atol=atol(dtype), rtol=0)
+
+
+@device_dtype
+@placement
+@batched_run
+@pytest.mark.parametrize(("method", "loss"), [("lm", "huber"), ("trf", "soft_l1")])
+def test_batched_robust_least_squares(device, dtype, placement, run, method, loss):
+    """Every 10th point is off by 1; each device must find the minimisers the CPU finds in float64."""
+    options = {"method": method, "loss": loss, "f_scale": 0.1}
+    fun, _, _, _, y, x0, truth, _, _ = exponential_fits("cpu", torch.float64, outlier=1.0)
+    ref = piazzi.least_squares_batched(fun, x0, args=(y,), vectorised=False, **options)
+    assert ref.converged.all() and (ref.x - truth).abs().max() > 0.01  # the outliers move the minimisers
+    fun, _, _, _, y, x0, _, seen, _ = exponential_fits(device, dtype, outlier=1.0)
+    options |= {**run_options(run, device), **solve_options(placement, device, dtype)}
+    res = piazzi.least_squares_batched(fun, x0, args=(y,), **options)
+    assert_batched_result(res, seen, device, dtype, ref.x)
+
+
+@device_dtype
+@batched_run
+@pytest.mark.parametrize("method", ["lm", "trf", "lbfgs"])
+def test_batched_calls_split_by_max_batch(device, dtype, run, method):
+    """Seven problems in calls of at most three: each call's replies go to its own problems, on the state's device."""
+    fun, jac, _, value, y, x0, truth, seen, sizes = exponential_fits(device, dtype)
+    options = {"args": (y,), "max_batch": 3, **run_options(run, device)}
+    if method == "lbfgs":
+        res = piazzi.minimize_batched(value, x0, options={"max_iter": 500}, **options)
+    else:  # an analytic Jacobian: autodiff calls fun on the batch repeated once per variable
+        res = piazzi.least_squares_batched(fun, x0, method=method, jac=jac, **options)
+    assert max(sizes) == 3
+    assert_batched_result(res, seen, device, dtype, truth)
