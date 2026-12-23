@@ -399,3 +399,28 @@ def test_a_value_only_trial_without_a_finite_system_is_rejected(bounds):
     ordinary = both(system, x0, value_fun=walled, first_trial="value", bounds=bounds)
     assert torch.isfinite(res.fun).all() and (res.x <= -0.9).all()
     assert torch.equal(res.x, ordinary.x) and res.message == ordinary.message
+
+
+def test_a_radius_too_large_to_square_in_the_phases():
+    """One such problem raised, which lost the results of all (see ``tests/test_trf.py``)."""
+    x0, args = exponential_batch(32)
+    lb, ub = box(x0)
+    start = far(x0).clamp(lb, ub)
+    res = both(exponential_system, start, args=args, bounds=(lb, ub), initial_radius=1e200)
+    assert res.converged.all()
+
+
+def test_far_bounds_with_a_large_curvature_in_the_phases():
+    x0, target = torch.full((16, 2), 0.5), torch.ones(16, 2)
+    H = torch.tensor([[2.0, 1.0], [1.0, 3.0]]).repeat(16, 1, 1)
+    H[3] *= 1e20
+
+    def system(x, target, H):
+        g = (H @ (x - target)[..., None])[..., 0]
+        return 0.5 * ((x - target) * g).sum(-1), g, H
+
+    options = {"args": (target, H), "bounds": (-1e19, 1e19), "solve_dtype": torch.float32, "step_tol": 1e-3}
+    for vectorised in (False, True):
+        res = piazzi.least_squares_system_batched(system, x0, method="trf", vectorised=vectorised, **options)
+        assert res.converged.all(), res.message
+        torch.testing.assert_close(res.x, target, atol=1e-5, rtol=0)

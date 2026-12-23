@@ -64,21 +64,32 @@ __all__ = ["TrustRegionReflectivePhases", "trf"]
 THETA_MIN = 0.995  # how far a step may go towards a bound (SciPy's theta)
 
 
-def _cl_scaling(x, g, lb, ub):
+def _cl_scaling(x, g, lb, ub, size=None):
     """Coleman-Li scaling vector ``v`` and its derivative ``dv`` (see SciPy's ``CL_scaling_vector``).
 
-    ``v`` is the distance to the bound that the anti-gradient points at, else 1. A bound that is farther than the square
-    root of the largest float counts as infinite: the scaled curvature, of the order of ``v H``, would overflow.
+    ``v`` is the distance to the bound that the anti-gradient points at, else 1. A bound counts as infinite if its
+    distance, or that times the ``size`` of the curvature (:func:`_curvature_size`), is above the square root of the
+    largest float: the scaled curvature, whose entries are at most ``sqrt(v_i v_j) size``, would overflow.
     """
     v = torch.ones_like(x)
     dv = torch.zeros_like(x)
     far = math.sqrt(torch.finfo(x.dtype).max)
     to_upper, to_lower = ub - x, x - lb
-    upper = (g < 0) & (to_upper < far)
+    weight = 1.0 if size is None else size.clamp(min=1)
+    upper = (g < 0) & (to_upper * weight < far)
     v[upper], dv[upper] = to_upper[upper], -1.0
-    lower = (g > 0) & (to_lower < far)
+    lower = (g > 0) & (to_lower * weight < far)
     v[lower], dv[lower] = to_lower[lower], 1.0
     return v, dv
+
+
+def _curvature_size(H):
+    """The largest entry of a dense ``H`` in absolute value, of shape ``(1,)`` (or one per row of a batch).
+
+    One number for all the variables: with one each, :func:`_cl_scaling` could count one of two equally far bounds as
+    infinite and not the other, which leaves a scaled curvature too badly conditioned to solve.
+    """
+    return H.abs().amax((-2, -1))[..., None] if H.shape[-1] else H.new_zeros((*H.shape[:-2], 1))
 
 
 def _inner(a, b):
@@ -113,16 +124,19 @@ def _reflected_range(p_stride, to_bound, ss, ps, pp, radius, theta):
 
     It goes up to the next bound (at ``to_bound``) or to the trust-region boundary, the positive ``t`` with
     ``|p + t s| = radius`` for ``p`` inside the ball: ``ss``, ``ps`` and ``pp`` are the products of ``s`` and ``p``.
-    There is none either for a step so short that ``ss`` underflows to 0.
+    There is none either for a step so short that ``ss`` underflows to 0, or that nothing limits.
     """
     if ss == 0:
         return 0.0, -1.0
-    c = pp - radius**2
-    d = math.sqrt(max(ps * ps - ss * c, 0.0))
-    q = -(ps + math.copysign(d, ps))
-    to_tr = max(q / ss, c / q if q != 0 else 0.0)
+    c = pp - radius * radius  # not radius**2, which raises where this is -inf
+    if math.isinf(c):  # a radius too large to square: no limit
+        to_tr = math.inf
+    else:
+        d = math.sqrt(max(ps * ps - ss * c, 0.0))
+        q = -(ps + math.copysign(d, ps))
+        to_tr = max(q / ss, c / q if q != 0 else 0.0)
     stride = min(to_bound, to_tr)
-    if not stride > 0:
+    if not 0 < stride < math.inf:
         return 0.0, -1.0
     return (1 - theta) * p_stride / stride, theta * to_bound if stride == to_bound else to_tr
 
@@ -166,9 +180,9 @@ def _scale_inverse(g, diag, previous=None):
     return norms if previous is None else torch.maximum(previous, norms)
 
 
-def _default_radius(x, g, lb, ub, scale_inv):
+def _default_radius(x, g, lb, ub, scale_inv, size=None):
     """SciPy's initial radius: the norm of ``x`` in the scaled variables, or 1 if that is 0. Of one point or per row."""
-    v, dv = _cl_scaling(x, g, lb, ub)
+    v, dv = _cl_scaling(x, g, lb, ub, size)
     v = torch.where(dv != 0, v * scale_inv, v)
     norm = lane((x * scale_inv / v.sqrt()).norm(dim=-1))
     return torch.where(norm == 0, 1.0, norm)
@@ -204,7 +218,7 @@ class _Scaled:
         return a, b + lane(_inner(s0, bs)), 0.5 * lane(_inner(s0, bs0)) + lane(_inner(self.g_h, s0))
 
 
-def _scale_model(x, g, lb, ub, scale_inv, bounded):
+def _scale_model(x, g, lb, ub, scale_inv, bounded, size=None):
     """The scaling of the model at ``x``: ``(g_norm, d, diag_h, g_h)``, of one point or of one per row.
 
     ``g_norm`` is the max-norm of the scaled gradient ``v * g``, the optimality measure.
@@ -212,7 +226,7 @@ def _scale_model(x, g, lb, ub, scale_inv, bounded):
     scale = 1.0 / scale_inv
     if not bounded:  # v = 1 and dv = 0 (see _cl_scaling)
         return max_lane(g), scale, torch.zeros_like(g), scale * g
-    v, dv = _cl_scaling(x, g, lb, ub)
+    v, dv = _cl_scaling(x, g, lb, ub, size)
     d = torch.where(dv != 0, v * scale_inv, v).sqrt() * scale
     return max_lane(g * v), d, g * dv * scale, d * g
 
@@ -393,11 +407,15 @@ def trf(
     of :func:`scipy.optimize.least_squares` (Branch, Coleman and Li, 1999) on normal equations.
 
     With ``bounds``, the Coleman-Li scaling ``D = diag(sqrt(v))`` of the trust region (``v`` is the
-    distance to the bound that the anti-gradient points at, if finite, else 1) forbids large steps
+    distance to the bound that the anti-gradient points at, or 1 without one) forbids large steps
     towards a bound, the iterates stay strictly inside the bounds, and the trial step is the best
     (by the model) of the constrained trust-region step, that step reflected from the first bound it
     meets, and the constrained Cauchy step. The optimality measure is the scaled gradient ``v * g``,
-    which vanishes at a bound-constrained minimiser. Without bounds the method is a trust-region method
+    which vanishes at a bound-constrained minimiser. ``v`` is also 1 for a finite bound so far that the
+    scaled curvature could overflow: one whose distance, or that times the largest entry of ``H`` (of its
+    diagonal, if ``H`` is sparse), is above the square root of the largest float of ``solve_dtype`` (about
+    1e154 in float64 and 2e19 in float32). The iterates stay inside such a bound
+    all the same. Without bounds the method is a trust-region method
     whose subproblem is solved accurately: Levenberg-Marquardt's ``(H + alpha D^-2) p = -g`` with the
     ``alpha`` that puts the step on the trust-region boundary (More's algorithm, as in MINPACK), which
     needs no tuning of a damping parameter.
@@ -558,6 +576,11 @@ def trf(
     def curvature(mc):  # the diagonal is the one mc caches, and is only read with Marquardt damping
         return mc.diag() if damping == "marquardt" else None
 
+    def curvature_size(mc):  # what _cl_scaling reads of H, with bounds only
+        if bounds is None:
+            return None
+        return mc.diag().abs().amax(-1, keepdim=True) if is_sparse(mc.H) else _curvature_size(mc.H)
+
     scale_inv_state: list[torch.Tensor | None] = [None]  # largest column norm seen so far (marquardt)
 
     class Model:
@@ -568,7 +591,8 @@ def trf(
             self.mc = mc
             scale_inv = _scale_inverse(gc, curvature(mc), scale_inv_state[0])
             scale_inv_state[0] = scale_inv
-            g_norm, self.d, diag_h, g_h = _scale_model(x_h, gc, lb_h, ub_h, scale_inv, bounds is not None)
+            size = curvature_size(mc)
+            g_norm, self.d, diag_h, g_h = _scale_model(x_h, gc, lb_h, ub_h, scale_inv, bounds is not None, size)
             self.g_norm = g_norm.item()
             self.scaled = _Scaled(self.d, g_h, diag_h, mc.matvec)
             self.theta = max(THETA_MIN, 1.0 - self.g_norm)
@@ -655,7 +679,8 @@ def trf(
         lb_h, ub_h = torch.full_like(x_h, -math.inf), torch.full_like(x_h, math.inf)
     lb_cpu, ub_cpu = lb.cpu(), ub.cpu()  # make_strictly_feasible works on the CPU, at every trial
     if initial_radius is None:
-        initial_radius = _default_radius(x_h, mc.g, lb_h, ub_h, _scale_inverse(mc.g, curvature(mc))).item()
+        scale_inv0 = _scale_inverse(mc.g, curvature(mc))
+        initial_radius = _default_radius(x_h, mc.g, lb_h, ub_h, scale_inv0, curvature_size(mc)).item()
     radius = radius0 = initial_radius
     new_model, rejections = True, 0
     model: Model | None = None
@@ -920,12 +945,16 @@ class TrustRegionReflectivePhases(SystemPhases):
         diag = rows.take(self.point.H).diagonal(dim1=-2, dim2=-1) if self.marquardt else None
         return _scale_inverse(rows.take(self.point.g), diag, previous)
 
+    def _curvature_size(self, rows) -> torch.Tensor | None:
+        return _curvature_size(rows.take(self.point.H)) if self.bounded else None
+
     def _initial(self, rows):
         radius: Any = self.initial_radius
         if radius is None:
             limits = rows.take(self.lb_h), rows.take(self.ub_h)
             scale_inv = self._scale_inverse(rows)
-            radius = _default_radius(self._scaled_point(rows), rows.take(self.point.g), *limits, scale_inv)
+            size = self._curvature_size(rows)
+            radius = _default_radius(self._scaled_point(rows), rows.take(self.point.g), *limits, scale_inv, size)
         rows.put(self.region.radius, radius)
         rows.put(self.region.radius0, radius)
 
@@ -934,7 +963,8 @@ class TrustRegionReflectivePhases(SystemPhases):
         m, g = self.model, rows.take(self.point.g)
         scale_inv = self._scale_inverse(rows, rows.take(m.scale_inv))
         limits = rows.take(self.lb_h), rows.take(self.ub_h)
-        g_norm, d, diag_h, g_h = _scale_model(self._scaled_point(rows), g, *limits, scale_inv, self.bounded)
+        size = self._curvature_size(rows)
+        g_norm, d, diag_h, g_h = _scale_model(self._scaled_point(rows), g, *limits, scale_inv, self.bounded, size)
         for kept, value in (
             (m.scale_inv, scale_inv),
             (m.d, d),

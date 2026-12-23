@@ -517,7 +517,7 @@ class Subspace:
             2.0 * r2 * tr_b,
             r2 * (tr_b * tr_b + 2.0 * det_b) - (g0 * g0 + g1 * g1),
             -2.0 * (g0 * adj_g[0] + g1 * adj_g[1] - r2 * det_b * tr_b),
-            r2 * det_b * det_b - (adj_g[0] ** 2 + adj_g[1] ** 2),
+            r2 * det_b * det_b - (adj_g[0] * adj_g[0] + adj_g[1] * adj_g[1]),  # not ** 2, which raises on overflow
         ]
         if not all(math.isfinite(c) for c in poly):
             return None
