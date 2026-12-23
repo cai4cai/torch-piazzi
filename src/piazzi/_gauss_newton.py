@@ -253,7 +253,8 @@ def gauss_newton(
       When a trial is accepted on a ``value_fun`` value, the loss of the full evaluation must
       satisfy the same bound, or the run stops with
       ``"value_fun disagrees with objective at accepted trial"`` (``converged=False``).
-      ``gll_memory=1`` and ``zh_eta=0`` give the monotone Armijo search.
+      ``gll_memory=1`` and ``zh_eta=0`` give the monotone Armijo search, which stops there only
+      if the loss of the full evaluation is not finite.
 
     ``D`` is the identity, or with ``damping="marquardt"`` ``diag(H)``: for ``method="lm"`` the largest
     seen so far during the run, as in MINPACK's ``lmder`` (SciPy's ``x_scale="jac"`` for ``lm``), and for
@@ -716,9 +717,10 @@ def gauss_newton(
         if mc_new is None:
             f_new, aux_new, mc_new = yield from eval_sys(x_new)
             fn = f_new.item()
-            # The bound of a non-monotone search allows a rise: the loss of the full evaluation must keep to it
-            # too, or a value_fun that disagrees with the system could take the run uphill without limit.
-            if tracker is not None and not trials.sufficient(fn, t):
+            # The system must have a value there too. And the bound of a non-monotone search allows a rise: the loss of
+            # the full evaluation must keep to it, or a value_fun that disagrees with the system could take the run
+            # uphill without limit.
+            if not math.isfinite(fn) or (tracker is not None and not trials.sufficient(fn, t)):
                 notify(it, f_start, False)
                 return result(it + 1, False, "value_fun disagrees with objective at accepted trial")
         # The full step, not the backtracked t * d: backtracking shortens the step without the
@@ -941,9 +943,10 @@ class GaussNewtonPhases(SystemPhases):
         self.driver.finish(rows.where(failed), False, "line search failed", it[failed])
 
     def _confirm(self, rows, reply):
-        """The system at an accepted value-only trial, whose loss a non-monotone search checks too."""
-        if self.tracker is not None:
-            ok = self._sufficient(rows, lane(reply.loss))
+        """The system at an accepted value-only trial: its loss must be finite and pass a non-monotone search's test."""
+        fn = lane(reply.loss)
+        ok = torch.isfinite(fn) if self.tracker is None else self._sufficient(rows, fn)
+        if not bool(ok.all()):
             it = rows.take(self.point.it)[~ok] + 1
             message = "value_fun disagrees with objective at accepted trial"
             self.driver.finish(rows.where(~ok), False, message, it)

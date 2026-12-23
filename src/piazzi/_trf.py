@@ -67,14 +67,17 @@ THETA_MIN = 0.995  # how far a step may go towards a bound (SciPy's theta)
 def _cl_scaling(x, g, lb, ub):
     """Coleman-Li scaling vector ``v`` and its derivative ``dv`` (see SciPy's ``CL_scaling_vector``).
 
-    ``v`` is the distance to the bound that the anti-gradient points at (if finite), else 1.
+    ``v`` is the distance to the bound that the anti-gradient points at, else 1. A bound that is farther than the square
+    root of the largest float counts as infinite: the scaled curvature, of the order of ``v H``, would overflow.
     """
     v = torch.ones_like(x)
     dv = torch.zeros_like(x)
-    upper = (g < 0) & torch.isfinite(ub)
-    v[upper], dv[upper] = (ub - x)[upper], -1.0
-    lower = (g > 0) & torch.isfinite(lb)
-    v[lower], dv[lower] = (x - lb)[lower], 1.0
+    far = math.sqrt(torch.finfo(x.dtype).max)
+    to_upper, to_lower = ub - x, x - lb
+    upper = (g < 0) & (to_upper < far)
+    v[upper], dv[upper] = to_upper[upper], -1.0
+    lower = (g > 0) & (to_lower < far)
+    v[lower], dv[lower] = to_lower[lower], 1.0
     return v, dv
 
 
@@ -110,7 +113,10 @@ def _reflected_range(p_stride, to_bound, ss, ps, pp, radius, theta):
 
     It goes up to the next bound (at ``to_bound``) or to the trust-region boundary, the positive ``t`` with
     ``|p + t s| = radius`` for ``p`` inside the ball: ``ss``, ``ps`` and ``pp`` are the products of ``s`` and ``p``.
+    There is none either for a step so short that ``ss`` underflows to 0.
     """
+    if ss == 0:
+        return 0.0, -1.0
     c = pp - radius**2
     d = math.sqrt(max(ps * ps - ss * c, 0.0))
     q = -(ps + math.copysign(d, ps))
@@ -275,6 +281,8 @@ def _more_root(full_rank, gt_norm, radius, alpha0, rtol=0.01, max_iter=10):
     alpha_upper = gt_norm / radius
     if full_rank:
         phi, phi_prime = phi_and_derivative(*(yield 0.0))
+        if phi <= 0:  # the Newton step, which the caller's norm put just outside, reaches the boundary up to rounding
+            return 0.0
         alpha_lower = -phi / phi_prime
     else:
         alpha_lower = 0.0
@@ -440,8 +448,8 @@ def trf(
     ``step_tol`` has a predicted decrease below that noise and the radius has shrunk below its initial
     value (the trust region collapsed, as at a singular minimiser; a tiny initial radius, from an ``x0`` on a
     bound, is no collapse). A Gauss-Newton step from a heavily regularised subspace solve is no distance estimate
-    and ends no run. A trial with a non-finite value is never accepted, and a non-finite value at ``x0``
-    stops the run at once.
+    and ends no run. A trial with a non-finite value, of ``value_fun`` or of the
+    full system that follows it, is never accepted, and a non-finite value at ``x0`` stops the run at once.
 
     Args:
         system (Callable): ``system(x) -> model``, a :class:`piazzi.LocalQuadraticModel`, or the tuple
@@ -692,15 +700,22 @@ def trf(
         accept = (moved and not repeated) and bool(
             accept_trial(flag(True), loss, current, predicted, current - loss, small, 0.0)
         )
+        f_next = fn  # the loss of the next point if it is accepted: the system's
         if manifold is not None and accept and mc_new is None:
             # A value-only trial on a manifold is checked against the system's loss before it is accepted. The system
             # computes the loss on another code path than value_fun: within the rounding noise it is the same decrease,
             # and rejecting it would throw away the evaluation of the system.
             f_new, aux_new, mc_new = yield from eval_sys(x_new)
-            fn = f_new.item()
+            f_next = fn = f_new.item()
             loss = num(fn)
             accept = bool(confirmed(loss, current, noise_))
             small = trial_small(step_max, loss, current, noise_, step_tol)
+        elif accept and mc_new is None:
+            f_new, aux_new, mc_new = yield from eval_sys(x_new)
+            f_next = f_new.item()
+            if not math.isfinite(f_next):  # the system has no value where value_fun has one: a non-finite trial
+                accept, fn = False, f_next
+                loss, small = num(fn), flag(False)
         radius_before = radius
         stalled = bool(small) and bool(trial_stalled(loss, predicted, noise_, radius_, radius0_))
         if first_trial == "auto" and rejections == 0:
@@ -709,10 +724,7 @@ def trf(
         if model.alpha is not None and radius_before > 0 and radius > 0:
             model.alpha *= radius_before / radius  # SciPy keeps the multiplier in step with the radius
         if accept:
-            f_next = fn
-            if mc_new is None:
-                f_new, aux_new, mc_new = yield from eval_sys(x_new)
-                f_next = f_new.item()
+            assert mc_new is not None  # evaluated above
             d_gn = model.distance
             converged = d_gn is not None and step_small(d_gn, x, manifold, step_tol, xtol)
             ftol_hit = bool(function_change_small(ftol, current, loss))
@@ -888,10 +900,13 @@ class TrustRegionReflectivePhases(SystemPhases):
                 self._settle(t, fn, ok, tr)
         if bool(confirm.any()):
             c, cr = rows.where(confirm), reply.where(confirm)
-            fn, ok = c.take(self.region.fn), torch.ones(len(c), dtype=torch.bool)
+            fn = lane(cr.loss)
             if self.manifold is not None:  # checked against the system's loss
-                fn, f_val = lane(cr.loss), c.take(self.point.f_val)
+                f_val = c.take(self.point.f_val)
                 ok = confirmed(fn, f_val, rounding_noise(f_val, self.loss_dtype))
+            else:  # a non-finite loss of the system is that of the trial
+                ok = torch.isfinite(fn)
+                fn = torch.where(ok, c.take(self.region.fn), fn)
             self._settle(c, fn, ok, cr)
 
     def _scaled_point(self, rows) -> torch.Tensor:

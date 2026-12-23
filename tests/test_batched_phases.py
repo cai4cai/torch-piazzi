@@ -533,3 +533,23 @@ def test_robust_losses_take_the_paths_of_the_generators(method, loss):
     b = piazzi.least_squares_batched(exponential, x0, vectorised=True, **options)
     same_runs(a, b)
     assert b.converged.all()
+
+
+@pytest.mark.parametrize("line_search", ["armijo", "gll"])
+def test_gauss_newton_stops_where_an_accepted_value_only_trial_has_no_finite_system(line_search):
+    """The run ends at its last point, with a finite loss: the Armijo search moved on and returned a loss of NaN."""
+
+    def system(x):
+        f = 0.25 * (x**4).sum(-1)
+        return torch.where((x.abs() < 0.9).any(-1), torch.nan, f), x**3, torch.diag_embed(x**2 / 2)
+
+    def value_fun(x):
+        return 0.25 * (x**4).sum(-1)
+
+    x0 = -torch.linspace(1.0, 3.0, 16, dtype=torch.float64)[:, None]
+    options = {"method": "gn", "value_fun": value_fun, "line_search": line_search}
+    a = piazzi.least_squares_system_batched(system, x0, vectorised=False, **options)
+    b = piazzi.least_squares_system_batched(system, x0, vectorised=True, **options)
+    same_runs(a, b)
+    assert "value_fun disagrees with objective at accepted trial" in b.message
+    assert torch.isfinite(b.fun).all() and (b.x.abs() >= 0.9).all() and not b.converged.any()

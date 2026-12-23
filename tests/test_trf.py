@@ -583,3 +583,75 @@ def test_a_radius_below_1e_162_does_not_raise(tr_solver):
         lambda x: 0.1 * (x - 1.0), x0, method="trf", initial_radius=1e-170, tr_solver=tr_solver, max_iter=100
     )
     assert torch.isfinite(res.x).all() and torch.isfinite(res.fun), res.message
+
+
+def quadratic(seed):
+    """``0.5 x^T H x`` with a random ``H``, whose Gauss-Newton step from any ``x0`` is ``-x0``, as long as the default
+    trust radius: rounding decides which is longer."""
+    gen = torch.Generator().manual_seed(seed)
+    n = 2 + seed % 5
+    A = torch.randn(n + 3, n, generator=gen, dtype=torch.float64)
+    return A.T @ A, torch.randn(n, generator=gen, dtype=torch.float64)
+
+
+def test_a_newton_step_as_long_as_the_radius():
+    """The root finding took the square root of a negative lower bound, complex, for about 1 start in 100."""
+    for seed in range(300):
+        H, x0 = quadratic(seed)
+        res = piazzi.trf(lambda x, H=H: (0.5 * x @ H @ x, H @ x, H), x0)
+        assert res.converged and res.x.abs().max() < 1e-10, seed
+
+
+def test_the_root_finding_ends_at_a_newton_step_inside_the_region_up_to_rounding():
+    from piazzi._trf import _more_root
+
+    for p_norm in (1.0 - 1e-16, 1.0):
+        search = _more_root(True, 1.0, 1.0, None)
+        assert next(search) == 0.0
+        with pytest.raises(StopIteration) as found:
+            search.send((p_norm, 1.0))
+        assert found.value.value == 0.0
+
+
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_bounds_near_the_largest_float_are_infinite(dtype, tr_solver):
+    """The scaled curvature overflowed, and its eigendecomposition raised."""
+    gen = torch.Generator().manual_seed(5)
+    A = torch.randn(7, 5, generator=gen, dtype=dtype)
+    H, end = 10 * A.T @ A, 0.95 * torch.finfo(dtype).max
+
+    def system(x):
+        return 0.5 * (x - 1) @ H @ (x - 1), H @ (x - 1), H
+
+    options = {"tr_solver": tr_solver, "solve_dtype": dtype, "step_tol": 1e-3}
+    res = piazzi.trf(system, torch.zeros(5, dtype=dtype), bounds=(-end, end), **options)
+    free = piazzi.trf(system, torch.zeros(5, dtype=dtype), **options)
+    assert res.converged and res.n_iter == free.n_iter
+    torch.testing.assert_close(res.x, free.x)
+
+
+def test_no_reflected_step_where_its_square_underflows():
+    from piazzi._trf import _reflected_range
+
+    lo, hi = _reflected_range(0.5, 1.0, 0.0, 0.0, 0.0, 1e-170, 0.995)
+    assert lo > hi
+
+
+def test_a_value_only_trial_without_a_finite_system_is_rejected():
+    """value_fun is finite where the system's loss is not: the run moved there and returned a loss of NaN. It now goes
+    on as if value_fun had not been finite either."""
+
+    def value(x):
+        return 0.25 * (x**4).sum()
+
+    def walled(x):
+        return torch.where((x.abs() < 0.9).any(), torch.nan, value(x))
+
+    def system(x):
+        return walled(x), x**3, torch.diag(3 * x**2)
+
+    res = piazzi.trf(system, t(-1.3), value_fun=value, first_trial="value")
+    ordinary = piazzi.trf(system, t(-1.3), value_fun=walled, first_trial="value")
+    assert torch.isfinite(res.fun) and -1.3 < res.x.item() <= -0.9
+    assert torch.equal(res.x, ordinary.x) and (res.message, res.n_iter) == (ordinary.message, ordinary.n_iter)
