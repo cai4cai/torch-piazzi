@@ -182,4 +182,4 @@ res = piazzi.least_squares(lambda p: p[0] * torch.exp(-p[1] * t) - y, x0, verbos
     ...
 ```
 
-Pass `verbose=10` to print every tenth iteration. The table comes from {func}`piazzi.print_progress`, a ready-made callback: use `callback=piazzi.print_progress(file=...)` to write it elsewhere than standard output.
+Pass `verbose=10` to print every tenth iteration. {func}`piazzi.print_progress` prints the same table as a ready-made callback: use `callback=piazzi.print_progress(file=...)` to write it elsewhere than standard output.

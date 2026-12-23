@@ -18,7 +18,6 @@ from .._logging import logged_backend
 from .._manifolds import Manifold, XScale
 from .._numpy import n2t, t2n
 from .._poll import noise, poll_points, poll_step
-from .._progress import with_progress
 from .._results import Callback, IterationInfo, OptimizeResult
 from .._tensors import check_x0, detach_tree, split_aux
 
@@ -63,7 +62,7 @@ def minimize(
     x_scale: XScale | None = None,
     has_aux: bool = False,
     callback: Callback | None = None,
-    verbose: bool | int = False,
+    verbose: bool | int = False,  # its table is printed by logged_backend
     final_poll: bool = False,
     options: dict[str, Any] | None = None,
 ) -> OptimizeResult:
@@ -198,7 +197,6 @@ def minimize(
         if not bool(torch.isinf(lower).all() and torch.isinf(upper).all()):
             box = lower, upper
             x0 = torch.clamp(flat, lower, upper).reshape(user_shape)  # an x0 outside the box is projected onto it
-    callback = with_progress(callback, verbose)  # before the chart wraps it: the table is in the units of x
     chart = chart_for(x0, manifold, x_scale)  # NLopt has neither x_scale nor manifolds of its own
     if box is not None and isinstance(chart, FixedAnchor):
         raise ValueError("bounds are not supported with manifold=")

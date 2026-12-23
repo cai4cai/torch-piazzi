@@ -56,6 +56,7 @@ def minimize(
     manifold: Manifold | None = None,
     x_scale: XScale | None = None,
     callback: Callback | None = None,
+    verbose: bool | int = False,  # its table is printed by logged_backend
     options: dict[str, Any] | None = None,
 ) -> OptimizeResult:
     """Run ``torchmin.minimize`` (pytorch-minimize) on a scalar function written in PyTorch.
@@ -94,6 +95,9 @@ def minimize(
             the native solvers; returning ``True`` stops the run. ``info.accepted`` is
             ``False`` when the iterate did not move (a rejected trust-region step), and then
             ``info.x`` is the previous iterate. Default: ``None``
+        verbose (bool or int, optional): print a table of the run's progress with
+            :func:`piazzi.print_progress` before calling ``callback``: ``True`` prints every
+            iteration and an integer ``k`` every ``k``-th one. Default: ``False``
         options (dict, optional): torchmin's method-specific options (``max_iter``, ``gtol``,
             ``xtol``, ``history_size``, ``line_search``, ...). ``callback`` and ``return_all``
             are not accepted; torchmin's own ``disp`` is. Default: ``None``

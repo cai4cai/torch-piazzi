@@ -40,9 +40,17 @@ __all__ = ["METHODS", "minimize"]
 
 
 def _register(name: str):
-    def method(fun, x0, *, has_aux=False, manifold=None, x_scale=None, callback=None, **options):
+    def method(fun, x0, *, has_aux=False, manifold=None, x_scale=None, callback=None, verbose=False, **options):
         return minimize(
-            fun, x0, name, has_aux=has_aux, manifold=manifold, x_scale=x_scale, callback=callback, options=options
+            fun,
+            x0,
+            name,
+            has_aux=has_aux,
+            manifold=manifold,
+            x_scale=x_scale,
+            callback=callback,
+            verbose=verbose,
+            options=options,
         )
 
     method.__name__ = method.__qualname__ = f"torchmin_{name.replace('-', '_')}"

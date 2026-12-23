@@ -23,9 +23,12 @@ import inspect
 import itertools
 import logging
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:  # _progress imports _results, which imports this module
+    from ._progress import ProgressHandler
 
 __all__ = [
     "BATCHED",
@@ -106,20 +109,24 @@ class LazyScalar:
 
 
 class RunLog:
-    """The records of one run, to ``piazzi.<logger>``: the start, the iterations, the decisions and the end.
+    """The records of one run, to ``piazzi.<solver>``: the start, the iterations, the decisions and the end.
 
     A native solver's :class:`~piazzi._results.RunReport` and a wrapper of a third-party solver
     (:func:`logged_backend`) write the same records through it, so that every run has one shape: ``solver``, ``run``
     and ``problem`` (in a batched run, whose problems share its ``run``) in every record, ``event`` in all but the
     iterations. ``extra`` are fields for every record (a wrapper's ``method``).
 
+    ``progress`` is the run's own handler (``verbose``, see :func:`piazzi._progress.progress_handler`). It gets the
+    iteration records directly, not through the logger, so that ``verbose`` changes no level or handler that other runs
+    or the application share, and prints whatever they are.
+
     Every field and argument is a Python number or a :class:`LazyScalar`: a record never reads a tensor. A caller that
     must build something first (the copies of the losses) tests :meth:`enabled` before it does.
     """
 
-    def __init__(self, solver: str, logger: str | None = None, **extra: Any):
-        self.solver = solver
-        self.logger = run_logger(solver if logger is None else logger)
+    def __init__(self, solver: str, progress: ProgressHandler | None = None, **extra: Any):
+        self.solver, self.progress = solver, progress
+        self.logger = run_logger(solver)
         row = current_row.get()
         self.base = {"solver": solver, **extra}
         if row is None:
@@ -151,21 +158,20 @@ class RunLog:
             self.event("start", "start, %d variables", size, level=logging.INFO)
 
     def iteration(self, iteration: int, f: Any, f_start: Any, accepted: bool, counts: dict[str, int]) -> None:
-        """The record of an iteration, with the two losses (tensors) as private copies that are read when formatted."""
-        if self.enabled(logging.DEBUG):
-            fun, fun_start = LazyScalar(f.detach().clone()), LazyScalar(f_start.detach().clone())
-            self.emit(
-                logging.DEBUG,
-                "iteration %d, fun=%s, %s",
-                iteration,
-                fun,
-                "accepted" if accepted else "rejected",
-                iteration=iteration,
-                accepted=accepted,
-                fun=fun,
-                fun_start=fun_start,
-                **counts,
-            )
+        """The record of an iteration, with the two losses (tensors) as private copies that are read when formatted.
+
+        It goes to the logger if ``DEBUG`` is enabled, and to the run's own handler (``verbose``) if it has one.
+        """
+        if self.progress is None and not self.enabled(logging.DEBUG):
+            return
+        fun, fun_start = LazyScalar(f.detach().clone()), LazyScalar(f_start.detach().clone())
+        text, args = "iteration %d, fun=%s, %s", (iteration, fun, "accepted" if accepted else "rejected")
+        fields = {"iteration": iteration, "accepted": accepted, "fun": fun, "fun_start": fun_start, **counts}
+        self.emit(logging.DEBUG, text, *args, **fields)
+        if self.progress is not None:
+            record = {"name": self.logger.name, "levelno": logging.DEBUG, "levelname": "DEBUG"}
+            message = {"msg": "%s: " + text, "args": (self.solver, *args)}
+            self.progress.handle(logging.makeLogRecord({**record, **message, **self.base, **fields}))
 
     def end(self, f: Any, n_iter: int, converged: bool, message: str, counts: dict[str, int]) -> None:
         """The last record of a run: the verdict (``message``), the iterations, the final loss and the counts."""
@@ -200,7 +206,9 @@ def logged_backend(backend: str, *, iterations: Callable[[], bool] = lambda: Tru
     record (``event="error"``) if the solver raises. The third-party
     solver evaluates and decides where piazzi cannot see, so its evaluations and decision points are not logged, and the
     start record says so in a ``WARNING``, once per process and backend. ``iterations()`` says whether the installed
-    solver reports iterations at all. With the logger disabled the wrapper runs as if undecorated.
+    solver reports iterations at all. The table of the wrapper's ``verbose``, if it has that parameter, is printed here
+    from the same records, so the wrapper itself ignores ``verbose``. With the logger disabled and no ``verbose`` the
+    wrapper runs as if undecorated.
     """
 
     def decorate(wrapper: Callable) -> Callable:
@@ -208,7 +216,11 @@ def logged_backend(backend: str, *, iterations: Callable[[], bool] = lambda: Tru
 
         @functools.wraps(wrapper)
         def logged(*args: Any, **kwargs: Any) -> Any:
-            if not run_logger(backend).isEnabledFor(logging.WARNING):  # the lowest level of any record
+            from ._progress import progress_handler  # here, not at the top: see TYPE_CHECKING
+
+            # Keyword-only in every wrapper that has it; in the others, it is an option of the third-party solver.
+            progress = progress_handler(kwargs.get("verbose", False) if "verbose" in signature.parameters else False)
+            if progress is None and not run_logger(backend).isEnabledFor(logging.WARNING):  # no level of any record
                 return wrapper(*args, **kwargs)
             try:
                 bound = signature.bind(*args, **kwargs)
@@ -217,11 +229,12 @@ def logged_backend(backend: str, *, iterations: Callable[[], bool] = lambda: Tru
             arguments = bound.arguments
             method = arguments.get("method") or arguments.get("optimizer")
             label = getattr(method, "__name__", method)
-            log = RunLog(backend, method=None if label is None else str(label))
+            log = RunLog(backend, progress, method=None if label is None else str(label))
             x0 = arguments.get("x0")
             log.start(x0.numel() if isinstance(x0, torch.Tensor) else 0)
             reports = iterations() and "callback" in signature.parameters
-            if (backend, reports) not in _warned:  # once per process: a loop of runs would repeat it
+            # Once per process: a loop of runs would repeat it.
+            if log.enabled(logging.WARNING) and (backend, reports) not in _warned:
                 _warned.add((backend, reports))
                 log.emit(
                     logging.WARNING,
@@ -230,7 +243,8 @@ def logged_backend(backend: str, *, iterations: Callable[[], bool] = lambda: Tru
                     "the iterations it reports" if reports else "no iterations (this solver does not report them)",
                     event="limited",
                 )
-            if reports and log.enabled(logging.DEBUG):
+            # verbose needs the callback even if the solver takes none: the wrapper then says why it cannot print.
+            if progress is not None or (reports and log.enabled(logging.DEBUG)):
                 user = arguments.get("callback")
 
                 def log_iteration(info: Any) -> Any:

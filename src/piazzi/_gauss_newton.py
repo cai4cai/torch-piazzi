@@ -26,7 +26,7 @@ from ._line_search import (
 )
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._manifolds import Manifold
-from ._progress import with_progress
+from ._progress import progress_handler
 from ._requests import Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._stopping import (
@@ -434,7 +434,7 @@ def gauss_newton(
         )
     check_nonmonotone(line_search, gll_memory, zh_eta)
     check_tolerances(ftol, gtol, xtol)
-    callback = with_progress(callback, verbose)
+    progress = progress_handler(verbose)
     linear_solver = resolve_linear_solver(linear_solver)
     if inexact_linear and not callable(getattr(linear_solver, "_solve_with_options", None)):
         raise ValueError("inexact_linear requires a built-in iterative linear solver")
@@ -450,7 +450,7 @@ def gauss_newton(
         raise ValueError("bounds need a linear solver on the normal equations, not one that works on J ('qr', 'lsmr')")
     x, shape = check_x0(x0, manifold)
     limits = feasible_bounds(bounds, x, shape) if bounded else None
-    run = RunReport(shape, callback, method)
+    run = RunReport(shape, callback, method, progress)
     # Private: the hand-off of a batched run's vectorised phases, which cover Levenberg-Marquardt without bounds.
     assert _resume is None or (method == "lm" and not bounded and not inexact_linear)
     evaluator = SystemEvaluator(
