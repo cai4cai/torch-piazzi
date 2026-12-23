@@ -1,4 +1,4 @@
-"""A ready-made progress printer for the solvers' ``callback``."""
+"""The table of a run's progress: a ready-made ``callback``, and the log handler behind ``verbose``."""
 
 from __future__ import annotations
 
@@ -32,8 +32,9 @@ def print_progress(every: int = 1, file: TextIO | None = None) -> Callable[[Iter
     printer that a run starts (and a printer called from another callback tells a new run by a problem that has
     already printed starting over at iteration 0). A batch of many problems prints
     a row per problem per iteration, so pass ``every`` (``verbose=k``) to thin it. Every solver and wrapper also takes
-    ``verbose=True`` (or ``verbose=k``), which runs this printer before its ``callback``; call
-    ``print_progress`` yourself to print to another ``file``.
+    ``verbose=True`` (or ``verbose=k``), which prints the same table before calling its ``callback``
+    (from the run's log records, see :class:`piazzi.ProgressHandler`); call ``print_progress`` yourself to print
+    to another ``file``.
 
     Args:
         every (int, optional): print every ``every``-th iteration. Default: ``1``
@@ -56,10 +57,28 @@ def print_progress(every: int = 1, file: TextIO | None = None) -> Callable[[Iter
             0   3.876612e-01     7.208e-01  accepted           0       0         2
             2   4.938297e-10     1.000e+00  accepted           0       0         4...
     """
+    return _Printer(_check_every(every), file)
+
+
+def _check_every(every: int) -> int:
     if not (isinstance(every, int) and every >= 1):
         raise ValueError(f"every must be a positive integer, got {every!r}")
+    return every
 
-    return _Printer(every, file)
+
+def _header(problem: int | None) -> str:
+    """The table's header, with a first column for the problem in a batched run."""
+    return _HEADER if problem is None else f"{'problem':>7}  {_HEADER}"
+
+
+def _row(
+    iteration: int, fun: float, start: float, accepted: bool, counts: tuple[int, int, int], problem: int | None
+) -> str:
+    """The table's row for an iteration, from a callback's :class:`IterationInfo` or a log record."""
+    rel = (start - fun) / abs(start) if start != 0 and math.isfinite(start) else math.nan
+    step = "accepted" if accepted else "rejected"
+    row = f"{iteration:>5}  {fun:>13.6e}  {rel:>12.3e}  {step:>8}  {counts[0]:>10}  {counts[1]:>6}  {counts[2]:>8}"
+    return row if problem is None else f"{problem:>7}  {row}"
 
 
 class _Printer:
@@ -74,42 +93,24 @@ class _Printer:
         self.seen.clear()
 
     def __call__(self, info: IterationInfo) -> None:
-        self.row(
-            info.iteration,
-            float(info.fun),
-            float(info.fun_start),
-            info.accepted,
-            (info.n_fun_grad, info.n_fun, info.n_system),
-            info.problem,
-        )
-
-    def row(
-        self,
-        iteration: int,
-        fun: float,
-        start: float,
-        accepted: bool,
-        counts: tuple[int, int, int],
-        problem: int | None,
-    ) -> None:
-        """Print an iteration's row (and the header before a run's first): from a callback or from a log record."""
         out = sys.stdout if self.file is None else self.file
-        if problem is not None:
+        if info.problem is None:
+            first = info.iteration == 0
+        else:
             # Without new_run (a printer inside another callback): a problem that reported in this printer already and
             # starts over at iteration 0 is in a new run.
-            if iteration == 0 and problem in self.seen:
+            if info.iteration == 0 and info.problem in self.seen:
                 self.seen.clear()
-            if not self.seen:
-                print(f"{'problem':>7}  {_HEADER}", file=out)
-            self.seen.add(problem)
-        elif iteration == 0:
-            print(_HEADER, file=out)
-        if iteration % self.every:
-            return
-        rel = (start - fun) / abs(start) if start != 0 and math.isfinite(start) else math.nan
-        step = "accepted" if accepted else "rejected"
-        row = f"{iteration:>5}  {fun:>13.6e}  {rel:>12.3e}  {step:>8}  {counts[0]:>10}  {counts[1]:>6}  {counts[2]:>8}"
-        print(f"{problem:>7}  {row}" if problem is not None else row, file=out)
+            first = not self.seen
+            self.seen.add(info.problem)
+        if first:
+            print(_header(info.problem), file=out)
+        if info.iteration % self.every == 0:
+            counts = info.n_fun_grad, info.n_fun, info.n_system
+            print(
+                _row(info.iteration, float(info.fun), float(info.fun_start), info.accepted, counts, info.problem),
+                file=out,
+            )
 
 
 class ProgressHandler(logging.Handler):
@@ -117,10 +118,13 @@ class ProgressHandler(logging.Handler):
 
     Every ``DEBUG`` iteration record of a solver (the loggers ``piazzi.lbfgs``, ``piazzi.lm``, ... of
     :doc:`the logging guide <../guide/logging>`) carries the fields of a row (the iteration, the loss, whether the
-    step was accepted, the counts), and this handler prints them with the code of :func:`print_progress`, so that
-    ``verbose=True``, :func:`print_progress` and the log show one table. Add it to the ``piazzi`` logger and enable
-    ``DEBUG`` there; a run in a batch prints the row of its problem as :func:`print_progress` does. It reads no more
-    from a device than the printer does (one loss per printed row) and never prints a record of another kind.
+    step was accepted, the counts), and this handler prints them as :func:`print_progress` does. ``verbose=True`` uses
+    it too: the run gives its records to a handler of its own, whatever the level of the loggers. To print the runs of
+    code that you do not call yourself, add one to the ``piazzi`` logger and enable ``DEBUG`` there.
+
+    A header is printed before the first row of each run (the ``run`` field of its records), once for a batched run,
+    whose rows start with their problem. The handler reads one or two losses from the device per printed row, and
+    never prints a record of another kind.
 
     Args:
         every (int, optional): print every ``every``-th iteration. Default: ``1``
@@ -148,65 +152,66 @@ class ProgressHandler(logging.Handler):
 
     def __init__(self, every: int = 1, file: TextIO | None = None):
         super().__init__(logging.DEBUG)
-        if not (isinstance(every, int) and every >= 1):
-            raise ValueError(f"every must be a positive integer, got {every!r}")
-        self.printer = _Printer(every, file)
+        self.every, self.file = _check_every(every), file
+        self.batches: set[tuple[int | None, int]] = set()  # the batched runs (process, run) that have their header
 
     def emit(self, record: logging.LogRecord) -> None:
         row: Any = record
-        if hasattr(row, "event") or not hasattr(row, "iteration"):
-            return  # an iteration record has no event
-        self.printer.row(
-            row.iteration,
-            float(row.fun),
-            float(row.fun_start),
-            row.accepted,
-            (row.n_fun_grad, row.n_fun, row.n_system),
-            getattr(row, "problem", None),
-        )
-
-
-class _Chained:
-    """A printer followed by the user's callback, whose return value decides whether to stop."""
-
-    def __init__(self, printer: _Printer, callback: Callback):
-        self.printer, self.callback = printer, callback
-
-    def new_run(self) -> None:
-        self.printer.new_run()
-        start_batched_run(self.callback)  # the user's callback may be a printer too (print_progress with verbose)
-
-    def __call__(self, info: IterationInfo) -> bool | None:
-        self.printer(info)
-        return self.callback(info)
+        if row.name.partition(".")[0] != "piazzi" or hasattr(row, "event") or not hasattr(row, "iteration"):
+            return  # another library's record, or not an iteration's (which has no event)
+        if row.iteration % self.every:
+            return
+        out = sys.stdout if self.file is None else self.file
+        problem = getattr(row, "problem", None)
+        if problem is None:
+            first = row.iteration == 0
+        else:  # the first row of any of the batch's problems
+            first = (row.process, row.run) not in self.batches
+            self.batches.add((row.process, row.run))
+        if first:
+            print(_header(problem), file=out)
+        counts = row.n_fun_grad, row.n_fun, row.n_system
+        print(_row(row.iteration, float(row.fun), float(row.fun_start), row.accepted, counts, problem), file=out)
 
 
 def start_batched_run(callback: Callback | None) -> None:
-    """Tell a printer (``print_progress``, ``verbose``, or a chain of them) that a batched run starts.
+    """Tell :func:`print_progress`, as the ``callback`` of a batched run, that the run starts.
 
-    Only piazzi's own printers are told: a user's callback is left alone, whatever methods it has.
+    Only piazzi's own printer is told: a user's callback is left alone, whatever methods it has.
     """
-    if isinstance(callback, (_Printer, _Chained)):
+    if isinstance(callback, _Printer):
         callback.new_run()
 
 
-def with_progress(callback: Callback | None, verbose: bool | int) -> Callback | None:
-    """``callback``, preceded by :func:`print_progress` when ``verbose`` asks for it.
+def with_printer(callback: Callback | None, progress: ProgressHandler) -> Callback:
+    """``callback`` preceded by the table of ``progress``, for a method that piazzi does not pass ``verbose``.
 
-    Every solver and wrapper calls this on its ``callback`` and ``verbose`` arguments:
-    ``False`` or ``0`` leaves ``callback`` as it is, ``True`` prints every iteration and an
-    integer ``k`` every ``k``-th one. The user's callback still runs after the printer, and its
-    return value still decides whether to stop the run.
+    ``callback``'s return value still decides whether to stop the run.
     """
+    printer = _Printer(progress.every, progress.file)
+
+    def notify(info: IterationInfo) -> bool | None:
+        printer(info)
+        return None if callback is None else callback(info)
+
+    return notify
+
+
+def progress_handler(verbose: bool | int | ProgressHandler) -> ProgressHandler | None:
+    """The handler that prints a run's table for its ``verbose`` argument, or None if it asks for none.
+
+    Every solver and wrapper calls this on its ``verbose``: ``False`` or ``0`` prints nothing, ``True`` prints every
+    iteration and an integer ``k`` every ``k``-th one. The run gives its iteration records to the handler itself
+    (:class:`piazzi._logging.RunLog`), before it calls the user's ``callback``, whatever the level of its logger. A
+    :class:`ProgressHandler` is returned as it is: an entry point that has checked ``verbose`` passes its handler on,
+    and a batched run gives one to all its problems, for one table.
+    """
+    if isinstance(verbose, ProgressHandler):
+        return verbose
     if isinstance(verbose, bool):
         every = int(verbose)
     elif isinstance(verbose, int) and verbose >= 0:
         every = verbose
     else:
         raise ValueError(f"verbose must be a bool or a non-negative integer, got {verbose!r}")
-    if every == 0:
-        return callback
-    printer = _Printer(every, None)
-    if callback is None:
-        return printer
-    return _Chained(printer, callback)
+    return ProgressHandler(every) if every else None

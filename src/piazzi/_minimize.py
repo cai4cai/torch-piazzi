@@ -12,7 +12,7 @@ import torch
 from ._hzcg import hzcg
 from ._lbfgs import bfgs, lbfgs
 from ._manifolds import Manifold, XScale
-from ._progress import with_progress
+from ._progress import progress_handler, with_printer
 from ._results import Callback, OptimizeResult
 from ._torch_optim import torch_optimizer
 
@@ -160,10 +160,12 @@ def minimize(
         >>> res.x
         tensor([1.0000, 1.0000], dtype=torch.float64)
     """
-    callback = with_progress(callback, verbose)  # here, so that every method prints the same way
+    progress = progress_handler(verbose)
     if isinstance(method, type) and issubclass(method, torch.optim.Optimizer):
         if bounds is not None:
             raise ValueError("bounds= is not supported with torch.optim optimisers; use method='lbfgs'")
+        if progress is not None:  # not as verbose=, which may be an option of the optimiser
+            callback = with_printer(callback, progress)
         return torch_optimizer(
             fun, x0, method, has_aux=has_aux, callback=callback, manifold=manifold, x_scale=x_scale, **(options or {})
         )
@@ -185,6 +187,13 @@ def minimize(
         if "x_scale" not in inspect.signature(MINIMIZE_METHODS[key]).parameters:
             raise ValueError(f"x_scale= is not supported with method={method!r}")
         extra["x_scale"] = x_scale
+    if progress is not None:
+        if f"{getattr(MINIMIZE_METHODS[key], '__module__', None)}.".startswith("piazzi."):
+            if "verbose" in (options or {}):
+                raise TypeError("pass verbose as an argument of minimize or in options, not both")
+            extra["verbose"] = progress  # only piazzi's own methods take the handler
+        else:  # a method registered by the user need not know verbose, or may mean something else by it
+            callback = with_printer(callback, progress)
     if bounds is not None:
         if key != "lbfgs":
             raise ValueError(f"bounds= is only supported with method='lbfgs', got {method!r}")

@@ -13,7 +13,7 @@ from ._arguments import check_choice, check_tolerances
 from ._evaluation import ScalarEvaluator
 from ._line_search import curvature_steps
 from ._manifolds import Manifold, XScale, scaled_manifold
-from ._progress import with_progress
+from ._progress import progress_handler
 from ._requests import FUN_GRAD, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._scalar_phases import EVALUATE, CurvatureSearches
@@ -250,10 +250,10 @@ def hzcg(
     if not max_step > 0:
         raise ValueError("max_step must be positive")
     check_tolerances(ftol, 0.0 if gtol is None else gtol, xtol)
-    callback = with_progress(callback, verbose)
+    progress = progress_handler(verbose)
     x, shape = check_x0(x0, manifold)
     manifold = scaled_manifold(manifold, x_scale)
-    run = RunReport(shape, callback, "hzcg")
+    run = RunReport(shape, callback, "hzcg", progress)
     evaluator = ScalarEvaluator(fun, None, run, has_aux=has_aux, manifold=manifold)
     # At most two search budgets: retain a failed conjugate search through its retry.
     cache: list[tuple[torch.Tensor, torch.Tensor, Any, torch.Tensor]] = []

@@ -1,10 +1,13 @@
 """Tests of the structured logging of solver runs (#207)."""
 
+import concurrent.futures
 import contextlib
 import importlib
 import io
 import json
 import logging
+import threading
+import typing
 
 import pytest
 import torch
@@ -228,6 +231,85 @@ def test_the_fallback_to_generators_gives_its_reason(collect):
     assert first.vectorised is False and first.reason == "a callback or verbose"
 
 
+# --- the run's number --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", RUNS)
+def test_every_record_of_a_run_carries_its_number(name, collect):
+    RUNS[name]()
+    first = {r.run for r in collect.records}
+    collect.records.clear()
+    RUNS[name]()
+    second = {r.run for r in collect.records}
+    assert len(first) == len(second) == 1 and max(second) > max(first)
+
+
+@pytest.mark.parametrize("vectorised", [False, True])
+@pytest.mark.parametrize("entry", ["least_squares", "minimize"])
+def test_a_batched_run_has_one_number(entry, vectorised, collect):
+    x0 = X0.expand(40, -1) + torch.linspace(0, 0.5, 40, dtype=D)[:, None]
+    args = (y.expand(40, -1),)
+    if entry == "least_squares":
+        piazzi.least_squares_batched(batched_residuals, x0, args=args, method="lm", vectorised=vectorised)
+    else:
+        fun = lambda p, y_: 0.5 * batched_residuals(p, y_).square().sum(-1)  # noqa: E731
+        piazzi.minimize_batched(fun, x0, args=args, vectorised=vectorised)
+    assert {"round", None} <= {getattr(r, "event", None) for r in collect.records}
+    assert len({r.run for r in collect.records}) == 1  # the batch's records and its problems'
+
+
+def test_concurrent_runs_are_told_apart(collect):
+    barrier = threading.Barrier(2, timeout=30)
+
+    def run(_):
+        def callback(info):
+            if info.iteration == 0:
+                barrier.wait()  # both runs are under way
+
+        return RUNS["lbfgs"](callback=callback)
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(run, range(2)))
+    runs = {r.run for r in collect.records}
+    assert len(runs) == 2
+    for number in runs:
+        mine = [r.iteration for r in collect.records if r.run == number and not hasattr(r, "event")]
+        assert mine == list(range(results[0].n_iter))
+
+
+def test_a_run_inside_a_batched_callback_is_not_of_the_batch(collect):
+    def callback(info):
+        if info.iteration == 0 and info.problem == 1:
+            RUNS["lbfgs"]()
+
+    x0 = torch.stack([X0, X0 + 0.5])
+    piazzi.least_squares_batched(batched_residuals, x0, args=(y.expand(2, -1),), method="lm", callback=callback)
+    inner = [r for r in collect.records if r.name == "piazzi.lbfgs"]
+    batch = {r.run for r in collect.records if r.name != "piazzi.lbfgs"}
+    assert inner and not any(hasattr(r, "problem") for r in inner)
+    assert len(batch) == 1 and len({r.run for r in inner} | batch) == 2
+
+
+def test_a_run_inside_a_batched_linear_solver_is_not_of_the_batch(collect):
+    from piazzi._linear_solvers import resolve_linear_solver
+
+    dense = resolve_linear_solver("dense")
+
+    def linear_solver(*args, **kwargs):
+        RUNS["lbfgs"]()
+        return dense(*args, **kwargs)
+
+    x0 = torch.stack([X0, X0 + 0.5])
+    piazzi.least_squares_batched(
+        batched_residuals, x0, args=(y.expand(2, -1),), method="gn", linear_solver=linear_solver
+    )
+    inner = [r for r in collect.records if r.name == "piazzi.lbfgs"]
+    batch = [r for r in collect.records if r.name != "piazzi.lbfgs"]
+    assert inner and not any(hasattr(r, "problem") for r in inner)
+    assert len({r.run for r in batch}) == 1 and not {r.run for r in batch} & {r.run for r in inner}
+    assert {r.problem for r in batch if r.name == "piazzi.gn"} == {0, 1}
+
+
 # --- decision points ---------------------------------------------------------------------------------------------
 
 
@@ -361,6 +443,101 @@ def test_wrappers_print_the_shared_table_for_verbose(module, capsys):
     assert lines[0].split() == ["iter", "fun", "rel_decrease", "step", "n_fun_grad", "n_fun", "n_system"]
 
 
+@contextlib.contextmanager
+def silenced():
+    """An application that silenced every record of its process."""
+    logging.disable(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        logging.disable(logging.NOTSET)
+
+
+@pytest.mark.parametrize("name", ["lm", "lbfgs"])
+def test_verbose_prints_whatever_the_loggers_and_changes_none(name, capsys):
+    loggers = [logging.getLogger(n) for n in ("piazzi", f"piazzi.{name}")]
+    before = [(logger.level, list(logger.handlers)) for logger in loggers]
+    known = set(logging.Logger.manager.loggerDict)
+    with capturing(level=logging.INFO) as handler:
+        RUNS[name](verbose=True)
+    expected = capsys.readouterr().out
+    assert len(expected.splitlines()) > 2
+    assert [r.event for r in handler.records] == ["start", "end"]  # the application gets its INFO records only
+    with silenced():
+        RUNS[name](verbose=True)
+    assert capsys.readouterr().out == expected
+    assert [(logger.level, list(logger.handlers)) for logger in loggers] == before
+    assert set(logging.Logger.manager.loggerDict) == known
+
+
+def test_verbose_and_the_log_get_the_same_iterations(collect, capsys):
+    RUNS["lm"](verbose=True)
+    printed = [int(line.split()[0]) for line in capsys.readouterr().out.splitlines()[1:]]
+    assert printed == [r.iteration for r in collect.records if not hasattr(r, "event")]
+
+
+def test_verbose_prints_only_its_own_run(capsys):
+    """A solver called in the objective (or the callback) of a verbose run is not printed."""
+
+    def outer(p):
+        RUNS["lbfgs"]()
+        return cost(p)
+
+    res = piazzi.minimize(outer, X0, verbose=True, callback=lambda info: RUNS["gn"]() and None)
+    assert len(capsys.readouterr().out.splitlines()) == res.n_iter + 1
+
+
+def test_verbose_reads_the_losses_of_the_printed_rows_only(item_calls):
+    RUNS["lbfgs"]()
+    plain = len(item_calls)
+    item_calls.clear()
+    RUNS["lbfgs"](verbose=1000)  # iteration 0 only: the loss after it and at its start
+    assert len(item_calls) == plain + 2
+
+
+def test_progress_handler_prints_a_header_per_batched_run():
+    out = io.StringIO()
+    x0, args = torch.stack([X0, X0 + 0.5]), (y.expand(2, -1),)
+    with capturing(piazzi.ProgressHandler(file=out)):
+        for _ in range(2):
+            piazzi.least_squares_batched(batched_residuals, x0, args=args, method="lm", vectorised=False)
+        phases_run()
+    assert 2 <= sum("problem" in line for line in out.getvalue().splitlines()) <= 3  # phases: only hand-offs print
+
+
+def test_progress_handler_prints_the_header_of_a_run_that_another_overtakes():
+    """The outer run starts first, but the solver in its objective prints first."""
+    inner = []
+
+    def outer(p):
+        inner.append(RUNS["bfgs"]())
+        return cost(p)
+
+    out = io.StringIO()
+    with capturing(piazzi.ProgressHandler(file=out)):
+        piazzi.minimize(outer, X0)
+    lines = out.getvalue().splitlines()
+    first_rows = [i for i, line in enumerate(lines) if line.split()[0] == "0"]
+    assert len(first_rows) == len(inner) + 1 and all(lines[i - 1].split()[0] == "iter" for i in first_rows)
+
+
+def test_progress_handler_ignores_the_records_of_other_libraries():
+    out = io.StringIO()
+    logger = logging.Logger("other")
+    logger.addHandler(piazzi.ProgressHandler(file=out))
+    logger.debug("step", extra={"iteration": 3})
+    assert out.getvalue() == ""
+
+
+def test_verbose_in_both_places_is_refused_clearly():
+    with pytest.raises(TypeError, match="not both"):
+        piazzi.minimize(cost, X0, verbose=True, options={"verbose": True})
+
+
+def test_the_annotations_of_print_progress_resolve():
+    assert typing.get_type_hints(piazzi.print_progress)["every"] is int
+
+
 def test_progress_handler_checks_every():
     with pytest.raises(ValueError, match="every"):
         piazzi.ProgressHandler(every=0)
@@ -420,6 +597,7 @@ def test_a_wrapper_logs_its_start_its_iterations_and_its_end(name, collect):
     assert [r.iteration for r in iterations] == [i.iteration for i in infos] and iterations
     assert [r.accepted for r in iterations] == [i.accepted for i in infos]
     assert not any(isinstance(v, torch.Tensor) for r in records for v in r.__dict__.values())
+    assert len({r.run for r in records}) == 1
 
 
 @pytest.mark.parametrize("name", WRAPPERS)
@@ -481,6 +659,64 @@ def test_progress_handler_prints_the_rows_of_a_wrapper(name):
         WRAPPERS[name]()
     lines = out.getvalue().splitlines()
     assert lines and lines[0].split()[:2] == ["iter", "fun"]
+
+
+@pytest.mark.parametrize("name", WRAPPERS)
+def test_verbose_of_a_wrapper_prints_the_table_of_print_progress(name, capsys):
+    from piazzi import _logging
+
+    needs_iterations(name)
+    with capturing(level=logging.CRITICAL):
+        WRAPPERS[name](verbose=2)
+        printed = capsys.readouterr().out
+        WRAPPERS[name](callback=piazzi.print_progress(every=2))
+    assert printed == capsys.readouterr().out and len(printed.splitlines()) >= 2
+    assert not _logging._warned  # the limits of the log are still to be said
+
+
+def test_verbose_of_minimize_reaches_the_methods_of_a_backend_and_of_the_user(capsys, monkeypatch):
+    def mine(fun, x0, *, has_aux, callback, **options):  # the documented signature: no verbose
+        assert not options
+        return piazzi.lbfgs(fun, x0, has_aux=has_aux, callback=callback)
+
+    monkeypatch.setitem(piazzi.MINIMIZE_METHODS, "mine", mine)
+    infos = []
+    piazzi.minimize(cost, X0, method="mine", verbose=True, callback=infos.append)
+    printed = capsys.readouterr().out
+    assert len(printed.splitlines()) == len(infos) + 1
+    piazzi.minimize(cost, X0, verbose=True)
+    assert capsys.readouterr().out == printed
+    pytest.importorskip("torchmin")
+    piazzi.minimize(cost, X0, method="torchmin-bfgs", verbose=True)
+    printed = capsys.readouterr().out
+    piazzi.minimize(cost, X0, method="torchmin-bfgs", callback=piazzi.print_progress())
+    assert printed == capsys.readouterr().out and printed
+
+
+def test_verbose_leaves_the_verbose_of_a_user_method_alone(capsys, monkeypatch):
+    seen = []
+
+    def mine(fun, x0, *, has_aux, callback, verbose=0, **options):
+        seen.append(verbose)
+        return piazzi.lbfgs(fun, x0, has_aux=has_aux, callback=callback)
+
+    monkeypatch.setitem(piazzi.MINIMIZE_METHODS, "mine", mine)
+    res = piazzi.minimize(cost, X0, method="mine", verbose=True, options={"verbose": 3})
+    assert seen == [3] and len(capsys.readouterr().out.splitlines()) == res.n_iter + 1
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_an_optimiser_gets_its_own_verbose_option(verbose, capsys):
+    seen = []
+
+    class Optimiser(torch.optim.SGD):
+        def __init__(self, params, lr=0.01, verbose=False):
+            super().__init__(params, lr=lr)
+            seen.append(verbose)
+
+    options = {"verbose": "own", "max_iter": 2}
+    piazzi.minimize(cost, X0, method=Optimiser, verbose=verbose, options=options)
+    assert set(seen) == {"own"} and len(capsys.readouterr().out.splitlines()) == (3 if verbose else 0)
 
 
 def test_a_solver_that_reports_no_iterations_says_so(collect):

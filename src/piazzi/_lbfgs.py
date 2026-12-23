@@ -22,7 +22,7 @@ from ._line_search import (
     quadratic_step,
 )
 from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold, unscaled_gradient
-from ._progress import with_progress
+from ._progress import progress_handler
 from ._requests import FUN_GRAD, TRIAL, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._scalar_phases import EVALUATE, CurvatureSearches
@@ -377,7 +377,7 @@ def quasi_newton(
     if line_search == "hager_zhang" and not (c1 < 0.5 and hz_epsilon >= 0):
         raise ValueError(f"hager_zhang needs c1 < 1/2 and hz_epsilon >= 0, got c1={c1!r}, hz_epsilon={hz_epsilon!r}")
     check_tolerances(ftol, gtol, xtol)
-    callback = with_progress(callback, verbose)
+    progress = progress_handler(verbose)
     x, shape = check_x0(x0, manifold)
     if bounds is not None and not (manifold is None or rescales_vectors(manifold)):
         raise ValueError("bounds do not combine with a manifold other than plain vectors (Euclidean)")
@@ -397,7 +397,7 @@ def quasi_newton(
             assert rescales_vectors(manifold)  # plain vectors, maybe scaled: any other manifold was refused above
             scale = coordinate_scale(manifold, x, x.reshape(-1))
             scale_h = transfer(scale, "cpu", torch.float64)
-    run = RunReport(shape, callback, "bfgs" if history_size is None else "lbfgs")
+    run = RunReport(shape, callback, "bfgs" if history_size is None else "lbfgs", progress)
     # The evaluations, as requests: the value and gradient; a trial's value with its graph kept, whose gradient
     # (the deferred backward pass) is requested only if the trial is accepted; and value_fun's loss.
     evaluator = ScalarEvaluator(fun, value_fun, run, has_aux=has_aux, manifold=manifold)

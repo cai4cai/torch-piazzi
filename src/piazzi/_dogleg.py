@@ -26,7 +26,7 @@ from ._line_search import ceres_step
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, rescales_vectors
-from ._progress import with_progress
+from ._progress import progress_handler
 from ._requests import Requests, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, matvec
@@ -601,7 +601,7 @@ def dogleg(
     if not (initial_radius > 0 and max_radius > 0):
         raise ValueError("initial_radius and max_radius must be positive")
     check_tolerances(ftol, gtol, xtol)
-    callback = with_progress(callback, verbose)
+    progress = progress_handler(verbose)
     linear_solver = resolve_linear_solver(linear_solver)
     x, shape = check_x0(x0, manifold)
     # Bounds in the rectangular region (where the region has them even without bounds) or in the ellipsoid.
@@ -610,7 +610,7 @@ def dogleg(
     limits = feasible_bounds((None, None) if bounds is None else bounds, x, shape) if bounded else None
     # Private: the hand-off of a batched run's vectorised phases, which cover traditional dog-leg without bounds.
     assert _resume is None or (not bounded and dogleg_type == "traditional")
-    run = RunReport(shape, callback, "dogleg")
+    run = RunReport(shape, callback, "dogleg", progress)
     evaluator = SystemEvaluator(
         system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="dogleg"
     )

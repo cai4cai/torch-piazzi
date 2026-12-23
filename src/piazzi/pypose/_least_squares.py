@@ -184,6 +184,7 @@ def least_squares(
     max_iter: int = 100,
     step_tol: float = 1e-5,
     callback: Callback | None = None,
+    verbose: bool | int = False,  # its table is printed by logged_backend
 ) -> OptimizeResult:
     """Minimise a sum of squared residuals with PyPose's Gauss-Newton or Levenberg-Marquardt.
 
@@ -287,6 +288,9 @@ def least_squares(
             Default: ``1e-5``
         callback (Callable, optional): called after every iteration, accepted or not, with an
             :class:`piazzi.IterationInfo`; returning ``True`` stops the run. Default: ``None``
+        verbose (bool or int, optional): print a table of the run's progress with
+            :func:`piazzi.print_progress` before calling ``callback``: ``True`` prints every
+            iteration and an integer ``k`` every ``k``-th one. Default: ``False``
 
     Returns:
         OptimizeResult: ``x`` with the type, shape, dtype and device of ``x0``, and ``fun`` the

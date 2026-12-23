@@ -30,10 +30,10 @@ from ._gauss_newton import gauss_newton
 from ._least_squares import AuxTensors, _check_x_scale, jacobian_in_dtype_of
 from ._levenberg_marquardt import LevenbergMarquardtPhases
 from ._linear_solvers import resolve_linear_solver
-from ._logging import log_batch_path, log_batch_result, silence
+from ._logging import log_batch_path, log_batch_result, new_run, silence
 from ._losses import Loss, check_loss, robust_cost_rows, robust_terms
 from ._manifolds import Euclidean, Manifold, Scaled, XScale
-from ._progress import start_batched_run, with_progress
+from ._progress import ProgressHandler, progress_handler, start_batched_run
 from ._requests import SYSTEM, VALUE, requests_of
 from ._results import Callback, IterationInfo, OptimizeResult, _evaluation_cost
 from ._tensors import detach_tree, quiet_jvp_warnings, split_aux, transfer
@@ -242,21 +242,21 @@ def _start_batch(
     callback: Callback | None,
     verbose: bool | int,
     state_device: str | torch.device,
-) -> tuple[Callback | None, tuple, torch.device]:
-    """The checks of every batched entry point; its progress printer, checked ``args`` and state device."""
+) -> tuple[ProgressHandler | None, tuple, torch.device]:
+    """The checks of every batched entry point; its progress handler, checked ``args`` and state device."""
     if not isinstance(x0, torch.Tensor) or not x0.is_floating_point() or x0.dim() < 1:
         raise TypeError("x0 must be a floating-point tensor of shape (B, *shape), one starting point per row")
     if x0.shape[0] == 0:
         raise ValueError("x0 must hold at least one problem (B >= 1)")
     if max_batch is not None and not (isinstance(max_batch, int) and max_batch >= 1):
         raise ValueError("max_batch must be a positive integer or None")
-    # One printer for the whole batch, so that its header comes once; each problem's rows carry info.problem.
     state_device = torch.device(state_device)
     if state_device.type == "mps" and x0.dtype == torch.float64:
         raise ValueError("state_device is MPS, which has no float64: pass x0 in float32, or keep the state elsewhere")
-    callback = with_progress(callback, verbose)
+    # One handler for the whole batch, so that its header comes once; each problem's records carry its row.
+    progress = progress_handler(verbose)
     start_batched_run(callback)  # a printer reused from an earlier run prints this run's header
-    return callback, _check_args(args, x0.shape[0]), state_device
+    return progress, _check_args(args, x0.shape[0]), state_device
 
 
 def _solve_batch(
@@ -269,6 +269,7 @@ def _solve_batch(
     callback: Callback | None,
     max_batch: int | None,
     state_device: torch.device,
+    run_id: int,
     **options: Any,
 ) -> BatchedOptimizeResult:
     """Run ``solver`` on each problem of the batch, its state on ``state_device``, answered by ``answer``.
@@ -279,7 +280,7 @@ def _solve_batch(
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     host = x0.detach().to(state_device)
     requests = requests_of(solver)
-    driver = BatchDriver(batch, answer, args=args, shape=shape, device=device, max_batch=max_batch)
+    driver = BatchDriver(batch, answer, args=args, shape=shape, device=device, max_batch=max_batch, run_id=run_id)
     for i in range(batch):
         row = requests(_not_called, host[i], callback=_row_callback(callback, i, device), **options, **row_options(i))
         driver.adopt(i, row)
@@ -634,7 +635,7 @@ def least_squares_system_batched(
         raise ValueError(f"method must be one of {BATCHED_METHODS} in a batched run, not {method!r}")
     _check_x_scale(x_scale, method, kwargs.get("damping"))  # the refusals of single runs, with their messages
     _check_normal_equations_solver(kwargs.get("linear_solver"))
-    callback, args, state_device = _start_batch(
+    progress, args, state_device = _start_batch(
         x0, args, max_batch, callback, kwargs.pop("verbose", False), state_device
     )
     batch, shape = x0.shape[0], x0.shape[1:]
@@ -649,15 +650,27 @@ def least_squares_system_batched(
         options["method"] = method
     if not (isinstance(vectorised, bool) or vectorised == "auto"):  # not 1 or 0, which equal True and False
         raise ValueError(f"vectorised must be True, False or 'auto', not {vectorised!r}")
-    reason = _not_in_phases(method, bounds, callback, has_aux, x_scale, manifolds, state_device, options)
+    reason = _not_in_phases(method, bounds, callback, progress, has_aux, x_scale, manifolds, state_device, options)
     if vectorised is True and reason is not None:
         raise ValueError(f"vectorised=True: the vectorised phases do not cover this run ({reason})")
     in_phases = reason is None and (vectorised is True or (vectorised == "auto" and batch >= PHASES_MIN_BATCH))
-    log_batch_path(method, batch, in_phases, reason)
+    run_id = new_run()
+    log_batch_path(method, batch, in_phases, reason, run_id)
     if in_phases:
         shared = manifold if x_scale is None else manifolds[0]
         result = _in_phases(
-            method, system, value_fun, x0, shared, args, max_batch, state_device, solve_device, solve_dtype, options
+            method,
+            system,
+            value_fun,
+            x0,
+            shared,
+            args,
+            max_batch,
+            state_device,
+            solve_device,
+            solve_dtype,
+            options,
+            run_id,
         )
     else:
         result = _solve_batch(
@@ -667,15 +680,17 @@ def least_squares_system_batched(
             lambda i: {"manifold": manifolds[i], "bounds": problem_bounds[i]},
             args=args,
             callback=callback,
+            verbose=progress or False,
             max_batch=max_batch,
             state_device=state_device,
+            run_id=run_id,
             has_aux=has_aux,
             value_fun=None if value_fun is None else _not_called,
             solve_dtype=solve_dtype,
             solve_device=solve_device,
             **options,
         )
-    log_batch_result(method, result.converged)
+    log_batch_result(method, result.converged, run_id)
     return result
 
 
@@ -698,6 +713,7 @@ def _in_phases(
     solve_device: str | torch.device,
     solve_dtype: torch.dtype,
     options: dict[str, Any],
+    run_id: int,
 ) -> BatchedOptimizeResult:
     """Run ``method`` on every problem of ``x0`` in vectorised phases, handing problems to its generator."""
     solver, phases = _PHASES[method]
@@ -723,6 +739,7 @@ def _in_phases(
         shape=shape,
         device=device,
         max_batch=max_batch,
+        run_id=run_id,
         solve_device=solve_device,
         make_row=lambda i, state: requests(_not_called, host[i], _resume=state, **row_options),
     )
@@ -750,6 +767,7 @@ def _not_in_phases(
     method: str,
     bounds: Any,
     callback: Callback | None,
+    progress: ProgressHandler | None,
     has_aux: bool,
     x_scale: Any,
     manifolds: list[Manifold | None],
@@ -761,7 +779,7 @@ def _not_in_phases(
         return f"method={method!r}: they cover {' and '.join(repr(m) for m in _PHASES)}"
     if bounds is not None:
         return "bounds"
-    if callback is not None:
+    if callback is not None or progress is not None:
         return "a callback or verbose"
     if has_aux:
         return "has_aux=True"

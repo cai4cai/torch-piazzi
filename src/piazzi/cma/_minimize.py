@@ -19,7 +19,6 @@ from .._logging import logged_backend
 from .._manifolds import Manifold, XScale, vector_scale
 from .._numpy import n2t, t2n
 from .._poll import noise, poll_points, poll_step
-from .._progress import with_progress
 from .._results import Callback, IterationInfo, OptimizeResult
 from .._tensors import check_x0, detach_tree
 
@@ -56,7 +55,7 @@ def minimize(
     x_scale: XScale | None = None,
     has_aux: bool = False,
     callback: Callback | None = None,
-    verbose: bool | int = False,
+    verbose: bool | int = False,  # its table is printed by logged_backend
     final_poll: bool = False,
     options: dict[str, Any] | None = None,
     fun_batch: Callable | None = None,
@@ -198,7 +197,6 @@ def minimize(
         >>> res.converged, bool(torch.allclose(res.x, torch.ones(2, dtype=torch.float64), atol=1e-6))
         (True, True)
     """
-    callback = with_progress(callback, verbose)
     settings = dict(options or {})
     seed = settings.pop("seed", 0)
     known = cma.CMAOptions()

@@ -25,7 +25,7 @@ from ._bounds import in_box, make_strictly_feasible, parse_strict_bounds, step_t
 from ._evaluation import SystemEvaluator
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._manifolds import Manifold
-from ._progress import with_progress
+from ._progress import progress_handler
 from ._requests import Requests, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._sparse import all_finite, is_sparse
@@ -328,7 +328,7 @@ def trf(
     if manifold is not None and bounds is not None:
         raise ValueError("trf does not support bounds with a manifold")
     check_tolerances(ftol, gtol, xtol)
-    callback = with_progress(callback, verbose)
+    progress = progress_handler(verbose)
     linear_solver = resolve_linear_solver(linear_solver)
     x, shape = check_x0(x0, manifold)
     lb, ub = parse_strict_bounds(bounds, x, shape)
@@ -336,7 +336,7 @@ def trf(
         if not in_box(x, lb, ub):
             raise ValueError("x0 is infeasible: it lies outside the bounds")
         x = make_strictly_feasible(x, lb, ub, rstep=max(1e-10, 8 * torch.finfo(x.dtype).eps))
-    run = RunReport(shape, callback, "trf")
+    run = RunReport(shape, callback, "trf", progress)
     evaluator = SystemEvaluator(
         system, value_fun, run, has_aux=has_aux, solve_device=solve_device, solve_dtype=solve_dtype, require_h="trf"
     )

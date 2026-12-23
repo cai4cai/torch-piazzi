@@ -14,7 +14,6 @@ import torch
 from .._charts import FixedAnchor, ScaledVariables
 from .._logging import logged_backend
 from .._manifolds import Euclidean, Manifold, XScale
-from .._progress import with_progress
 from .._results import OptimizeResult
 from .._tensors import check_x0, detach_tree, split_aux
 from ._convert import bounds_limits, bounds_to_scipy, iteration_callback, n2t, t2n
@@ -47,7 +46,7 @@ def minimize(
     x_scale: XScale | None = None,
     has_aux: bool = False,
     callback: Callable | None = None,
-    verbose: bool | int = False,
+    verbose: bool | int = False,  # its table is printed by logged_backend
     options: dict[str, Any] | None = None,
     **kwargs,
 ) -> OptimizeResult:
@@ -185,7 +184,6 @@ def minimize(
         >>> res.x
         tensor([1.0000, 1.0000], dtype=torch.float64)
     """
-    callback = with_progress(callback, verbose)
     if type(manifold) is Euclidean:  # plain vectors: no chart, so bounds and SciPy's tolerances keep their meaning
         manifold = None
     chart: FixedAnchor | ScaledVariables | None = None

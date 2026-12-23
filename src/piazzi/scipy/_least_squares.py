@@ -14,7 +14,6 @@ from .._charts import FixedAnchor
 from .._logging import logged_backend
 from .._losses import Loss, check_loss, rho_and_derivatives, robust_cost
 from .._manifolds import Euclidean, Manifold, XScale
-from .._progress import with_progress
 from .._results import OptimizeResult
 from .._tensors import check_x0, detach_tree, quiet_jvp_warnings, split_aux
 from ._convert import bounds_limits, bounds_to_scipy, iteration_callback, n2t, t2n, to_scipy_array
@@ -46,7 +45,7 @@ def least_squares(
     x_scale: XScale | str | None = None,
     has_aux: bool = False,
     callback: Callable | None = None,
-    verbose: bool | int = False,
+    verbose: bool | int = False,  # its table is printed by logged_backend
     **kwargs,
 ) -> OptimizeResult:
     """Run :func:`scipy.optimize.least_squares` on a residual function written in PyTorch.
@@ -144,7 +143,6 @@ def least_squares(
         tensor([2.5000, 1.3000], dtype=torch.float64)
     """
     check_loss(loss, f_scale, curvature=None)
-    callback = with_progress(callback, verbose)
     if type(manifold) is Euclidean:  # plain vectors: no chart, so SciPy's xtol and bounds keep their meaning
         manifold = None
     chart = None

@@ -1,6 +1,6 @@
 # Logging
 
-Every run reports what it does through the standard {mod}`logging` module, so that an application configures piazzi as it does any other library. The `piazzi` logger has a {class}`logging.NullHandler` and nothing is printed until you add a handler. `verbose=True` and {func}`piazzi.print_progress` still print their table, and {class}`piazzi.ProgressHandler` prints the same table from the log records (below); the loggers are for filtering, recording and structured output.
+Every run reports what it does through the standard {mod}`logging` module, so that an application configures piazzi as it does any other library. The `piazzi` logger has a {class}`logging.NullHandler` and nothing is printed until you add a handler. `verbose=True` prints its table whatever the loggers' levels, and {class}`piazzi.ProgressHandler` prints the same table for every run that is logged (below); the loggers are for filtering, recording and structured output.
 
 ```python
 import logging
@@ -59,7 +59,8 @@ Every record carries its data as attributes, so that a JSON formatter or a log c
 
 | Field | In | Meaning |
 |:--|:--|:--|
-| `solver` | all | the logger's solver name |
+| `solver` | all but `round` and `problem_ended` | the solver's name, as in the logger's |
+| `run` | all | the run's number: unique in the process and increasing, but not consecutive. A batched run has one, shared by its problems and its `piazzi.batched` records |
 | `iteration` | `DEBUG`, `WARNING` | the iteration |
 | `accepted` | `DEBUG` (iterations) | whether the iteration's step was accepted |
 | `fun` | `DEBUG`, `INFO` (end) | the objective after the iteration (a float for an evaluation), the final one at the end |
@@ -73,18 +74,28 @@ Every record carries its data as attributes, so that a JSON formatter or a log c
 
 `fun` (except in an evaluation record) and `n_converged` are lazy scalars: `float(record.fun)` or `%s` reads the value. A record holds no tensor, so a handler that keeps records (`QueueHandler`, `MemoryHandler`, `caplog`) does not keep the iterates of a run alive; the loss it holds is a copy, not the solver's tensor, and the {class}`piazzi.IterationInfo` of a `callback` is not shared with the log.
 
+The runs of a solver share its logger, and `run` tells them apart, for example two threads that run L-BFGS at the same time, or a solver called inside another run's objective. To follow one run, filter on it:
+
+```python
+handler.addFilter(lambda record: getattr(record, "run", None) == 17)  # other libraries' records have none
+```
+
+The number is a field and not part of the logger's name (`piazzi.lbfgs.17`) because `logging` keeps every named logger until the process ends, and nobody could configure a logger whose name is not known before the run. Processes count separately: use it with the record's `process` when several write to one log.
+
 In a batched run, the records of a problem that runs in its own generator carry its `problem`. The vectorised phases (`vectorised="auto"`, with no callback) advance the whole batch at once, so they log per problem only when it ends (`piazzi.batched`, `INFO`, `event="problem_ended"`, with `problem`, `converged`, `verdict` and `n_iter`), and once per round for the batch (`DEBUG`, `event="round"`: the problems still running and the rows that ended in it), not an iteration record per problem: that would be a Python loop over the rows at every step, which the phases exist to avoid. A problem that they hand to its generator logs from there on as a single run does, starting with a `resumed` record in place of `start`. For every problem's iterations, pass a `callback` (it moves the run to the generators, and the `piazzi.batched` record says so).
 
 ## Printing the table from the log
 
-{class}`piazzi.ProgressHandler` is a {class}`logging.Handler` that prints, from the fields of each `DEBUG` iteration record, the table of `verbose=True`, with the same code (the output is identical):
+{class}`piazzi.ProgressHandler` is a {class}`logging.Handler` that prints, from the fields of each `DEBUG` iteration record, the table of `verbose=True`:
 
 ```python
 logging.getLogger("piazzi").addHandler(piazzi.ProgressHandler(every=5))
 logging.getLogger("piazzi").setLevel(logging.DEBUG)
 ```
 
-`verbose` and `print_progress` remain callbacks, not handlers over the log: they work with the logging untouched, and `verbose` runs have to keep a batched run off the vectorised phases, as a callback does.
+`verbose=True` uses the same handler and the same records, but privately: the run gives its iteration records to a `ProgressHandler` of its own, not through the logger. So `verbose` changes no logger's level or handlers, prints only the run it was passed to (not one that its objective makes, nor another thread's), and prints even if the application silenced the loggers. With both `verbose=True` and a `ProgressHandler` on the logger, the run is printed twice. In a batched run, `verbose` needs every problem's iterations and so keeps the run off the vectorised phases, as a `callback` does.
+
+{func}`piazzi.print_progress` is a `callback` that prints the same table, for a `file` of your choice.
 
 ## A disabled logger costs nothing
 

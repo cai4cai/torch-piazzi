@@ -13,12 +13,15 @@ import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from ._logging import RunLog
 from ._tensors import detach_tree
+
+if TYPE_CHECKING:  # _progress imports this module
+    from ._progress import ProgressHandler
 
 
 @dataclass
@@ -247,14 +250,21 @@ class RunReport:
     The run is also logged, to ``piazzi.<solver>`` (:mod:`piazzi._logging`): ``INFO`` at the start and the end,
     ``DEBUG`` after every iteration. Every record is built only if its level is enabled, from numbers the run holds
     and the loss as a :class:`~piazzi._logging.LazyScalar`, so that a disabled logger costs no evaluation and no read
-    from a device, and an enabled one reads only what a handler formats.
+    from a device, and an enabled one reads only what a handler formats. ``progress`` is the handler that prints the
+    iteration records for ``verbose``.
     """
 
-    def __init__(self, shape: torch.Size, callback: Callback | None, solver: str = "piazzi"):
+    def __init__(
+        self,
+        shape: torch.Size,
+        callback: Callback | None,
+        solver: str = "piazzi",
+        progress: ProgressHandler | None = None,
+    ):
         self.shape = shape
         self.callback = callback
         self.solver = solver
-        self.log = RunLog(solver)
+        self.log = RunLog(solver, progress)
         self.counts = EvaluationCounts()
         self.recorded_best: tuple[torch.Tensor, torch.Tensor, float] | None = None  # (x, loss, loss as a float)
         self.log.start(shape.numel())

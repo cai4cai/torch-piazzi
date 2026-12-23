@@ -31,7 +31,7 @@ import torch
 import torch.utils._pytree as pytree
 
 from ._batch import _slice_tree
-from ._logging import BATCHED, current_problem, resumed
+from ._logging import BATCHED, current_row, resumed
 from ._requests import GRADIENT, SYSTEM, TRIAL, VALUE, Requests
 from ._results import OptimizeResult
 
@@ -220,11 +220,13 @@ class BatchDriver:
         shape: torch.Size,
         device: torch.device,
         max_batch: int | None,
+        run_id: int,
         solve_device: str | torch.device = "cpu",
         make_row: Callable[[int, Any], Requests[OptimizeResult]] | None = None,
     ):
         self.batch, self._answer, self._args, self._shape, self._device = batch, answer, args, shape, device
         self.max_batch, self.solve_device, self._make_row = max_batch, solve_device, make_row
+        self.run_id = run_id  # the ``run`` field of the batched run's log records
         self.done = torch.zeros(batch, dtype=torch.bool)
         self.handed = torch.zeros(batch, dtype=torch.bool)  # in its generator
         self.converged = torch.zeros(batch, dtype=torch.bool)
@@ -260,6 +262,7 @@ class BatchDriver:
                     message,
                     extra={
                         "event": "problem_ended",
+                        "run": self.run_id,
                         "problem": i,
                         "converged": converged,
                         "verdict": message,
@@ -307,7 +310,8 @@ class BatchDriver:
         """
         gen, kept = self._rows[i], self._kept[i]
         while True:
-            token = current_problem.set(i)  # the records of the problem's solver carry its row
+            # The problem's solver takes them for its records when it starts; no other step makes a run of the batch.
+            token = current_row.set((self.run_id, i) if first else None)
             try:
                 request = next(gen) if first else gen.send(reply)
             except StopIteration as stop:
@@ -315,7 +319,7 @@ class BatchDriver:
                 self._pending.pop(i, None)
                 return
             finally:
-                current_problem.reset(token)
+                current_row.reset(token)
             first = False
             hit = next(
                 (k for k, (kind, x, _) in enumerate(kept) if kind == request.kind and torch.equal(x, request.x)), -1
@@ -353,7 +357,13 @@ class BatchDriver:
                     rounds,
                     active,
                     len(self.ended),
-                    extra={"event": "round", "round": rounds, "active": active, "ended": list(self.ended)},
+                    extra={
+                        "event": "round",
+                        "run": self.run_id,
+                        "round": rounds,
+                        "active": active,
+                        "ended": list(self.ended),
+                    },
                 )
             self.ended.clear()
         assert set(self.results) == set(everyone[self.handed].tolist())
