@@ -125,7 +125,17 @@ class TrustRegionPhases(SystemPhases):
         if bool(confirm.any()):
             c, cr = rows.where(confirm), reply.where(confirm)
             self._keep(c, cr, "confirm")
-            self._accept(c, c.take(self.trial.fn_tested), lane(cr.loss), cr)
+            fn = lane(cr.loss)
+            ok = torch.isfinite(fn)
+            self._accept(c.where(ok), c.take(self.trial.fn_tested)[ok], fn[ok], cr.where(ok))
+            if not bool(ok.all()):  # the system has no value there: a non-finite trial from here on
+                bad = c.where(~ok)
+                rho = gain_ratio(bad.take(self.point.f_val) - fn[~ok], bad.take(self.trial.pred))
+                bad.put(self.trial.rho, rho)
+                bad.put(self.trial.fn_tested, fn[~ok])
+                bad.put(self.trial.small, False)
+                self._judged(bad, torch.zeros(len(bad), dtype=torch.bool))
+                self._reject(bad, fn[~ok], cr.where(~ok))
 
     # The strategy, which a subclass implements.
 
