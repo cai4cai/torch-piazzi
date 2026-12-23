@@ -39,12 +39,15 @@ jobs:
     # A manual run skips the check job and always runs the matrix, as does a check that failed.
     if: ${{ !cancelled() && needs.check.outputs.skip != 'true' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    # GitHub ends a job after 6 hours; this limit is just below it, so that the job reports the timeout itself.
+    timeout-minutes: 350
     strategy:
       # A failure on one platform says nothing about the others: let them finish.
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        # The large BAL problems take hours (over an hour of CPU per solver on Linux x86-64): a job of their own.
+        tests: [tests/test_bal_benchmark.py, --ignore=tests/test_bal_benchmark.py]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -59,4 +62,4 @@ jobs:
         run: uv pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: uv pip install -e . --group dev
       # The benchmarks skip when their data cannot be downloaded: -rs lists the skipped tests and why.
-      - run: uv run --no-sync pytest -v -rs -m "slow or very_slow"
+      - run: uv run --no-sync pytest -v -rs -m "slow or very_slow" ${{ matrix.tests }}
