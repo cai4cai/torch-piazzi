@@ -8,6 +8,10 @@ Each (solver, problem, start) run is compared with ``tests/mgh_baseline.json``:
 - it must not need many more evaluations: evaluations are what piazzi saves;
 - a run that did not solve the problem must not newly claim ``converged=True`` or newly raise.
 
+Away from macOS, where the baseline was made, and on GitHub's runners, the slow runs have looser limits: a
+solved run must stay solved and may use four times the evaluations (see ``baseline_rules.py``). The fast runs keep the
+strict ones.
+
 Improvements pass. After a confirmed improvement, regenerate the baseline (``uv run python scripts/mgh_baseline.py``)
 to keep it: see AGENTS.md.
 
@@ -18,14 +22,22 @@ The runs that the baseline lists as solved with a margin (5 digits) by the defau
 
 from __future__ import annotations
 
+import baseline_rules
 import known_failures
 import mgh_benchmark as bench
 import nist_benchmark
 import pytest
 
 BASELINE = bench.read_baseline()
-DIGITS_SLACK = 1.0  # digits a solved run may lose, for platform differences in rounding
-EVALS_SLACK = 1.25, 5  # a solved run may use this factor of its baseline evaluations, plus this many
+
+
+def check(run_key: str, after: dict, loose: bool) -> str | None:
+    """The rule that a run breaks against the baseline (see ``baseline_rules.py``), or None."""
+    before = BASELINE[run_key]
+    # A run with many digits may lose more of them than DIGITS_SLACK (the digits of a zero optimum are -log10 of a tiny
+    # cost, which differs by orders of magnitude between platforms), but must keep MARGIN digits, so it stays solved.
+    floor = min(before["lre"] - baseline_rules.DIGITS_SLACK, bench.MARGIN)
+    return baseline_rules.regression(run_key, before, after, bench.SOLVED, floor, loose)
 
 
 def test_baseline_covers_the_benchmark():
@@ -39,9 +51,31 @@ def test_baseline_covers_the_benchmark():
 
 def test_the_known_failures_are_runs_of_a_baseline():
     """A misspelt or stale entry would excuse nothing, and nobody would notice."""
-    known = known_failures.NEWLY_CONVERGED_ON_A_WRONG_ANSWER | known_failures.NIST | known_failures.MGH
+    known = known_failures.NEWLY_CONVERGED_ON_A_WRONG_ANSWER | known_failures.NO_LONGER_SOLVED
     known |= known_failures.ON_EVERY_PLATFORM | known_failures.HANGS
     assert known <= set(BASELINE) | set(nist_benchmark.read_baseline())
+
+
+def test_the_loose_limits_still_catch_what_matters():
+    """Fewer digits and somewhat more evaluations pass the loose limits only; a real regression breaks both."""
+    solved = {"lre": 11.0, "converged": True, "evals": 10}
+    unsolved = {"lre": 2.0, "converged": False, "evals": 10}
+    cases = [  # before, after, whether the strict and the loose limits allow it
+        (solved, solved, True, True),
+        (solved, {"lre": 6.8, "converged": True, "evals": 10}, False, True),
+        (solved, {"lre": 11.0, "converged": True, "evals": 45}, False, True),
+        (solved, {"lre": 11.0, "converged": True, "evals": 46}, False, False),
+        (solved, {"lre": 4.9, "converged": False, "evals": 10}, False, False),
+        ({**solved, "lre": 5.4}, {"lre": 4.8, "converged": False, "evals": 10}, True, True),  # near the threshold
+        (unsolved, {"lre": 2.0, "converged": True, "evals": 10}, False, False),
+        ({**unsolved, "converged": True}, {"lre": 2.0, "converged": True, "evals": 10}, True, True),
+        (unsolved, {"lre": 0.0, "converged": False, "evals": 0, "error": "LinAlgError"}, False, False),
+    ]
+    for before, after, strict_allows, loose_allows in cases:
+        floor = before["lre"] - baseline_rules.DIGITS_SLACK
+        for loose, allows in ((False, strict_allows), (True, loose_allows)):
+            failure = baseline_rules.regression("run", before, after, 5.0, floor, loose)
+            assert (failure is None) == allows, (before, after, loose, failure)
 
 
 def test_the_default_run_has_runs_for_every_default_solver():
@@ -65,19 +99,6 @@ def test_no_regression(run_key):
     solver, problem, start = run_key.split("|")
     before = BASELINE[run_key]
     after = bench.run(solver, problem, int(start) - 1)
-    if before["lre"] >= bench.SOLVED:
-        # No separate "still solved" test: a run just above the threshold may lose a digit on another platform. A run
-        # with many digits may lose more of them (the digits of a zero optimum are -log10 of a tiny cost, which
-        # differs by orders of magnitude between platforms), but must keep MARGIN digits, so it stays solved.
-        assert after["lre"] >= min(before["lre"] - DIGITS_SLACK, bench.MARGIN), (
-            f"{run_key} lost digits or is no longer solved: {before} -> {after}"
-        )
-        factor, extra = EVALS_SLACK
-        assert after["evals"] <= factor * before["evals"] + extra, (
-            f"{run_key} needs more evaluations: {before} -> {after}"
-        )
-    else:
-        assert "error" not in after or "error" in before, f"{run_key} now raises: {before} -> {after}"
-        known_plateau = before["converged"]  # it already claimed convergence on a wrong answer
-        new_claim = after["converged"] and after["lre"] < bench.SOLVED and not known_plateau
-        assert not new_claim, f"{run_key} now reports converged=True on a wrong answer: {before} -> {after}"
+    loose = baseline_rules.LOOSE and not bench.in_default_run(run_key, before)
+    failure = check(run_key, after, loose)
+    assert failure is None, failure
