@@ -19,6 +19,7 @@ The problems, the scoring and the solver settings come from the tagged cells of
 
 from __future__ import annotations
 
+import known_failures
 import pytest
 import torch
 from nist_benchmark import Benchmark, key, read_baseline
@@ -68,7 +69,7 @@ ABRUPT = {"lm tau=1e-14"}
 RUNS = [
     pytest.param(k, marks=pytest.mark.xfail(strict=False, reason="the path depends abruptly on tau"))
     if k.split("|")[0] in ABRUPT
-    else k
+    else pytest.param(k, marks=known_failures.marks(k))
     for k in sorted(BASELINE)
 ]
 

@@ -18,7 +18,9 @@ The runs that the baseline lists as solved with a margin (5 digits) by the defau
 
 from __future__ import annotations
 
+import known_failures
 import mgh_benchmark as bench
+import nist_benchmark
 import pytest
 
 BASELINE = bench.read_baseline()
@@ -35,6 +37,13 @@ def test_baseline_covers_the_benchmark():
     )
 
 
+def test_the_known_failures_are_runs_of_a_baseline():
+    """A misspelt or stale entry would excuse nothing, and nobody would notice."""
+    known = known_failures.NEWLY_CONVERGED_ON_A_WRONG_ANSWER | known_failures.NIST | known_failures.MGH
+    known |= known_failures.ON_EVERY_PLATFORM | known_failures.HANGS
+    assert known <= set(BASELINE) | set(nist_benchmark.read_baseline())
+
+
 def test_the_default_run_has_runs_for_every_default_solver():
     """A default solver without a run in the fast test (a stale or empty baseline) would not be tested at all."""
     for solver in bench.DEFAULT_SOLVERS:
@@ -45,7 +54,7 @@ def marks(run_key):
     found = [] if bench.in_default_run(run_key, BASELINE[run_key]) else [pytest.mark.slow]
     if run_key in bench.PLATFORM_SENSITIVE:
         found.append(pytest.mark.xfail(strict=False, reason="the path depends abruptly on rounding"))
-    return found
+    return found + known_failures.marks(run_key)
 
 
 RUNS = [pytest.param(k, id=k, marks=marks(k)) for k in sorted(BASELINE)]

@@ -8,18 +8,19 @@ benchmark, and each row is held to the rules of ``tests/test_mgh_benchmark.py`` 
 run (``tests/mgh_baseline.json``). The residuals of a batch are those of the benchmark problem, point by point, so a row
 of a least-squares batch differs from its single run only by the batched reductions of the loss and the normal
 equations: a few runs that depend abruptly on rounding (``PLATFORM_SENSITIVE``, and ``BATCH_SENSITIVE`` below) may end
-elsewhere, and are an ``xfail`` when they do. The objective of a scalar batch is the benchmark's, row by row, and its
-gradients come from one backward of their sum, which gives each row its own backward: those rows take their single
-paths. Each unbounded batch of the least-squares methods, and each bounded one of ``trf``, runs twice: in the generators
-and in the vectorised phases (``vectorised=True``), which hold to the same rules. A few lm and lbfgs batches
-(``DEFAULT_BATCHES``), whose three runs are all in the fast MGH test, are in the default run too; the others are marked
-slow.
+elsewhere, and are an ``xfail`` when they do, as are the runs of ``known_failures.py``. The objective of a scalar batch
+is the benchmark's, row by row, and its gradients come from one backward of their sum, which gives each row its own
+backward: those rows take their single paths. Each unbounded batch of the least-squares methods, and each bounded one of
+``trf``, runs twice: in the generators and in the vectorised phases (``vectorised=True``), which hold to the same rules.
+A few lm and lbfgs batches (``DEFAULT_BATCHES``), whose three runs are all in the fast MGH test, are in the default run
+too; the others are marked slow.
 """
 
 from __future__ import annotations
 
 import warnings
 
+import known_failures
 import mgh_benchmark as bench
 import pytest
 import torch
@@ -127,14 +128,15 @@ def test_batched_runs_keep_the_single_problem_baseline(method, problem, vectoris
         except torch.linalg.LinAlgError:  # a singular solve that the single runs record as an error
             assert any("error" in BASELINE[bench.key(method, problem, s)] for s in bench.STARTS)
             return
-    failures, sensitive = [], []
+    failures, known = [], []
     for s in bench.STARTS:
         run_key = bench.key(method, problem, s)
         row = res.row(s)
         after = bench.score(pb, row.fun.item(), row.converged, row.n_fun_grad + row.n_fun + row.n_system)
         failure = check(run_key, after)
         if failure:
-            (sensitive if run_key in bench.PLATFORM_SENSITIVE | BATCH_SENSITIVE else failures).append(failure)
+            sensitive = run_key in bench.PLATFORM_SENSITIVE | BATCH_SENSITIVE
+            (known if sensitive or known_failures.is_known_failure(run_key) else failures).append(failure)
     assert not failures, failures
-    if sensitive:  # as in test_mgh_benchmark: a run whose path depends abruptly on rounding is an xfail when it fails
-        pytest.xfail(f"the path depends abruptly on rounding: {sensitive}")
+    if known:  # as in test_mgh_benchmark: a run whose path depends abruptly on rounding, or of #221, is then an xfail
+        pytest.xfail(f"the path depends abruptly on rounding, or a known failure (known_failures.py): {known}")

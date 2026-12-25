@@ -1,0 +1,65 @@
+name: slow tests
+
+# Both slow tiers of the test suite (the slow and very_slow markers), weekly on Linux, Windows and macOS. They take too
+# long for every push and PR, whose checks (tests.yml) leave them out.
+on:
+  schedule:
+    - cron: "17 3 * * 0"  # Sunday at 03:17 UTC, on main (the default branch)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # A week without a commit on main needs no second run: skip the commit that all three platforms already passed on.
+  check:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      skip: ${{ steps.history.outputs.skip }}
+    steps:
+      - name: Check the last completed slow test run for this commit
+        id: history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! previous=$(gh run list --repo "$GITHUB_REPOSITORY" \
+            --workflow slow-tests.yml --branch main --commit "$GITHUB_SHA" \
+            --status completed --limit 1 --json conclusion --jq '.[0].conclusion // "none"'); then
+            echo "::warning::Could not read run history. Running the slow tests."
+          elif [[ "$previous" == success ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping slow tests. All three platforms already passed on $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  slow:
+    needs: check
+    # A manual run skips the check job and always runs the matrix, as does a check that failed.
+    if: ${{ !cancelled() && needs.check.outputs.skip != 'true' }}
+    runs-on: ${{ matrix.os }}
+    # GitHub ends a job after 6 hours; this limit is just below it, so that the job reports the timeout itself.
+    timeout-minutes: 350
+    strategy:
+      # A failure on one platform says nothing about the others: let them finish.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        # The large BAL problems take hours (over an hour of CPU per solver on Linux x86-64): a job of their own.
+        tests: [tests/test_bal_benchmark.py, --ignore=tests/test_bal_benchmark.py]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          python-version: "3.14"
+      - run: uv venv
+      # CPU-only torch wheels keep the job small. On macOS the project install below gets torch from PyPI.
+      - if: runner.os != 'macOS'
+        run: uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: uv pip install -e . --group dev
+      # The benchmarks skip when their data cannot be downloaded: -rs lists the skipped tests and why.
+      - run: uv run --no-sync pytest -v -rs -m "slow or very_slow" ${{ matrix.tests }}
