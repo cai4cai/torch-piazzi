@@ -286,8 +286,8 @@ def gauss_newton(
     For Levenberg-Marquardt, whose first trial from a
     point is damped, the undamped Gauss-Newton step is checked as well (one extra linear
     solve), and a trial with a non-finite value never counts. A trial point with a
-    non-finite value is never accepted, and a non-finite value at ``x0`` stops the run at
-    once.
+    non-finite value, of ``value_fun`` or of the full system that follows it, is never accepted, and a non-finite
+    value at ``x0`` stops the run at once.
 
     If the damped Levenberg-Marquardt solve raises ``torch.linalg.LinAlgError``, the
     iteration is rejected without a trial evaluation. The run reuses its current model and

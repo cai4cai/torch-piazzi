@@ -489,7 +489,7 @@ def dogleg(
     quadratic's rise per unit length falls as the step shrinks, and a kink's stays): the smaller of the two measures
     the rounding, and a Gauss-Newton step (with the ridge above) predicting a decrease of at most that ends the run as
     converged (``predicted decrease below measured rounding noise``).
-    A trial with a non-finite value is never accepted, and a
+    A trial with a non-finite value, of ``value_fun`` or of the full system that follows it, is never accepted, and a
     non-finite value at ``x0`` stops the run at once.
 
     ``H`` may be a sparse COO or CSR tensor, as for :func:`piazzi.gauss_newton`.

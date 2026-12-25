@@ -553,3 +553,43 @@ def test_gauss_newton_stops_where_an_accepted_value_only_trial_has_no_finite_sys
     same_runs(a, b)
     assert "value_fun disagrees with objective at accepted trial" in b.message
     assert torch.isfinite(b.fun).all() and (b.x.abs() >= 0.9).all() and not b.converged.any()
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@pytest.mark.parametrize("no_value", [torch.nan, -torch.inf])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"method": "lm", "tau": 1e-3},
+        {"method": "dogleg", "first_trial": "value"},
+        {"method": "dogleg", "first_trial": "auto"},
+        {"method": "dogleg", "first_trial": "value", "dogleg_type": "subspace"},
+    ],
+    ids=str,
+)
+def test_a_value_only_trial_without_a_finite_system_is_rejected(options, no_value, dtype):
+    """value_fun is finite where the system's loss is not: the run moved there and ended with that loss. It now goes on
+    as if value_fun had not been finite there either."""
+
+    def value(x):
+        return 0.25 * (x**4).sum(-1)
+
+    def walled(x):
+        return torch.where((x.abs() < 0.9).any(-1), no_value, value(x))
+
+    def system(x):
+        return walled(x), x**3, torch.diag_embed(3 * x**2)
+
+    def run(value_fun, vectorised):
+        return piazzi.least_squares_system_batched(
+            system, x0, value_fun=value_fun, vectorised=vectorised, max_iter=40, **options
+        )
+
+    x0 = -torch.linspace(1.0, 3.0, 6, dtype=dtype)[:, None]
+    res, ordinary = run(value, False), run(walled, False)
+    assert torch.isfinite(res.fun).all() and (res.x <= -0.9).all()
+    assert (res.n_system > ordinary.n_system).any()  # systems evaluated at trials that value_fun accepted
+    assert torch.equal(res.x, ordinary.x) and res.message == ordinary.message
+    assert torch.equal(res.n_iter, ordinary.n_iter)
+    if options.get("dogleg_type") != "subspace":  # which the phases do not cover
+        same_runs(res, run(value, True))
