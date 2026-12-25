@@ -13,7 +13,16 @@ from piazzi._stopping import over
 from piazzi._tensors import flag, num
 
 SOURCES = Path(__file__).parent.parent / "src" / "piazzi"
-RULE_MODULES = ("_stopping", "_lbfgs", "_hzcg", "_line_search", "_dogleg", "_levenberg_marquardt", "_gauss_newton")
+RULE_MODULES = (
+    "_stopping",
+    "_lbfgs",
+    "_hzcg",
+    "_line_search",
+    "_dogleg",
+    "_levenberg_marquardt",
+    "_gauss_newton",
+    "_trf",
+)
 
 
 def test_no_shared_rule_tests_whether_its_argument_is_a_tensor():

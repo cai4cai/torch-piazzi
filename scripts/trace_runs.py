@@ -9,16 +9,16 @@ outcomes and counts; this checks paths: for every run, every residual evaluation
 for an evaluation under forward-mode autodiff), every callback snapshot (iteration, point, loss, acceptance, counts) and
 the result (point, loss, counts, convergence, message, recorded best point), bit for bit.
 
-The runs (5,276, about three minutes): ``lm`` (identity and Marquardt damping, ``tau=1e-14``), ``gn`` (Armijo, GLL and
+The runs (5,366, about three minutes): ``lm`` (identity and Marquardt damping, ``tau=1e-14``), ``gn`` (Armijo, GLL and
 Zhang-Hager, Marquardt damping, a large ridge), ``dogleg`` (traditional and subspace), ``trf`` (exact and subspace,
-Marquardt damping, ``first_trial="system"``), ``lm``, ``gn`` and ``trf`` in float32, robust losses (both curvatures),
-an auxiliary output and ``jacobian_mode="products"`` on the 35 MGH problems from their three starts; ``lbfgs`` (every
-line search, a ``value_fun``, ``x_scale``), ``bfgs`` and ``hzcg`` on the same problems as ``0.5 * |r|^2`` (some in
-float32, with an auxiliary output), every evaluation of the objective and ``value_fun`` recorded; ``lm``, ``gn``,
-``dogleg``, ``trf`` and L-BFGS-B (three line searches, ``x_scale``) on the ten problems with Gay's bounds; and every
-least-squares and generic solver (the generic ones with several line searches and a ``value_fun``) on rigid
-registrations on SE(3) (both sides and retractions, a pivot), SO(3) and a product manifold, in float32 and float64,
-with ``x_scale`` too.
+Marquardt damping, ``first_trial="system"``), ``lm``, ``gn`` and ``trf`` in float32, robust losses (both curvatures), an
+auxiliary output and ``jacobian_mode="products"`` on the 35 MGH problems from their three starts; ``lbfgs`` (every line
+search, a ``value_fun``, ``x_scale``), ``bfgs`` and ``hzcg`` on the same problems as ``0.5 * |r|^2`` (some in float32,
+with an auxiliary output), every evaluation of the objective and ``value_fun`` recorded; ``lm``, ``gn``, ``dogleg``,
+``trf`` (with the same variants) and L-BFGS-B (three line searches, ``x_scale``) on the ten problems with Gay's bounds;
+and every least-squares and generic solver (the generic ones with several line searches and a ``value_fun``) on rigid
+registrations on SE(3) (both sides and retractions, a pivot), SO(3) and a product manifold, in float32 and float64, with
+``x_scale`` too.
 ``docs/contributing.md`` says when to run it.
 """
 
@@ -78,7 +78,7 @@ MINIMIZE = {
 }
 MINIMIZE_FLOAT32 = ("lbfgs", "lbfgs-hz", "bfgs", "hzcg")
 MINIMIZE_BOUNDED = ("lbfgs", "lbfgs-wolfe", "lbfgs-hz", "lbfgs-x_scale")
-BOUNDED = ("lm", "gn", "dogleg", "trf")
+BOUNDED = ("lm", "gn", "dogleg", "trf", "trf-marquardt", "trf-subspace", "trf-system")
 BOUNDED_PROBLEMS = (3, 4, 5, 7, 9, 11, 12, 14, 16, 18)
 
 

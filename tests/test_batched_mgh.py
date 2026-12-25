@@ -5,14 +5,15 @@ problem, so on the MGH benchmark they must do as well as they do: each problem's
 (``tests/mgh_benchmark.py``) form one batch, solved with ``lm``, ``gn``, ``dogleg`` or ``trf``, or with ``lbfgs``
 (L-BFGS-B with bounds), ``bfgs`` or ``hzcg`` on the half squared norm of the residuals, with the settings of the MGH
 benchmark, and each row is held to the rules of ``tests/test_mgh_benchmark.py`` against the baseline entry of the same
-run (``tests/mgh_baseline.json``). The residuals of a batch are those of the benchmark problem, point by point, so a
-row of a least-squares batch differs from its single run only by the batched reductions of the loss and the normal
+run (``tests/mgh_baseline.json``). The residuals of a batch are those of the benchmark problem, point by point, so a row
+of a least-squares batch differs from its single run only by the batched reductions of the loss and the normal
 equations: a few runs that depend abruptly on rounding (``PLATFORM_SENSITIVE``, and ``BATCH_SENSITIVE`` below) may end
 elsewhere, and are an ``xfail`` when they do. The objective of a scalar batch is the benchmark's, row by row, and its
 gradients come from one backward of their sum, which gives each row its own backward: those rows take their single
-paths. ``lm``, ``gn`` and ``dogleg`` run each unbounded batch twice: in their generators and in the vectorised phases
-(``vectorised=True``), which hold to the same rules. A few lm and lbfgs batches (``DEFAULT_BATCHES``), whose three runs
-are all in the fast MGH test, are in the default run too; the others are marked slow.
+paths. Each unbounded batch of the least-squares methods, and each bounded one of ``trf``, runs twice: in the generators
+and in the vectorised phases (``vectorised=True``), which hold to the same rules. A few lm and lbfgs batches
+(``DEFAULT_BATCHES``), whose three runs are all in the fast MGH test, are in the default run too; the others are marked
+slow.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from test_mgh_benchmark import BASELINE, DIGITS_SLACK, EVALS_SLACK
 import piazzi
 
 METHODS = ("lm", "gn", "dogleg", "trf")
-PHASES = ("lm", "gn", "dogleg")  # the methods that also run in vectorised phases
+PHASES = ("lm", "gn", "dogleg", "trf")  # the methods that also run in vectorised phases
 SCALAR_METHODS = ("lbfgs", "bfgs", "hzcg")
 BUDGET = 1000  # MGH_RESIDUAL_BUDGET, the iterations of the residual solvers in the MGH benchmark
 
@@ -73,7 +74,7 @@ def cases():
             fast = f"{method}|{problem}" in DEFAULT_BATCHES
             marks = [] if fast else [pytest.mark.slow]
             yield pytest.param(method, problem, False, id=f"{method}|{problem}", marks=marks)
-            if method in PHASES and problem in bench.PROBLEMS:  # and in the vectorised phases (no bounds)
+            if method in PHASES and (problem in bench.PROBLEMS or method == "trf"):  # and in the vectorised phases
                 yield pytest.param(method, problem, True, id=f"{method}+phases|{problem}", marks=marks)
 
 

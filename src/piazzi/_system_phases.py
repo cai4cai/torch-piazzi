@@ -2,10 +2,10 @@
 
 :class:`SystemPhases` is the base of a batched least-squares solver's phase program (a
 :class:`piazzi._batch_driver.PhaseProgram`): :class:`piazzi._trust_region_phases.TrustRegionPhases` (Levenberg-Marquardt
-and dog-leg) and :class:`piazzi._gauss_newton.GaussNewtonPhases`. It holds the state that every problem has (its point,
-loss, model, iteration, counts and the lowest loss evaluated), the first evaluation and its stops, the checks at a new
-point, the evaluations of a round and the columns of the results, as :class:`piazzi._scalar_phases.ScalarPhases` does
-for the scalar minimisers.
+and dog-leg), :class:`piazzi._gauss_newton.GaussNewtonPhases` and :class:`piazzi._trf.TrustRegionReflectivePhases`. It
+holds the state that every problem has (its point, loss, model, iteration, counts and the lowest loss evaluated), the
+first evaluation and its stops, the checks at a new point, the evaluations of a round and the columns of the results, as
+:class:`piazzi._scalar_phases.ScalarPhases` does for the scalar minimisers.
 """
 
 from __future__ import annotations
@@ -69,6 +69,7 @@ class SystemPhases:
 
     # The options of the solver that the phases implement: any other runs the generators.
     OPTIONS: frozenset[str] = frozenset()
+    BOUNDS = False  # whether they cover bounds
 
     def __init__(
         self,
@@ -166,6 +167,10 @@ class SystemPhases:
         """Start an iteration of each problem of ``rows``: check its model, compute its step and its trial point."""
         raise NotImplementedError
 
+    def _gradient_size(self, rows) -> torch.Tensor:
+        """The measure of optimality at each problem's new point, whose model is finite: the gradient's max-norm."""
+        return max_lane(rows.take(self.point.g))
+
     # The phases that every loop has.
 
     def _arrived(self, rows, reply) -> torch.Tensor:
@@ -220,11 +225,12 @@ class SystemPhases:
             finite = (torch.isfinite(g).all(-1) & torch.isfinite(H).flatten(1).all(-1)).cpu()
             it = fresh.take(self.point.it)
             self.driver.finish(fresh.where(~finite), False, "gradient or curvature is not finite", it[~finite])
-            g_max = max_lane(g)
-            zero = finite & (g_max == 0)
+            fresh, it = fresh.keep(finite, it)
+            g_max = self._gradient_size(fresh)
+            zero = g_max == 0
             self.driver.finish(fresh.where(zero), True, "gradient is zero", it[zero])
             if self.gtol > 0:
-                small = finite & (g_max != 0) & (g_max <= self.gtol)
+                small = ~zero & (g_max <= self.gtol)
                 self.driver.finish(fresh.where(small), True, "gradient below gtol", it[small])
             fresh.put(self.point.fresh, False)
         done = self.driver.done

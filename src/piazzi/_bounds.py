@@ -11,6 +11,7 @@ the stationarity measure on a box.
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 
@@ -84,13 +85,21 @@ def step_to_bound(
     Returns:
         tuple: ``(t, faces)``, ``faces`` a boolean tensor of the shape of ``x``.
     """
+    t, faces = first_bound(x, d, lb, ub, skip_zero_gaps=skip_zero_gaps)
+    return t.item(), faces
+
+
+def first_bound(
+    x: torch.Tensor, d: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor, *, skip_zero_gaps: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`step_to_bound` over the last dimension, for one point or one per row, with ``t`` a tensor."""
     limit = torch.where(d > 0, ub, lb)
     reach = d != 0
     if skip_zero_gaps:
         reach = reach & (limit != x)
     strides = torch.where(reach, (limit - x) / d, math.inf)
-    t = strides.min().item()
-    return t, strides == t
+    t = strides.amin(-1)
+    return t, strides == t[..., None]
 
 
 def step_in_box(
@@ -143,9 +152,34 @@ def parse_strict_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[tor
     return lb, ub
 
 
+def strict_bound_rows(bounds: list, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`parse_strict_bounds` for the problems of a batch: flat ``(lb, ub)`` like ``x``, one row per problem.
+
+    ``bounds`` has a ``(lb, ub)`` pair per problem, all of the same form (a shared bound is one object in every pair),
+    whose first the caller has parsed: that checked the form. Also checks that ``x`` lies within them, as ``trf`` does.
+    """
+
+    def rows(values):
+        if all(v is values[0] for v in values):
+            return torch.as_tensor(values[0], dtype=x.dtype, device=x.device).expand(shape).reshape(-1).expand_as(x)
+        return torch.stack(values).to(x).reshape(x.shape)
+
+    lb, ub = (rows(list(side)) for side in zip(*bounds, strict=True))
+    if not bool((lb < ub).all()):
+        raise ValueError("each lower bound must be strictly less than the upper bound")
+    if not bool(rows_in_box(x, lb, ub).all()):
+        raise ValueError("x0 is infeasible: it lies outside the bounds")
+    return lb, ub
+
+
 def in_box(x: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> bool:
     """Whether every entry of ``x`` is within its bounds (a NaN is not)."""
-    return bool(((x >= lb) & (x <= ub)).all())
+    return bool(rows_in_box(x, lb, ub))
+
+
+def rows_in_box(x: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> torch.Tensor:
+    """:func:`in_box` over the last dimension: one answer per row of ``x``."""
+    return ((x >= lb) & (x <= ub)).all(-1)
 
 
 def make_strictly_feasible(x, lb, ub, rstep=0.0):
@@ -153,21 +187,25 @@ def make_strictly_feasible(x, lb, ub, rstep=0.0):
 
     With ``rstep = 0`` an entry moves to the adjacent floating-point number inside the bound; with
     ``rstep > 0`` to ``rstep * max(1, |bound|)`` from it (SciPy's ``make_strictly_feasible``). Done on the
-    CPU in ``x``'s dtype (``torch.nextafter`` is not available everywhere).
+    CPU in ``x``'s dtype (``torch.nextafter`` is not available everywhere). Of one point, or of one per row.
     """
     dev = x.device
-    xc, lbc, ubc = x.cpu().clone(), lb.cpu(), ub.cpu()
-    below = torch.isfinite(lbc) & (xc - lbc <= rstep * lbc.abs().clamp(min=1))
-    above = torch.isfinite(ubc) & (ubc - xc <= rstep * ubc.abs().clamp(min=1))
+    xc, lbc, ubc = x.cpu(), lb.cpu(), ub.cpu()
+    lb_margin: Any = 0.0
+    ub_margin: Any = 0.0
+    if rstep > 0:
+        lb_margin, ub_margin = rstep * lbc.abs().clamp(min=1), rstep * ubc.abs().clamp(min=1)
+    below, above = xc - lbc <= lb_margin, ubc - xc <= ub_margin
+    below, above = below & torch.isfinite(lbc), above & torch.isfinite(ubc)
+    if not bool((below | above).any()):  # the usual trial: strictly inside
+        return x
     if rstep == 0:
-        xc[below] = torch.nextafter(lbc, ubc)[below]
-        xc[above] = torch.nextafter(ubc, lbc)[above]
+        lb_in, ub_in = torch.nextafter(lbc, ubc), torch.nextafter(ubc, lbc)
     else:
-        xc[below] = (lbc + rstep * lbc.abs().clamp(min=1))[below]
-        xc[above] = (ubc - rstep * ubc.abs().clamp(min=1))[above]
+        lb_in, ub_in = lbc + lb_margin, ubc - ub_margin
+    xc = torch.where(above, ub_in, torch.where(below, lb_in, xc))
     bad = (xc < lbc) | (xc > ubc)  # the bounds are one ulp apart: take the middle
-    xc[bad] = 0.5 * (lbc[bad] + ubc[bad])
-    return xc.to(dev)
+    return torch.where(bad, 0.5 * (lbc + ubc), xc).to(dev)
 
 
 def pin_coordinates(

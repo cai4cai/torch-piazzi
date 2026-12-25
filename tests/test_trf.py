@@ -21,7 +21,7 @@ from problems import fun_2d_trivial, fun_broyden_tridiagonal, fun_rosenbrock, fu
 
 import piazzi
 from piazzi._bounds import make_strictly_feasible
-from piazzi._trf import _cl_scaling, _default_radius
+from piazzi._trf import _cl_scaling, _default_radius, _scale_inverse
 
 INF = math.inf
 CSR_BETA = pytest.mark.filterwarnings("ignore:Sparse CSR tensor support is in beta:UserWarning")
@@ -519,9 +519,10 @@ def test_default_radius_follows_the_marquardt_scaling():
     """SciPy's initial radius is |x0 * scale_inv / sqrt(v)| with scale_inv the column norms: here sqrt(1e6)."""
     x, mc = t(1.0, 2.0), piazzi.LocalQuadraticModel(t(0.0)[0], t(1.0, -1.0), torch.diag(t(1e6, 4.0)))
     inf = t(-INF, -INF), t(INF, INF)
-    assert _default_radius(x, mc, *inf, "identity") == pytest.approx(math.sqrt(5.0))
-    assert _default_radius(x, mc, *inf, "marquardt") == pytest.approx(math.sqrt(1e6 + 16.0))
-    assert _default_radius(t(0.0, 0.0), mc, *inf, "marquardt") == 1.0
+    identity, marquardt = _scale_inverse(mc.g, None), _scale_inverse(mc.g, mc.diag())
+    assert _default_radius(x, mc.g, *inf, identity).item() == pytest.approx(math.sqrt(5.0))
+    assert _default_radius(x, mc.g, *inf, marquardt).item() == pytest.approx(math.sqrt(1e6 + 16.0))
+    assert _default_radius(t(0.0, 0.0), mc.g, *inf, marquardt).item() == 1.0
 
 
 def test_a_singular_h_in_the_subspace_solver_does_not_crash():
@@ -554,7 +555,7 @@ def test_the_exact_subproblem_fallback_is_finite_for_a_gradient_near_1e_163():
     lam = t(1e-3, 0.0655, 1.2329)
     gt = t(-1.5530e-163, 1.5530e-163, -6.8707e-163)
     radius = 1.5559e-161
-    p, alpha = _solve_more(lam, torch.eye(3, dtype=torch.float64), gt, radius, None)
+    p, alpha = _solve_more(lam, torch.eye(3, dtype=torch.float64), gt, True, radius, None)
     assert alpha is None  # the root finding underflowed: the fallback ran
     assert torch.isfinite(p).all()
     assert torch.linalg.vector_norm(p / radius).item() == pytest.approx(1.0, rel=1e-12)  # p.norm() would underflow

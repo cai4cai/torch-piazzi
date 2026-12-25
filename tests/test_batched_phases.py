@@ -257,7 +257,6 @@ def test_auto_runs_the_phases_from_sixteen_problems(method, monkeypatch):
 @pytest.mark.parametrize(
     ("options", "match"),
     [
-        ({"method": "trf"}, "method='trf': they cover 'lm', 'gn', 'dogleg'"),
         ({"method": "gn", "bounds": (0.0, 5.0)}, "bounds"),
         ({"method": "gn", "inexact_linear": True}, "inexact_linear"),
         ({"method": "dogleg", "dogleg_type": "subspace"}, "dogleg_type='subspace'"),
