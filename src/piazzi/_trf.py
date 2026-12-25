@@ -68,17 +68,23 @@ def _cl_scaling(x, g, lb, ub, size=None):
     """Coleman-Li scaling vector ``v`` and its derivative ``dv`` (see SciPy's ``CL_scaling_vector``).
 
     ``v`` is the distance to the bound that the anti-gradient points at, else 1. A bound counts as infinite if its
-    distance, or that times the ``size`` of the curvature (:func:`_curvature_size`), is above the square root of the
-    largest float: the scaled curvature, whose entries are at most ``sqrt(v_i v_j) size``, would overflow.
+    distance is above the square root of the largest float, or if the scaled curvature could overflow: its entries are
+    at most ``sqrt(v_i v_j) size``, with the ``size`` of :func:`_curvature_size`, and its eigenvalues ``n`` times that.
+    A bound at a distance of 1 or less always counts: ``v = 1`` in its place would make the curvature no smaller.
     """
     v = torch.ones_like(x)
     dv = torch.zeros_like(x)
-    far = math.sqrt(torch.finfo(x.dtype).max)
+    largest = torch.finfo(x.dtype).max
+    limit = largest / (4 * max(x.shape[-1], 1))  # 4: a margin for the sums of the eigendecomposition
+
+    def near(distance):
+        fits = distance < math.sqrt(largest)
+        return fits if size is None else fits & ((distance <= 1) | (distance * size < limit))
+
     to_upper, to_lower = ub - x, x - lb
-    weight = 1.0 if size is None else size.clamp(min=1)
-    upper = (g < 0) & (to_upper * weight < far)
+    upper = (g < 0) & near(to_upper)
     v[upper], dv[upper] = to_upper[upper], -1.0
-    lower = (g > 0) & (to_lower * weight < far)
+    lower = (g > 0) & near(to_lower)
     v[lower], dv[lower] = to_lower[lower], 1.0
     return v, dv
 
@@ -412,10 +418,10 @@ def trf(
     (by the model) of the constrained trust-region step, that step reflected from the first bound it
     meets, and the constrained Cauchy step. The optimality measure is the scaled gradient ``v * g``,
     which vanishes at a bound-constrained minimiser. ``v`` is also 1 for a finite bound so far that the
-    scaled curvature could overflow: one whose distance, or that times the largest entry of ``H`` (of its
-    diagonal, if ``H`` is sparse), is above the square root of the largest float of ``solve_dtype`` (about
-    1e154 in float64 and 2e19 in float32). The iterates stay inside such a bound
-    all the same. Without bounds the method is a trust-region method
+    scaled curvature could overflow: one whose distance is above the square root of the largest float of
+    ``solve_dtype`` (about 1e154 in float64 and 2e19 in float32), or is above 1 and, times the largest entry
+    of ``H`` (of its diagonal, if ``H`` is sparse), above the largest float divided by ``4 n``. The iterates
+    stay inside such a bound all the same. Without bounds the method is a trust-region method
     whose subproblem is solved accurately: Levenberg-Marquardt's ``(H + alpha D^-2) p = -g`` with the
     ``alpha`` that puts the step on the trust-region boundary (More's algorithm, as in MINPACK), which
     needs no tuning of a damping parameter.

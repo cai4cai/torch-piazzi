@@ -676,6 +676,23 @@ def test_far_bounds_with_a_large_curvature_in_float32(tr_solver):
             torch.testing.assert_close(res.x, torch.ones(3), atol=1e-5, rtol=0)
 
 
+@pytest.mark.parametrize("size", [1e22, 1e28])
+@pytest.mark.parametrize("width", [1.0, 3.0])
+def test_a_near_bound_counts_with_a_large_curvature_in_float32(size, width):
+    """The cut-off for far bounds compared ``distance * H`` with the square root of the largest float, so that a large
+    curvature made the bounds that hold the solution count as infinite, and the trust region collapsed far from it."""
+    H = size * torch.eye(3)
+    end = width * torch.tensor([2.0, 0.5, -1.0])
+
+    def system(x):
+        return 0.5 * (x - end) @ H @ (x - end), H @ (x - end), H
+
+    x0 = width * torch.tensor([0.3, 0.6, 0.4])
+    res = piazzi.trf(system, x0, bounds=(0.0, width), solve_dtype=torch.float32, step_tol=1e-3)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, end.clamp(0.0, width), atol=1e-2 * width, rtol=0)
+
+
 def bounded_quadratic(seed):
     """A quadratic of three variables, its minimiser (in or out of the box ``[-1, 1]``) and a start in the box."""
     gen = torch.Generator().manual_seed(seed)
