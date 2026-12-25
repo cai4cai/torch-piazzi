@@ -22,12 +22,28 @@ from ._results import EvaluationCounts
 from ._stopping import step_small, unmoved
 from ._tensors import LINALG_ERROR, retract, transfer
 
-__all__ = ["DISTANCE_RESIDUAL_TOLERANCE", "MAX_FORCING_TOLERANCE", "DampedSolver", "marquardt_diagonal"]
+__all__ = [
+    "DISTANCE_RESIDUAL_TOLERANCE",
+    "MAX_FORCING_TOLERANCE",
+    "DampedSolver",
+    "distance_ridge",
+    "marquardt_diagonal",
+]
 
 # Allow coarse early steps without requiring a nearly exact linear solve far from a minimiser.
 MAX_FORCING_TOLERANCE = 0.1
 # A step with a larger relative normal-equation residual is not a reliable distance estimate.
 DISTANCE_RESIDUAL_TOLERANCE = 1e-3
+
+
+def distance_ridge(gn_ridge: float) -> tuple[float, bool]:
+    """The ridge of the distance checks, and whether a step of ridge ``gn_ridge`` is itself a distance estimate.
+
+    The Gauss-Newton step estimates the distance to the minimiser only when its ridge is light: the distance checks use
+    their own (at most the default) ridge, and the Gauss-Newton method's shortcuts are skipped when a large ``gn_ridge``
+    damps its step.
+    """
+    return min(gn_ridge, 1e-6), gn_ridge <= 1e-3
 
 
 def marquardt_diagonal(diag: torch.Tensor, seen: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, Any]:
@@ -77,11 +93,8 @@ class DampedSolver:
         self.max_step, self.step_tol, self.xtol = max_step, step_tol, xtol
         self.linear_solver, self.inexact_linear, self.counts = linear_solver, inexact_linear, counts
         self.solve_info = torch.finfo(solve_dtype)
-        # The Gauss-Newton step estimates the distance to the minimiser only when its ridge is light: the distance
-        # checks use their own (at most the default) ridge, and the Gauss-Newton method's shortcuts are skipped when
-        # a large gn_ridge damps its step.
-        self.check_ridge = min(gn_ridge, 1e-6)
-        self.gn_step_is_distance = gn_ridge <= 1e-3 and not inexact_linear
+        self.check_ridge, light = distance_ridge(gn_ridge)
+        self.gn_step_is_distance = light and not inexact_linear
         self.curvature_seen = curvature_seen  # the largest diag(H) seen so far (Marquardt, Levenberg-Marquardt)
         # The scale of H for identity damping (tau * max diag(H), the ridge of Gauss-Newton). A matrix-free model
         # without a diagonal gets an estimate of the largest eigenvalue from a few products, made once, at the first

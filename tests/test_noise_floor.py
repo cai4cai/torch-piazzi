@@ -18,6 +18,7 @@ import torch
 import piazzi
 from piazzi._gauss_newton import MEASURED_RISE, measure_trial, predicts_no_change
 from piazzi._stopping import NO_MEASURE, rounding_noise
+from piazzi._tensors import flag, num
 
 D = torch.float64
 X_SCALE = torch.tensor([3.0, 0.2], dtype=D)
@@ -65,10 +66,12 @@ def test_gauss_newton_at_a_minimiser_whose_loss_rounds_beyond_the_bound_converge
 
 def trials(f_val, steps_and_rises, *, d_max=1e-9, gtd=-1e-18, step_tol=1e-8):
     """The measure after backtracked trials ``(t, rise)`` along a step of max-norm ``d_max`` and slope ``gtd``."""
-    measure = NO_MEASURE
+    measure = tuple(num(v) for v in NO_MEASURE)
     for t, rise in steps_and_rises:
-        measure = measure_trial(measure, t, f_val + rise, step_tol, d_max, gtd, f_val, D)
-    return measure
+        measure = measure_trial(
+            measure, flag(True), num(t), num(f_val + rise), step_tol, num(d_max), num(gtd), num(f_val), D
+        )
+    return tuple(float(v) for v in measure)
 
 
 def test_rounding_measured_along_the_backtracked_trials():
@@ -86,15 +89,18 @@ def test_rounding_measured_along_the_backtracked_trials():
 
 
 def test_failed_step_that_predicts_no_more_than_the_measured_rounding_is_at_noise():
-    f_val, dtype = 1e-3, D
-    seen = (4e-18, 0.25, 3e-18)
+    f_val, seen = 1e-3, 4e-18
+
+    def at_noise(pred, rise, seen):
+        return bool(predicts_no_change(num(pred), num(f_val + rise), num(f_val), num(seen), D))
+
     # A predicted decrease of 3.5e-18 is above the bound (1.8e-18) but below the rounding that the trials measured.
-    assert not bool(predicts_no_change(3.5e-18, f_val + 3e-18, f_val, NO_MEASURE, dtype))
-    assert predicts_no_change(3.5e-18, f_val + 3e-18, f_val, seen, dtype)
+    assert not at_noise(3.5e-18, 3e-18, 0.0)
+    assert at_noise(3.5e-18, 3e-18, seen)
     # A prediction above the measure, a non-finite trial, or a last rise far above it is no evidence of a minimiser.
-    assert not predicts_no_change(5e-18, f_val + 3e-18, f_val, seen, dtype)
-    assert not predicts_no_change(3.5e-18, float("nan"), f_val, seen, dtype)
-    assert not predicts_no_change(3.5e-18, f_val + (MEASURED_RISE + 1) * seen[0], f_val, seen, dtype)
+    assert not at_noise(5e-18, 3e-18, seen)
+    assert not at_noise(3.5e-18, float("nan"), seen)
+    assert not at_noise(3.5e-18, (MEASURED_RISE + 1) * seen, seen)
 
 
 @pytest.mark.slow

@@ -7,20 +7,24 @@ method, has its own loop here. Both solve through :class:`piazzi._damped_solve.D
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Callable
-from typing import Literal
+from dataclasses import dataclass
+from typing import Any, Literal
 
 import torch
 
 from ._arguments import check_choice, check_integer, check_tolerances
 from ._bounds import Box, check_bounds_manifold, feasible_bounds
-from ._damped_solve import DampedSolver
+from ._damped_solve import DampedSolver, distance_ridge, marquardt_diagonal
 from ._evaluation import SystemEvaluator
-from ._levenberg_marquardt import LevenbergMarquardt, LevenbergMarquardtResume
+from ._levenberg_marquardt import LevenbergMarquardt, LevenbergMarquardtPhases, LevenbergMarquardtResume
 from ._line_search import (
     NONMONOTONE_SEARCHES,
+    NonmonotoneRows,
     NonmonotoneTracker,
+    armijo_ok,
     backtrack_steps,
     check_nonmonotone,
 )
@@ -37,62 +41,117 @@ from ._stopping import (
     noise_after_rejection,
     rounding_noise,
     start_verdict,
+    trial_small,
     unmoved,
 )
-from ._tensors import LINALG_ERROR, check_x0, flag, num, retract, transfer
+from ._system_phases import CONFIRM, STEP, TRIAL, SystemPhases
+from ._tensors import LINALG_ERROR, check_x0, flag, lane, max_lane, num, nums, per_row, retract, transfer
 from ._trust_region import trust_region
 
-__all__ = ["gauss_newton", "levenberg_marquardt"]
+__all__ = ["GaussNewtonPhases", "gauss_newton", "levenberg_marquardt"]
 
 # How many times the measured rounding the last trial of a failed search may have risen for the step to count as
 # below it: the measure is the smaller of two rises, and rounding varies about it (up to 2.3 times in a failing fit).
 MEASURED_RISE = 4.0
 
 
+def armijo_bound(f_val: Any, reference: Any, t: Any, gtd: Any, c1: float) -> Any:
+    """The largest loss that the Armijo condition accepts (:func:`armijo_ok`) at ``t`` along a step of slope ``gtd``.
+
+    The condition compares with the ``reference`` loss: the current one, ``f_val``, or that of a non-monotone search,
+    but never less (a step accepted on the noise floor may rise above the Zhang-Hager average, which would then lie
+    below the current loss and make the test stricter than monotone Armijo: Zhang and Hager's ``C_k >= f_k``). Tensors
+    of shape ``(B,)``.
+    """
+    return torch.maximum(reference, f_val) + c1 * t * gtd
+
+
+def at_noise_floor(fn: Any, f_val: Any, step_max: Any, step_tol: float, dtype: torch.dtype) -> Any:
+    """Whether a trial that fails the Armijo condition is accepted all the same, as a minimiser to working precision.
+
+    That is a full step (of max-norm ``step_max``) below ``step_tol``, with a trial whose finite loss ``fn`` went up by
+    no more than rounding noise: the step counts as accepted (and converged). It looks at the full step, not at the
+    trial's: backtracking shortens the step without the minimiser being closer, so a flat backtracked trial is no
+    evidence of a minimiser (accepting it made the run repeat the same search until ``max_iter``). Tensors of shape
+    ``(B,)``.
+    """
+    return torch.isfinite(fn) & trial_small(step_max, fn, f_val, rounding_noise(f_val, dtype), step_tol)
+
+
 def measure_trial(
-    measure: tuple[float, float, float],
-    t: float,
-    fn: float,
-    step_tol: float,
-    d_max: float,
-    gtd: float,
-    f_val: float,
-    dtype: torch.dtype,
-) -> tuple[float, float, float]:
+    measure: tuple, tracked: Any, t: Any, fn: Any, step_tol: float, d_max: Any, gtd: Any, f_val: Any, dtype: torch.dtype
+) -> tuple:
     """The rounding of the loss that the trials along the Gauss-Newton step ``d`` measured, after the trial at ``t``.
 
     ``measure`` is that of :func:`piazzi._stopping.noise_after_rejection`, whose samples here are the trials of the
     backtracking search (every one lies on the ray of ``d``, of max-norm ``d_max`` and slope ``gtd``): ``fn`` is the
-    loss at ``t``, ``f_val`` the current one.
+    loss at ``t``, ``f_val`` the current one. ``tracked`` says whether ``d`` is a Gauss-Newton step without bounds: no
+    other step says, by its slope, that the model predicts no change at the scale of the trials. Tensors of shape
+    ``(B,)``.
     """
-    seen, last_t, last_rise = noise_after_rejection(
-        (num(measure[0]), num(measure[1]), num(measure[2])),
-        flag(True),
-        num(t),
-        num(t * d_max),
-        step_tol,
-        num(t * abs(gtd)),
-        num(fn),
-        num(f_val),
-        num(rounding_noise(f_val, dtype)),
-    )
-    return float(seen), float(last_t), float(last_rise)
+    noise = rounding_noise(f_val, dtype)
+    return noise_after_rejection(measure, tracked, t, t * d_max, step_tol, t * abs(gtd), fn, f_val, noise)
 
 
-def predicts_no_change(
-    pred: float, fn: float, f_val: float, measure: tuple[float, float, float], dtype: torch.dtype
-) -> bool:
+def predicts_no_change(pred: Any, fn: Any, f_val: Any, seen: Any, dtype: torch.dtype) -> Any:
     """Whether a step that predicts the decrease ``pred`` is below the rounding of the loss, after a failed search.
 
     That is the bound of :func:`piazzi._stopping.rounding_noise` (see :func:`piazzi._stopping.below_noise`), or the
-    rounding that the trials measured (``measure[0]``, ``0`` for none): a rise that does not shrink with the step, which
-    the bound underestimates when the residuals are small against the data they are the difference of (#191). The last
-    trial's own rise must be within ``MEASURED_RISE`` times that rounding, as the loss of a bound-based verdict must not
-    have risen measurably: a rise far above what the trials measured is not rounding.
+    rounding ``seen`` that the trials measured (:func:`measure_trial`, ``0`` for none): a rise that does not shrink with
+    the step, which the bound underestimates when the residuals are small against the data they are the difference of
+    (#191). The last trial's own rise must be within ``MEASURED_RISE`` times that rounding, as the loss of a bound-based
+    verdict must not have risen measurably: a rise far above what the trials measured is not rounding. Tensors of shape
+    ``(B,)``.
     """
-    return bool(below_noise(num(pred), num(fn), num(f_val), dtype)) or (
-        measure[0] > 0 and math.isfinite(fn) and pred <= measure[0] and fn - f_val <= MEASURED_RISE * measure[0]
-    )
+    measured = (seen > 0) & torch.isfinite(fn) & (pred <= seen) & (fn - f_val <= MEASURED_RISE * seen)
+    return below_noise(pred, fn, f_val, dtype) | measured
+
+
+class _Trials:
+    """The rules above for the trials of a single run along one step from the current point, on Python numbers.
+
+    ``f_val`` is the current loss, of dtype ``dtype``, and ``reference`` that of the Armijo test; ``gtd`` is the slope
+    of the step and ``full`` its full length, ``(n,)``. Most searches accept their first trial by the Armijo condition:
+    what the other rules need (the max-norm of the step, the rounding that the trials measure) is computed when one of
+    them is asked for.
+    """
+
+    def __init__(
+        self,
+        f_val: float,
+        reference: float,
+        gtd: float,
+        full: torch.Tensor,
+        *,
+        c1: float,
+        step_tol: float,
+        dtype: torch.dtype,
+    ):
+        self.numbers = (f_val, reference, gtd)
+        self.full = full
+        self.c1, self.step_tol, self.dtype = c1, step_tol, dtype
+        self.samples: list[tuple[float, float]] = []  # the trials along a Gauss-Newton step without bounds: (t, loss)
+
+    @functools.cached_property
+    def step_max(self) -> torch.Tensor:
+        return num(self.full.abs().max().item())
+
+    def sufficient(self, fn: float, t: float) -> bool:
+        """Whether the trial at ``t``, of loss ``fn``, ends the search, accepted."""
+        f_new, t_new, f_val, reference, gtd = nums(fn, t, *self.numbers)
+        return bool(armijo_ok(f_new, armijo_bound(f_val, reference, t_new, gtd, self.c1))) or bool(
+            at_noise_floor(f_new, f_val, self.step_max, self.step_tol, self.dtype)
+        )
+
+    def no_change(self, pred: float, fn: float) -> bool:
+        """:func:`predicts_no_change` for a step that predicts ``pred``, after a last trial of loss ``fn``."""
+        f_val, _, gtd = nums(*self.numbers)
+        measured: tuple = nums(*NO_MEASURE)
+        for t, f_t in self.samples:
+            measured = measure_trial(
+                measured, flag(True), num(t), num(f_t), self.step_tol, self.step_max, gtd, f_val, self.dtype
+            )
+        return bool(predicts_no_change(num(pred), num(fn), f_val, measured[0], self.dtype))
 
 
 @solver
@@ -504,22 +563,6 @@ def gauss_newton(
         )
 
     # Gauss-Newton: a line search along the lightly ridged Gauss-Newton step (or the gradient, where it fails).
-    def at_noise_floor(f_new, f_val, step):
-        # A step below step_tol whose value went up by no more than rounding noise: we are at a
-        # minimiser to working precision, so the step counts as accepted (and converged).
-        return step < step_tol and f_new <= f_val + rounding_noise(f_val, f.dtype)
-
-    def armijo_ok(fn, f_val, t, gtd, d):
-        # A non-finite trial value (NaN, or -inf, which would pass `<=`) is never accepted. The
-        # noise-floor acceptance looks at the full step d, not t * d: backtracking shortens the
-        # step without the minimiser being closer, so a flat backtracked trial is no evidence
-        # of a minimiser (accepting it made the run repeat the same search until max_iter).
-        # A non-monotone search compares with its reference loss instead of the current one, but never with less:
-        # a step accepted on the noise floor may rise above the Zhang-Hager average, which would then lie below
-        # the current loss and make the test stricter than monotone Armijo (Zhang and Hager's C_k >= f_k).
-        ref = f_val if tracker is None else max(tracker.reference, f_val)
-        return math.isfinite(fn) and (fn <= ref + c1 * t * gtd or at_noise_floor(fn, f_val, d.abs().max().item()))
-
     tracker: NonmonotoneTracker | None = None
 
     def result(n_iter, converged, message):
@@ -601,13 +644,20 @@ def gauss_newton(
         f_new, aux_new, mc_new = yield from eval_sys(x_new)
         fn = f_new.item()
         full_unmoved = distance and math.isfinite(fn) and unmoved(manifold, x, x_new)
+        trials = _Trials(
+            f_val,
+            f_val if tracker is None else tracker.reference,
+            gtd,
+            full,  # with bounds, the projected full step, which the noise floor judges
+            c1=c1,
+            step_tol=step_tol,
+            dtype=f.dtype,
+        )
         # The rounding of the loss that the trials along d measure (see measure_trial): only a Gauss-Newton step
         # without bounds, as in dogleg, says that the model predicts no change at the scale of the trials.
-        measures: list[tuple[float, float, float]] = [NO_MEASURE]
         tracked = newton and box_state is None
-        track = (tracked, d.abs().max().item() if tracked else 0.0, gtd, f_val, f.dtype)
         if tracked:
-            measures[0] = measure_trial(measures[0], 1.0, fn, step_tol, *track[1:])
+            trials.samples.append((1.0, fn))
 
         def evaluate(
             t_next: float,
@@ -616,8 +666,8 @@ def gauss_newton(
             to_bound: float = to_bound,
             faces: torch.Tensor | None = faces,
             box: Box | None = box_state,
-            measures: list[tuple[float, float, float]] = measures,
-            track: tuple = track,
+            trials: _Trials = trials,
+            tracked: bool = tracked,
         ) -> Requests[float | None]:
             nonlocal x_new, f_new, aux_new, mc_new
             if box is not None:
@@ -628,15 +678,15 @@ def gauss_newton(
                 return None
             mc_new = None  # the model of the trial that failed is let go before the next one is evaluated
             f_new, aux_new, mc_new = yield from eval_trial(x_new)
-            if track[0]:
-                measures[0] = measure_trial(measures[0], t_next, f_new.item(), step_tol, *track[1:])
+            if tracked:
+                trials.samples.append((t_next, f_new.item()))
             return f_new.item()
 
         t, fn, ok = yield from relay(
             backtrack_steps(
                 t,
                 fn,
-                lambda f, t_, f_val=f_val, gtd=gtd, full=full: armijo_ok(f, f_val, t_, gtd, full),
+                trials.sufficient,
                 # Halving; with bounds, after a trial that a bound cut, first the step to the first bound along d (as
                 # in the projected search of Levenberg-Marquardt and dogleg).
                 lambda t_, _, to_bound=to_bound: to_bound if 0 < to_bound < t_ else 0.5 * t_,
@@ -655,12 +705,10 @@ def gauss_newton(
             def pred_of(step_vec, gc=gc):
                 return abs(torch.dot(gc, solves.feasible(step_vec)).item())
 
-            at_noise = newton and predicts_no_change(pred_of(d), fn, f_val, measures[0], f.dtype)
+            at_noise = newton and trials.no_change(pred_of(d), fn)
             if at_noise and inexact_linear:
                 strict_step = solves.gauss_newton_step(solves.pinned)
-                at_noise = strict_step is not None and predicts_no_change(
-                    pred_of(strict_step), fn, f_val, measures[0], f.dtype
-                )
+                at_noise = strict_step is not None and trials.no_change(pred_of(strict_step), fn)
             notify(it, f_start, False)
             if at_noise:
                 return result(it + 1, True, "predicted decrease below rounding noise")
@@ -670,7 +718,7 @@ def gauss_newton(
             fn = f_new.item()
             # The bound of a non-monotone search allows a rise: the loss of the full evaluation must keep to it
             # too, or a value_fun that disagrees with the system could take the run uphill without limit.
-            if tracker is not None and not armijo_ok(fn, f_val, t, gtd, full):
+            if tracker is not None and not trials.sufficient(fn, t):
                 notify(it, f_start, False)
                 return result(it + 1, False, "value_fun disagrees with objective at accepted trial")
         # The full step, not the backtracked t * d: backtracking shortens the step without the
@@ -705,6 +753,230 @@ def gauss_newton(
         if short_fallbacks >= max_rejections:
             return result(it + 1, False, "no descent direction from the curvature model")
     return result(max_iter, False, "max_iter reached")
+
+
+@dataclass
+class _PhaseSearch:
+    """Each problem's Gauss-Newton step and line search.
+
+    The step ``d`` from the current point (the Gauss-Newton one, or a gradient step), on the solve side and as the
+    points take it, its slope and max-norm; the length ``t`` of the current trial and the backtracks made; whether the
+    first trial left ``x`` unmoved, and what the trials measured (:func:`measure_trial`); and the gradient steps below
+    ``step_tol`` in a row.
+    """
+
+    d: torch.Tensor  # (B, n), on the solve side
+    dx: torch.Tensor  # (B, n), on the CPU, in the dtype of x0
+    newton: torch.Tensor
+    gtd: torch.Tensor
+    step_max: torch.Tensor
+    t: torch.Tensor
+    backtracks: torch.Tensor
+    first_unmoved: torch.Tensor
+    measure: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    short_fallbacks: torch.Tensor
+
+
+class GaussNewtonPhases(SystemPhases):
+    """Gauss-Newton without bounds as vectorised phases (:class:`piazzi._batch_driver.PhaseProgram`).
+
+    The loop of :func:`piazzi.gauss_newton` with ``method="gn"``, for the problems at the same stage together: the
+    ridged Gauss-Newton step (one batched LU) or, where it fails or does not descend, the gradient step; the full step,
+    evaluated by the system, then the backtracked ones, by ``value_fun`` when there is one; the Armijo test against the
+    current loss or a non-monotone reference (:class:`piazzi._line_search.NonmonotoneRows`); the verdicts after a
+    failed search; and the stops after an accepted step. Every rule of the runs it covers is here, so no problem is
+    handed to its generator: the rules are those of a single run (:func:`armijo_bound`, :func:`at_noise_floor`,
+    :func:`measure_trial`, :func:`predicts_no_change`, :func:`piazzi._damped_solve.distance_ridge`,
+    :func:`piazzi._damped_solve.marquardt_diagonal` and those of :mod:`piazzi._stopping`).
+
+    ``settings`` are the keyword arguments of :func:`piazzi.gauss_newton` with their defaults.
+    """
+
+    OPTIONS = LevenbergMarquardtPhases.OPTIONS  # one solver function: each method uses its own of them
+
+    def __init__(self, driver, x: torch.Tensor, *, settings: dict[str, Any], **kwargs):
+        super().__init__(driver, x, settings=settings, **kwargs)
+        self.max_step, self.c1, self.max_backtracks = settings["max_step"], settings["c1"], settings["max_backtracks"]
+        self.gn_ridge, self.marquardt = settings["gn_ridge"], settings["damping"] == "marquardt"
+        self.check_ridge, self.is_distance = distance_ridge(self.gn_ridge)
+        self.tracker = NonmonotoneRows.create(settings["line_search"], settings["gll_memory"], settings["zh_eta"], x)
+        batch, g, f64 = x.shape[0], self.point.g, torch.float64
+        self.search = _PhaseSearch(
+            d=torch.zeros_like(g),
+            dx=torch.zeros(batch, self.n, dtype=x.dtype),
+            newton=torch.zeros(batch, dtype=torch.bool),
+            gtd=torch.zeros(batch, dtype=f64),
+            step_max=torch.zeros(batch, dtype=f64),
+            t=torch.ones(batch, dtype=f64),
+            backtracks=torch.zeros(batch, dtype=torch.long),
+            first_unmoved=torch.zeros(batch, dtype=torch.bool),
+            measure=(torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64)),
+            short_fallbacks=torch.zeros(batch, dtype=torch.long),
+        )
+
+    def receive(self, rows, reply):
+        stage = self._arrived(rows, reply)
+        trial, confirm = stage == TRIAL, stage == CONFIRM
+        if bool(trial.any()):
+            self._judge(rows.where(trial), reply.where(trial))
+        if bool(confirm.any()):
+            self._confirm(rows.where(confirm), reply.where(confirm))
+
+    def columns(self):
+        columns = super().columns()
+        if self.tracker is not None:
+            self.tracker.finish(columns, self.point.x, self.driver.converged, self.driver.messages)
+        return columns
+
+    def _initial(self, rows):
+        if self.tracker is not None:
+            self.tracker.begin(rows, rows.take(self.point.x), rows.take(self.point.f_val))
+
+    def _newton_step(self, g: torch.Tensor, H: torch.Tensor, ridge: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """The Gauss-Newton step of relative ridge ``ridge``, and where it is one: solved, and a descent direction."""
+        diag = H.diagonal(dim1=-2, dim2=-1)
+        if self.marquardt:
+            damp = ridge * marquardt_diagonal(diag)[1]
+        else:
+            damp = per_row(ridge * lane(diag.mean(-1)), g).expand_as(g)
+        d, info = torch.linalg.solve_ex(H + torch.diag_embed(damp), -g)
+        d = self._capped(d, self.max_step)[0]
+        return d, (info == 0).cpu() & (self._dot(g, d) < 0)
+
+    def _step(self, rows):
+        """Check the new models, then compute each problem's step and its first trial point, the full step."""
+        rows, _ = self._check_new_models(self._continuing(rows))
+        if not len(rows):
+            return
+        s, g, x = self.search, rows.take(self.point.g), rows.take(self.point.x)
+        d, newton = self._newton_step(g, rows.take(self.point.H), self.gn_ridge)
+        if not bool(newton.all()):
+            d = torch.where(newton.to(d.device)[:, None], d, self._capped(-g, self.max_step)[0])
+        dx = transfer(d, x.device, x.dtype)
+        x_new = self._retract(x, dx)
+        for kept, value in (
+            (s.d, d),
+            (s.dx, dx),
+            (s.newton, newton),
+            (s.gtd, self._dot(g, d)),
+            (s.step_max, max_lane(d)),
+            (s.t, 1.0),
+            (s.backtracks, 0),
+            *zip(s.measure, NO_MEASURE, strict=True),
+            (self.trial_x, x_new),
+            (self.trial_system, True),
+        ):
+            rows.put(kept, value)
+        still, it = (x_new == x).all(-1), rows.take(self.point.it) + 1
+        rows.where(~still).put(self.stage, TRIAL)  # where the step does not change x, there is nothing to evaluate
+        at_minimiser = still & newton & self.is_distance
+        self.driver.finish(rows.where(at_minimiser), True, "step below the resolution of x", it[at_minimiser])
+        failed = still & ~at_minimiser
+        self.driver.finish(rows.where(failed), False, "line search failed", it[failed])
+
+    def _sufficient(self, rows, fn: torch.Tensor) -> torch.Tensor:
+        """The acceptance test of each problem's trial, of loss ``fn``."""
+        s, f_val = self.search, rows.take(self.point.f_val)
+        reference = f_val if self.tracker is None else rows.take(self.tracker.ref)
+        t, gtd, step_max = rows.take(s.t), rows.take(s.gtd), rows.take(s.step_max)
+        armijo = armijo_ok(fn, armijo_bound(f_val, reference, t, gtd, self.c1))
+        return armijo | at_noise_floor(fn, f_val, step_max, self.step_tol, self.loss_dtype)
+
+    def _judge(self, rows, reply):
+        """The Armijo test of each trial: accept it, halve the step, or end a search that failed."""
+        s, x, x_new = self.search, rows.take(self.point.x), rows.take(self.trial_x)
+        fn, t, backtracks = lane(reply.loss), rows.take(s.t), rows.take(s.backtracks)
+        first = backtracks == 0
+        if bool(first.any()):
+            at, x_first = rows.where(first), x_new[first]
+            still = torch.isfinite(fn[first]) & unmoved(self.manifold, x[first], x_first, batch=True)
+            at.put(s.first_unmoved, still & at.take(s.newton) & self.is_distance)
+        measure = measure_trial(
+            tuple(rows.take(kept) for kept in s.measure),
+            rows.take(s.newton),
+            t,
+            fn,
+            self.step_tol,
+            rows.take(s.step_max),
+            rows.take(s.gtd),
+            rows.take(self.point.f_val),
+            self.loss_dtype,
+        )
+        for kept, value in zip(s.measure, measure, strict=True):
+            rows.put(kept, value)
+        ok, system_trial = self._sufficient(rows, fn), rows.take(self.trial_system)
+        rows.where(ok & ~system_trial).put(self.stage, CONFIRM)  # an accepted value-only trial: its system next
+        if reply.g is not None:
+            self._accept(rows.where(ok), reply.where(ok))
+        failed = ~ok
+        if not bool(failed.any()):
+            return
+        rows, fn, x, t, backtracks = rows.keep(failed, fn, x, t, backtracks)
+        t = 0.5 * t
+        dx = rows.take(s.dx)
+        x_next = self._retract(x, per_row(t, dx) * dx)
+        # A step backtracked until it does not change x ends the search, as max_backtracks does.
+        again = (backtracks < self.max_backtracks) & (x_next != x).any(-1)
+        more = rows.where(again)
+        more.put(s.t, t[again])
+        more.put(s.backtracks, backtracks[again] + 1)
+        more.put(self.trial_x, x_next[again])
+        more.put(self.trial_system, not self.has_value_fun)
+        self._fail(rows.where(~again), fn[~again])
+
+    def _fail(self, rows, fn: torch.Tensor):
+        """The verdict after a failed search, whose last trial had the loss ``fn``: at a minimiser, or not."""
+        if not len(rows):
+            return
+        s, it = self.search, rows.take(self.point.it) + 1
+        still = rows.take(s.first_unmoved)
+        pred, seen = rows.take(s.gtd).abs(), rows.take(s.measure[0])
+        at_noise = rows.take(s.newton) & predicts_no_change(
+            pred, fn, rows.take(self.point.f_val), seen, self.loss_dtype
+        )
+        at_noise &= ~still
+        failed = ~still & ~at_noise
+        self.driver.finish(rows.where(still), True, "step below the resolution of x", it[still])
+        self.driver.finish(rows.where(at_noise), True, "predicted decrease below rounding noise", it[at_noise])
+        self.driver.finish(rows.where(failed), False, "line search failed", it[failed])
+
+    def _confirm(self, rows, reply):
+        """The system at an accepted value-only trial, whose loss a non-monotone search checks too."""
+        if self.tracker is not None:
+            ok = self._sufficient(rows, lane(reply.loss))
+            it = rows.take(self.point.it)[~ok] + 1
+            message = "value_fun disagrees with objective at accepted trial"
+            self.driver.finish(rows.where(~ok), False, message, it)
+            rows, reply = rows.where(ok), reply.where(ok)
+        self._accept(rows, reply)
+
+    def _accept(self, rows, reply):
+        """Move each problem to its accepted trial, and the stops there."""
+        if not len(rows):
+            return
+        s, fn = self.search, lane(reply.loss)
+        newton, short = rows.take(s.newton), self._short(rows, rows.take(s.d))
+        small, fallback_short = newton & short, ~newton & short
+        if not self.is_distance and bool(small.any()):  # a damped step: the lightly ridged one is judged instead
+            check = rows.where(small)
+            d, solved = self._newton_step(check.take(self.point.g), check.take(self.point.H), self.check_ridge)
+            small[small.clone()] = solved & self._short(check, d)
+        ftol_hit = newton & function_change_small(self.ftol, rows.take(self.point.f_val), fn) & ~small
+        it = self._move(rows, fn, reply)
+        if self.tracker is not None:
+            self.tracker.accept(rows, rows.take(self.point.x), fn, self.loss_dtype)
+        fallbacks = torch.where(fallback_short, rows.take(s.short_fallbacks) + 1, 0)
+        rows.put(s.short_fallbacks, fallbacks)
+        rows.put(self.stage, STEP)
+        stuck = (fallbacks >= self.max_rejections) & ~small & ~ftol_hit
+        self.driver.finish(rows.where(small), True, "step below step_tol", it[small])
+        self.driver.finish(rows.where(ftol_hit), True, "function change below ftol", it[ftol_hit])
+        self.driver.finish(rows.where(stuck), False, "no descent direction from the curvature model", it[stuck])
+
+    def _short(self, rows, d: torch.Tensor) -> torch.Tensor:
+        """Whether each problem's step ``d`` from its current point is below ``step_tol`` or ``xtol``."""
+        x = rows.take(self.point.x)
+        return self._step_small(x, max_lane(d), self._retract(x, d.to("cpu")) if self.xtol > 0 else x)
 
 
 def levenberg_marquardt(system: Callable, x0: torch.Tensor, **kwargs) -> OptimizeResult:

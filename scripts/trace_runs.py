@@ -9,15 +9,16 @@ outcomes and counts; this checks paths: for every run, every residual evaluation
 for an evaluation under forward-mode autodiff), every callback snapshot (iteration, point, loss, acceptance, counts) and
 the result (point, loss, counts, convergence, message, recorded best point), bit for bit.
 
-The runs (4,856, about three minutes): ``lm`` (identity and Marquardt damping, ``tau=1e-14``), ``gn`` (Armijo and
-GLL), ``dogleg`` (traditional and subspace), ``trf`` (exact and subspace, Marquardt damping, ``first_trial="system"``)
-``lm`` and ``trf`` in float32, robust losses (both curvatures), an auxiliary output and ``jacobian_mode="products"``
-on the 35 MGH problems from their three starts; ``lbfgs`` (every line search, a ``value_fun``, ``x_scale``), ``bfgs``
-and ``hzcg`` on the same problems as ``0.5 * |r|^2`` (some in float32, with an auxiliary output), every evaluation of
-the objective and ``value_fun`` recorded; ``lm``, ``gn``, ``dogleg``, ``trf`` and L-BFGS-B (three line searches,
-``x_scale``) on the ten problems with Gay's bounds; and every least-squares and generic solver (the generic ones with
-several line searches and a ``value_fun``) on rigid registrations on SE(3) (both sides and retractions, a pivot), SO(3)
-and a product manifold, in float32 and float64, with ``x_scale`` too.
+The runs (5,276, about three minutes): ``lm`` (identity and Marquardt damping, ``tau=1e-14``), ``gn`` (Armijo, GLL and
+Zhang-Hager, Marquardt damping, a large ridge), ``dogleg`` (traditional and subspace), ``trf`` (exact and subspace,
+Marquardt damping, ``first_trial="system"``), ``lm``, ``gn`` and ``trf`` in float32, robust losses (both curvatures),
+an auxiliary output and ``jacobian_mode="products"`` on the 35 MGH problems from their three starts; ``lbfgs`` (every
+line search, a ``value_fun``, ``x_scale``), ``bfgs`` and ``hzcg`` on the same problems as ``0.5 * |r|^2`` (some in
+float32, with an auxiliary output), every evaluation of the objective and ``value_fun`` recorded; ``lm``, ``gn``,
+``dogleg``, ``trf`` and L-BFGS-B (three line searches, ``x_scale``) on the ten problems with Gay's bounds; and every
+least-squares and generic solver (the generic ones with several line searches and a ``value_fun``) on rigid
+registrations on SE(3) (both sides and retractions, a pivot), SO(3) and a product manifold, in float32 and float64,
+with ``x_scale`` too.
 ``docs/contributing.md`` says when to run it.
 """
 
@@ -38,6 +39,9 @@ LEAST_SQUARES = {
     "lm-tau": {"method": "lm", "tau": 1e-14},
     "gn": {"method": "gn"},
     "gn-gll": {"method": "gn", "line_search": "gll"},
+    "gn-zh": {"method": "gn", "line_search": "zh_average"},
+    "gn-marquardt": {"method": "gn", "damping": "marquardt"},
+    "gn-ridge": {"method": "gn", "gn_ridge": 0.1, "xtol": 1e-6, "step_tol": 1e-7},
     "dogleg": {"method": "dogleg"},
     "dogleg-subspace": {"method": "dogleg", "dogleg_type": "subspace"},
     "trf": {"method": "trf"},
@@ -52,7 +56,7 @@ ROBUST = {
     "trf-arctan": {"method": "trf", "loss": "arctan", "f_scale": 0.5},
     "dogleg-huber": {"method": "dogleg", "loss": "huber", "f_scale": 0.5},
 }
-FLOAT32 = ("lm", "trf")
+FLOAT32 = ("lm", "gn", "trf")
 # The generic minimisers on the same problems, as 0.5 * |r|^2: every line search, a value_fun for the backtracking
 # searches, float32, bounds (L-BFGS-B), x_scale and an auxiliary output.
 MINIMIZE = {

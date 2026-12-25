@@ -4,10 +4,10 @@ A batched run (:mod:`piazzi._batched`, :mod:`piazzi._batched_minimize`) drives o
 (:mod:`piazzi._requests`), whose Python rules cost a fixed amount per problem and iteration, whatever the evaluation
 costs. A *phase program* instead advances the problems that are at the same stage of a solver together, in tensor
 operations with one entry per problem, with the rules of a single run (the trust-region loop's
-:class:`piazzi._trust_region_phases.TrustRegionPhases`, for Levenberg-Marquardt and dog-leg, and
-:class:`piazzi._lbfgs.QuasiNewtonPhases`, for L-BFGS and BFGS, and :class:`piazzi._hzcg.ConjugateGradientPhases`, for
-HZCG). What a program does not implement it hands to the problem's generator, resumed where the problem was: the
-generator answers for that problem from there to its end.
+:class:`piazzi._trust_region_phases.TrustRegionPhases`, for Levenberg-Marquardt and dog-leg,
+:class:`piazzi._gauss_newton.GaussNewtonPhases`, :class:`piazzi._lbfgs.QuasiNewtonPhases`, for L-BFGS and BFGS, and
+:class:`piazzi._hzcg.ConjugateGradientPhases`, for HZCG). What a program does not implement it hands to the problem's
+generator, resumed where the problem was: the generator answers for that problem from there to its end.
 
 :class:`BatchDriver` runs both. Each round, it groups the pending requests of the generators and those of the program by
 kind, and answers each group with one call of the batched function (split into calls of at most ``max_batch``
