@@ -91,7 +91,11 @@ def test_each_problem_follows_its_single_problem_path(method):
     x0, args = exponential_batch(64)
     x0[3] = torch.tensor([100.0, 10.0], dtype=D)  # a far start, with rejected trials
     options = {"method": method, "max_iter": 200, **({} if method in NO_MAX_STEP else {"max_step": 10.0})}
-    res = piazzi.least_squares_system_batched(exponential_system, x0, args=args, value_fun=exponential_value, **options)
+    # trf's phases follow its single runs to rounding only (tests/test_batched_trf_phases.py): its generators here.
+    vectorised = False if method == "trf" else "auto"
+    res = piazzi.least_squares_system_batched(
+        exponential_system, x0, args=args, value_fun=exponential_value, vectorised=vectorised, **options
+    )
     singles = alone_system(exponential_system, x0, args, exponential_value, **options)
     assert [path(res.row(i)) for i in range(64)] == [path(s) for s in singles]
     torch.testing.assert_close(res.x, torch.stack([s.x for s in singles]), rtol=0, atol=0)
