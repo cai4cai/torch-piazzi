@@ -583,3 +583,151 @@ def test_a_radius_below_1e_162_does_not_raise(tr_solver):
         lambda x: 0.1 * (x - 1.0), x0, method="trf", initial_radius=1e-170, tr_solver=tr_solver, max_iter=100
     )
     assert torch.isfinite(res.x).all() and torch.isfinite(res.fun), res.message
+
+
+def quadratic(seed):
+    """``0.5 x^T H x`` with a random ``H``, whose Gauss-Newton step from any ``x0`` is ``-x0``, as long as the default
+    trust radius: rounding decides which is longer."""
+    gen = torch.Generator().manual_seed(seed)
+    n = 2 + seed % 5
+    A = torch.randn(n + 3, n, generator=gen, dtype=torch.float64)
+    return A.T @ A, torch.randn(n, generator=gen, dtype=torch.float64)
+
+
+def test_a_newton_step_as_long_as_the_radius():
+    """The root finding took the square root of a negative lower bound, complex, for about 1 start in 100."""
+    for seed in range(300):
+        H, x0 = quadratic(seed)
+        res = piazzi.trf(lambda x, H=H: (0.5 * x @ H @ x, H @ x, H), x0)
+        assert res.converged and res.x.abs().max() < 1e-10, seed
+
+
+def test_the_root_finding_ends_at_a_newton_step_inside_the_region_up_to_rounding():
+    from piazzi._trf import _more_root
+
+    for p_norm in (1.0 - 1e-16, 1.0):
+        search = _more_root(True, 1.0, 1.0, None)
+        assert next(search) == 0.0
+        with pytest.raises(StopIteration) as found:
+            search.send((p_norm, 1.0))
+        assert found.value.value == 0.0
+
+
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_bounds_near_the_largest_float_are_infinite(dtype, tr_solver):
+    """The scaled curvature overflowed, and its eigendecomposition raised."""
+    gen = torch.Generator().manual_seed(5)
+    A = torch.randn(7, 5, generator=gen, dtype=dtype)
+    H, end = 10 * A.T @ A, 0.95 * torch.finfo(dtype).max
+
+    def system(x):
+        return 0.5 * (x - 1) @ H @ (x - 1), H @ (x - 1), H
+
+    options = {"tr_solver": tr_solver, "solve_dtype": dtype, "step_tol": 1e-3}
+    res = piazzi.trf(system, torch.zeros(5, dtype=dtype), bounds=(-end, end), **options)
+    free = piazzi.trf(system, torch.zeros(5, dtype=dtype), **options)
+    assert res.converged and res.n_iter == free.n_iter
+    torch.testing.assert_close(res.x, free.x)
+
+
+def test_no_reflected_step_where_its_square_underflows():
+    from piazzi._trf import _reflected_range
+
+    lo, hi = _reflected_range(0.5, 1.0, 0.0, 0.0, 0.0, 1e-170, 0.995)
+    assert lo > hi
+
+
+def test_a_value_only_trial_without_a_finite_system_is_rejected():
+    """value_fun is finite where the system's loss is not: the run moved there and returned a loss of NaN. It now goes
+    on as if value_fun had not been finite either."""
+
+    def value(x):
+        return 0.25 * (x**4).sum()
+
+    def walled(x):
+        return torch.where((x.abs() < 0.9).any(), torch.nan, value(x))
+
+    def system(x):
+        return walled(x), x**3, torch.diag(3 * x**2)
+
+    res = piazzi.trf(system, t(-1.3), value_fun=value, first_trial="value")
+    ordinary = piazzi.trf(system, t(-1.3), value_fun=walled, first_trial="value")
+    assert torch.isfinite(res.fun) and -1.3 < res.x.item() <= -0.9
+    assert torch.equal(res.x, ordinary.x) and (res.message, res.n_iter) == (ordinary.message, ordinary.n_iter)
+
+
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+def test_far_bounds_with_a_large_curvature_in_float32(tr_solver):
+    """The bounds alone are not far enough to overflow the scaled curvature: their product with H is, and its
+    eigendecomposition raised."""
+    gen = torch.Generator().manual_seed(5)
+    A = torch.randn(5, 3, generator=gen)
+    for size in (1.0, 1e18, 1e20):
+        H = size * A.T @ A
+
+        def system(x, H=H):
+            return 0.5 * (x - 1) @ H @ (x - 1), H @ (x - 1), H
+
+        options = {"tr_solver": tr_solver, "solve_dtype": torch.float32, "step_tol": 1e-3}
+        for end in (1e15, 1e18, 1e19):
+            res = piazzi.trf(system, torch.full((3,), 0.5), bounds=(-end, end), **options)
+            assert res.converged, (size, end, res.message)
+            torch.testing.assert_close(res.x, torch.ones(3), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("size", [1e22, 1e28])
+@pytest.mark.parametrize("width", [1.0, 3.0])
+def test_a_near_bound_counts_with_a_large_curvature_in_float32(size, width):
+    """The cut-off for far bounds compared ``distance * H`` with the square root of the largest float, so that a large
+    curvature made the bounds that hold the solution count as infinite, and the trust region collapsed far from it."""
+    H = size * torch.eye(3)
+    end = width * torch.tensor([2.0, 0.5, -1.0])
+
+    def system(x):
+        return 0.5 * (x - end) @ H @ (x - end), H @ (x - end), H
+
+    x0 = width * torch.tensor([0.3, 0.6, 0.4])
+    res = piazzi.trf(system, x0, bounds=(0.0, width), solve_dtype=torch.float32, step_tol=1e-3)
+    assert res.converged, res.message
+    torch.testing.assert_close(res.x, end.clamp(0.0, width), atol=1e-2 * width, rtol=0)
+
+
+def bounded_quadratic(seed):
+    """A quadratic of three variables, its minimiser (in or out of the box ``[-1, 1]``) and a start in the box."""
+    gen = torch.Generator().manual_seed(seed)
+    A = torch.randn(5, 3, generator=gen, dtype=torch.float64)
+    H, end = A.T @ A, 2 * torch.randn(3, generator=gen, dtype=torch.float64)
+    x0 = 1.8 * torch.rand(3, generator=gen, dtype=torch.float64) - 0.9
+    return lambda x: (0.5 * (x - end) @ H @ (x - end), H @ (x - end), H), end, x0
+
+
+@pytest.mark.parametrize("tr_solver", ["exact", "subspace"])
+def test_a_radius_too_large_to_square(tr_solver):
+    """The reflected step squared the radius, which raised an OverflowError; it is the run of a merely large radius."""
+    for seed in range(20):
+        system, _, x0 = bounded_quadratic(seed)
+        runs = [
+            piazzi.trf(system, x0, bounds=(-1.0, 1.0), tr_solver=tr_solver, initial_radius=radius)
+            for radius in (1e10, 1e200, INF)
+        ]
+        for res in runs:
+            assert res.converged, (seed, res.message)
+            torch.testing.assert_close(res.x, runs[0].x, atol=1e-5, rtol=0)
+
+
+def test_far_bounds_in_the_subspace_solver():
+    """The polynomial of the subspace step squared numbers near 1e180, which raised an OverflowError."""
+    for seed in range(20):
+        system, end, x0 = bounded_quadratic(seed)
+        res = piazzi.trf(system, 0.1 * x0, bounds=(-1e120, 1e120), tr_solver="subspace")
+        assert res.converged, (seed, res.message)
+        torch.testing.assert_close(res.x, end, atol=1e-5, rtol=0)
+
+
+def test_no_reflected_step_that_nothing_limits():
+    from piazzi._trf import _reflected_range
+
+    lo, hi = _reflected_range(0.5, INF, 1.0, 0.0, 0.25, 1e200, 0.995)
+    assert lo > hi
+    assert _reflected_range(0.5, 2.0, 1.0, 0.0, 0.25, 1e200, 0.995) == pytest.approx((0.00125, 1.99))

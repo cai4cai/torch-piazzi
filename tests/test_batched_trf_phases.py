@@ -357,3 +357,70 @@ def test_calls_split_by_max_batch_and_a_run_without_free_parameters():
     assert torch.equal(a.x, b.x) and a.message == b.message
     empty = piazzi.least_squares_batched(lambda x: x, torch.zeros(3, 0, dtype=D), method="trf", vectorised=True)
     assert empty.message == ["no free parameters"] * 3
+
+
+def test_a_newton_step_as_long_as_the_radius_in_the_phases():
+    """One such problem in the batch raised, which lost the results of all (see ``tests/test_trf.py``)."""
+    gen = torch.Generator().manual_seed(0)
+    A = torch.randn(1000, 6, 3, generator=gen, dtype=D)
+    H, x0 = A.mT @ A, torch.randn(1000, 3, generator=gen, dtype=D)
+
+    def system(x, H):
+        g = (H @ x[..., None])[..., 0]
+        return 0.5 * (x * g).sum(-1), g, H
+
+    res = piazzi.least_squares_system_batched(system, x0, args=(H,), method="trf", vectorised=True)
+    assert res.converged.all() and res.x.abs().max() < 1e-10
+
+
+def test_the_bounds_of_one_problem_near_the_largest_float():
+    x0, args = exponential_batch(16)
+    end = torch.full_like(x0, 10.0)
+    end[3] = 1.7e308
+    res = both(exponential_system, x0, args=args, bounds=(-end, end))
+    assert res.converged.all()
+
+
+@pytest.mark.parametrize("bounds", [None, (-5.0, 5.0)], ids=["free", "bounded"])
+def test_a_value_only_trial_without_a_finite_system_is_rejected(bounds):
+    """The run goes on as if value_fun had not been finite there either (see ``tests/test_trf.py``)."""
+
+    def value(x):
+        return 0.25 * (x**4).sum(-1)
+
+    def walled(x):
+        return torch.where((x.abs() < 0.9).any(-1), torch.nan, value(x))
+
+    def system(x):
+        return walled(x), x**3, torch.diag_embed(3 * x**2)
+
+    x0 = -torch.linspace(1.0, 3.0, 16, dtype=D)[:, None]
+    res = both(system, x0, value_fun=value, first_trial="value", bounds=bounds)
+    ordinary = both(system, x0, value_fun=walled, first_trial="value", bounds=bounds)
+    assert torch.isfinite(res.fun).all() and (res.x <= -0.9).all()
+    assert torch.equal(res.x, ordinary.x) and res.message == ordinary.message
+
+
+def test_a_radius_too_large_to_square_in_the_phases():
+    """One such problem raised, which lost the results of all (see ``tests/test_trf.py``)."""
+    x0, args = exponential_batch(32)
+    lb, ub = box(x0)
+    start = far(x0).clamp(lb, ub)
+    res = both(exponential_system, start, args=args, bounds=(lb, ub), initial_radius=1e200)
+    assert res.converged.all()
+
+
+def test_far_bounds_with_a_large_curvature_in_the_phases():
+    x0, target = torch.full((16, 2), 0.5), torch.ones(16, 2)
+    H = torch.tensor([[2.0, 1.0], [1.0, 3.0]]).repeat(16, 1, 1)
+    H[3] *= 1e20
+
+    def system(x, target, H):
+        g = (H @ (x - target)[..., None])[..., 0]
+        return 0.5 * ((x - target) * g).sum(-1), g, H
+
+    options = {"args": (target, H), "bounds": (-1e19, 1e19), "solve_dtype": torch.float32, "step_tol": 1e-3}
+    for vectorised in (False, True):
+        res = piazzi.least_squares_system_batched(system, x0, method="trf", vectorised=vectorised, **options)
+        assert res.converged.all(), res.message
+        torch.testing.assert_close(res.x, target, atol=1e-5, rtol=0)
