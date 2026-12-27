@@ -39,6 +39,8 @@ OPTIONS = [
     {"line_search": "hager_zhang"},
     {"line_search": "hager_zhang", "hz_epsilon": 0.0, "max_backtracks": 2},
     {"line_search": "hager_zhang", "max_step": 0.05, "ftol": 1e-10},
+    # In float32, every search that ends at the same time can have failed.
+    {"line_search": "hager_zhang", "hz_epsilon": 0.0, "max_backtracks": 2, "max_step": math.inf},
     {"line_search": "gll"},
     {"line_search": "gll", "gll_memory": 3, "max_backtracks": 3},
     {"line_search": "gll", "gll_memory": 1},

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Fixed with `max_step=math.inf`** (part of #241): a batched `lbfgs` or `bfgs` with the strong Wolfe or Hager-Zhang search raised an `IndexError` when every search that ended at the same time had failed, and `gn` with a linear solver that returned an infinite step tried that step (`line search failed`) instead of the gradient step that follows a failed solve.
+
 - **Fixed in `piazzi.torchmin.minimize`**: a loss in small units (Rosenbrock multiplied by 1e-6, say) was reported as `converged=True` far from the minimiser, because its gradient is below torchmin's default `gtol` everywhere; with pytorch-minimize 0.2.0, which checks `gtol` before the first step, it could be at `x0`. The default now only counts where the gradient is also small relative to the loss; a `gtol` that you give counts as before. A run that starts next to a minimiser where the loss is 0 may need one to be reported as converged, so `newton-cg` and `newton-exact`, which have no `gtol` in torchmin, now accept it for this check.
 
 - **pytorch-minimize 0.2.0** is supported, with 0.1.0 and 0.1.1. With 0.2.0, `result.fun` and `info.fun_start` of the Newton and trust-region methods were `torch.func` wrappers that could not be saved, pickled or deep-copied; they are ordinary tensors again. Its `hess_mode="jacfwd"` no longer lets PyTorch's `torch.jit.script` deprecation warning through.

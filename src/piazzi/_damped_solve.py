@@ -168,7 +168,11 @@ class DampedSolver:
 
     def solve_damped(self, mc, damp, tolerance=None, *, cap_step=True) -> torch.Tensor:
         d = mc._solve(damp, self.linear_solver, report_iterations=self.counts.count_linear, tolerance=tolerance)
-        return d * min(1.0, self.max_step / max(d.abs().max().item(), 1e-12)) if cap_step else d
+        if not cap_step:
+            return d
+        size = d.abs().max().item()
+        # An infinite step is a failed solve, whatever the cap: inf * 0 is NaN, which no solver takes for a direction.
+        return d * (0.0 if size == math.inf else min(1.0, self.max_step / max(size, 1e-12)))
 
     def feasible(self, step: torch.Tensor) -> torch.Tensor:
         """``step`` cut to the box, coordinate by coordinate: the feasible part of a distance estimate."""

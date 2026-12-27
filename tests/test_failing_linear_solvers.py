@@ -6,6 +6,7 @@ carry on from the point it has, as it does for a step that raises the loss.
 """
 
 import importlib.util
+import math
 from itertools import pairwise
 
 import pytest
@@ -78,6 +79,27 @@ def test_levenberg_marquardt_gives_up_on_a_solver_that_always_fails(kind):
     res, f0 = run("lm", failing(kind))
     assert not res.converged and res.message == "too many rejected steps in a row"
     torch.testing.assert_close(res.fun, f0, rtol=1e-12, atol=0)  # it never left the start
+
+
+@pytest.mark.parametrize("max_step", [1.0, math.inf])
+@pytest.mark.parametrize("batched", [False, True])
+def test_gauss_newton_takes_an_infinite_step_for_a_failed_solve(max_step, batched):
+    # Without a cap, inf / inf made the cap's factor NaN and the infinite step was tried: the line search ran to its
+    # end and failed at the start, where a failed solve falls back to the gradient.
+    x0 = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    options = {"method": "gn", "max_step": max_step, "max_iter": 5}
+    if batched:  # the phases solve with torch: H is subnormal, so H^-1 g overflows
+
+        def system(x):
+            H = 1e-320 * torch.eye(2, dtype=x.dtype).expand(len(x), 2, 2)
+            return torch.exp(-x).sum(-1), -torch.exp(-x), H
+
+        res = piazzi.least_squares_system_batched(system, x0.repeat(3, 1), gn_ridge=0.0, **options)
+        assert list(res.message) == ["max_iter reached"] * 3
+    else:
+        res = piazzi.least_squares(lambda x: torch.exp(-x), x0, linear_solver=failing("inf"), **options)
+        assert res.message == "max_iter reached"
+    assert torch.isfinite(res.x).all() and (res.x > x0).all()
 
 
 def rank_deficient_problem():

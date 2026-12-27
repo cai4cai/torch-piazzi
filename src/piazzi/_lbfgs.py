@@ -1515,6 +1515,8 @@ class QuasiNewtonPhases(CurvatureSearches):
         The caller has counted the evaluation (``n_fun_grad``): :meth:`receive_gradients` for an Armijo trial,
         :meth:`piazzi._scalar_phases.CurvatureSearches._evaluated` for every trial of the other searches.
         """
+        if not len(rows):  # every search that ended has failed
+            return
         rows.put(self.fails, 0)
         x, x_new = rows.take(self.x), rows.take(self.x_trial)
         same = (x_new == x).all(-1)

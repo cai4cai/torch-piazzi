@@ -271,11 +271,13 @@ class SystemPhases:
     def _capped(d: torch.Tensor, max_step: float) -> tuple[torch.Tensor, torch.Tensor]:
         """Each step of ``d`` shortened to a max-norm of ``max_step``, and its max-norm before (float64, on the CPU).
 
-        A single run's (``DampedSolver.solve_damped``), whose factor is computed in float64 and then cast.
+        An infinite step becomes NaN, a failed solve. A single run's (``DampedSolver.solve_damped``), whose factor is
+        computed in float64 and then cast.
         """
         step_max = max_lane(d)
         factor = over(max_step, step_max.clamp(min=1e-12))
-        return per_row(torch.where(factor < 1.0, factor, 1.0), d) * d, step_max
+        factor = torch.where(step_max == math.inf, 0.0, torch.where(factor < 1.0, factor, 1.0))
+        return per_row(factor, d) * d, step_max
 
     @staticmethod
     def _dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
