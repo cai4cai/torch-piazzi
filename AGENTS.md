@@ -106,6 +106,7 @@ Maintainers can mention `@claude` in an issue or a PR to have Claude work on it 
 
 - One branch and one PR per change, against `main`, merged once CI is green and review comments are addressed (replied to and resolved). `main` takes no direct commits and no force-pushes (the `protect-main` ruleset enforces both).
 - Merge with a merge commit when the branch's commits are steps worth keeping: they land in `main` as they are, so each one should pass the checks and explain why. Squash and merge when they are noise (fixups, review rounds, work in progress), and edit the squashed message into one that explains the whole change: by default GitHub concatenates every commit message.
+- **Code reviews list everything by default.** Run `/code-review` with `--include-nits --include-pre-existing`, whether or not the request names the flags: a review here reports minor findings (small bugs, gaps in tests, broken rules of this file) and bugs that were there before the change, each labelled with its severity, next to the ones that block the merge. Leave them out only when asked to.
 - A PR branch is its author's until it is merged. Keep it current by rebasing on `main` rather than merging `main` into it, fold fixups into the commits they fix, and push with `git push --force-with-lease`. Ask before rewriting a branch that someone else has pushed to.
 - Commit messages explain why, not only what; a bug fix says what went wrong and how it showed.
 - Keep commits focused; do not mix unrelated refactoring into a fix.
