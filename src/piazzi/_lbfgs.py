@@ -89,6 +89,7 @@ SEARCH_VERDICTS = {
 ZERO_STEP_VERDICTS = {1: "predicted decrease below rounding noise", 2: "step below step_tol"}
 UNMOVED = "step does not change x"
 UNDERFLOW = "squared gradient underflowed"
+STEP_UNDERFLOW = "step length underflowed"
 # The verdicts of an accepted step that end the run as converged, or none (0).
 STEP_VERDICTS = {1: "step below step_tol", 2: "function change below ftol", 3: "step and gradient below tolerance"}
 
@@ -495,6 +496,8 @@ def quasi_newton(
             flag(it == 0 and not bounded),
         )
         t, t_cap = float(length), float(cap)
+        if t == 0:  # lr or max_step over the size of the gradient or of d underflowed: every trial would be x itself
+            return mk_result(it, False, STEP_UNDERFLOW)
         # Armijo only backtracks from t and does not use t_cap; retract_ls clips each trial to the box.
         # The extrapolating searches need the cap: they may not step past max_step or (after the first
         # iteration in L-BFGS-B) past the box along d.
@@ -774,7 +777,9 @@ def lbfgs(
     but that predicted for the normalised step ``lr / ||g||_1``, capped by ``max_step``, exceeds it, the search starts
     at the latter length. The comparison costs no evaluations. If the gradient is non-zero but its squared norm
     rounds to zero at the start, the run ends as ``squared gradient underflowed`` (not converged) before evaluating
-    a trial: rescale the loss or use a wider dtype.
+    a trial: rescale the loss or use a wider dtype. A first trial length that underflows to 0 (an extreme ``lr`` or
+    ``max_step`` for the size of the gradient) ends the run, with or without bounds, as ``step length underflowed``
+    (not converged), also before a trial.
 
     **Armijo backtracking** (``line_search="armijo"``, the default): each iteration
     tries the full step (``lr`` times the L-BFGS direction, scaled by
@@ -1058,7 +1063,8 @@ def bfgs(
 
     The line searches, the evaluation counts, the treatment of non-finite values, the curvature-pair tests
     (pairs with ``s^T y <= 0``, or made of rounding noise, are skipped), the reset to steepest descent after a
-    failed line search (which also discards the matrix), the stopping rules and the messages are those of
+    failed line search (which also discards the matrix), the stopping rules and the messages (such as
+    ``step length underflowed``, for an extreme ``lr`` or ``max_step``) are those of
     :func:`piazzi.lbfgs`, which documents them. There are no bounds. The matrix is kept on the device
     and in the dtype of ``x0`` (in tangent coordinates with a ``manifold``, without vector transport).
 
@@ -1385,6 +1391,13 @@ class QuasiNewtonPhases(CurvatureSearches):
             rounding_noise(rows.take(self.f_val), self.loss_dtype),
             rows.take(self.it) == 0,
         )
+        zero_step = t == 0  # as in a single run: every trial would be x itself
+        if bool(zero_step.any()):
+            underflow = rows.where(zero_step)
+            self.driver.finish(underflow, False, STEP_UNDERFLOW, underflow.take(self.it))
+            rows, g, d, gtd, used, d_max, t, cap = rows.keep(~zero_step, g, d, gtd, used, d_max, t, cap)
+            if not len(rows):
+                return
         x = rows.take(self.x)
         x_trial = self._retract(x, t, d)
         step0_small = t * d_max < self.step_tol
