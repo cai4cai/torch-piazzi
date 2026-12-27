@@ -6,6 +6,7 @@ import importlib
 import io
 import json
 import logging
+import math
 import threading
 import typing
 
@@ -188,6 +189,28 @@ def test_non_finite_trial_is_a_warning(collect):
     assert warnings
     assert warnings[0].name == "piazzi.dogleg" and "non-finite" in warnings[0].getMessage()
     assert warnings[0].event == "non_finite_trial" and isinstance(warnings[0].iteration, int)
+
+
+@pytest.mark.parametrize("bounds", [None, (-5.0, 5.0)], ids=["free", "bounded"])
+@pytest.mark.parametrize("method", ["lm", "dogleg"])
+def test_a_non_finite_system_after_a_value_only_trial_is_a_warning(collect, method, bounds):
+    """One warning for each trial that value_fun accepted and the system, without a value there, rejects."""
+    lost = []
+
+    def system(x):
+        inside = bool(x.abs() < 0.9)
+        lost.append(inside)
+        return torch.tensor(math.nan, dtype=D) if inside else 0.25 * (x**4).sum(), x**3, torch.diag(3 * x**2)
+
+    options = {"tau": 1e-3} if method == "lm" else {"first_trial": "value"}
+    x0 = torch.tensor([-1.0], dtype=D)
+    res = piazzi.least_squares_system(
+        system, x0, method=method, value_fun=lambda x: 0.25 * (x**4).sum(), bounds=bounds, max_iter=20, **options
+    )
+    warnings = [r for r in collect.records if r.levelno == logging.WARNING]
+    assert torch.isfinite(res.fun) and sum(lost) > 0
+    assert [r.event for r in warnings] == ["non_finite_trial"] * sum(lost)
+    assert all(r.name == f"piazzi.{method}" and math.isnan(r.fun) for r in warnings)
 
 
 def test_batched_generator_runs_carry_their_problem(collect):

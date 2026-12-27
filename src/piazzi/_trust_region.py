@@ -73,9 +73,11 @@ class Trial:
             as in Ceres (its ``model_cost_change``); ``pred`` otherwise.
         x_first (Tensor): the trial point before the line search.
         pred_first (float): ``pred`` before the line search.
-        f (Tensor): the loss at ``x`` (that of the system, after an accepted value-only trial).
-        fn (float): the loss of the trial: with bounds, that of the system after an accepted value-only trial.
-        fn_tested (float): the loss that the acceptance test saw first, before that re-evaluation.
+        f (Tensor): the loss at ``x`` (that of the system, where it followed a value-only trial that passed the test).
+        fn (float): the loss of the trial. Where the system followed a value-only trial, it is the system's loss with
+            bounds or if that is not finite (the trial is then rejected), and ``value_fun``'s otherwise.
+        fn_tested (float): the loss that the acceptance test saw first, before the system's; the system's too if that
+            is not finite.
         model (LocalQuadraticModel, optional): the model at ``x``, if known.
         f_val (float): the loss of the current point.
         dtype (torch.dtype): the dtype of the loss, for its rounding noise.
@@ -90,7 +92,8 @@ class Trial:
         clipped (bool): whether a bound cut the trial.
         a (float): the line search's step along the projected path (1 without a search).
         slope (float): the slope of the projected path at ``x``, ``g^T direction`` (0 without bounds).
-        small (bool): whether the step is below ``step_tol`` (max-norm) with no measurable rise of the loss.
+        small (bool): whether the step is below ``step_tol`` (max-norm) with no measurable rise of the loss; never if
+            the system's loss after a value-only trial is not finite.
         rho (float): the gain ratio of ``s``.
         rho_path (float): the gain ratio against ``pred_path``.
     """
@@ -395,18 +398,18 @@ def trust_region(
         if monotone:
             accept = accept and fn <= f_val
         fn_tested = fn
-        if accept and bounded and mc_new is None:
-            f_new, aux_new, mc_new = yield from eval_sys(x_new)
-            fn = f_new.item()
-            # The system computes the loss on another code path than value_fun: within the rounding noise it is the
-            # same decrease, and rejecting it would throw away the evaluation of the system.
-            accept = math.isfinite(fn) and fn <= f_val + noise
         f_next = fn
-        if accept and mc_new is None:  # without bounds
+        if accept and mc_new is None:
             f_new, aux_new, mc_new = yield from eval_sys(x_new)
             f_next = f_new.item()
+            if bounded:
+                # The system computes the loss on another code path than value_fun: within the rounding noise it is the
+                # same decrease, and rejecting it would throw away the evaluation of the system.
+                fn = f_next
+                accept = fn <= f_val + noise
             if not math.isfinite(f_next):
-                # The system has no value where value_fun has one: a non-finite trial from here on.
+                # The system has no value where value_fun has one: a non-finite trial from here on, which is no
+                # evidence of convergence either.
                 run.event(
                     "non_finite_trial",
                     "non-finite trial value, rejected",
@@ -415,8 +418,10 @@ def trust_region(
                     fun=f_next,
                 )
                 accept, small, fn, fn_tested = False, False, f_next, f_next
-                rho = rho_path = float(gain_ratio(num(f_val - fn), num(pred)))
-                trial_point = (x_new, f_new, d)
+                rho = float(gain_ratio(num(f_val - fn), num(pred)))
+                rho_path = float(gain_ratio(num(f_val - fn), num(pred_path))) if projected else rho
+                if torch.equal(x_new, x_first):  # else the first point, with its own loss, is the one to know again
+                    trial_point = (x_new, f_new, d)
         if first_trial == "auto" and rejections == 0:
             # Bet on the full system after a first trial that was accepted, else value-only.
             full_first = accept and a == 1.0
