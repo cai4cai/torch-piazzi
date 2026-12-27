@@ -25,12 +25,19 @@ EVALS_SLACK = 1.25, 5
 LOOSE_EVALS_SLACK = 4.0, 5
 
 
+def raised(entry: dict) -> bool:
+    """Whether a run ended with an exception: the benchmarks score it as unsolved, without any evaluation."""
+    return entry["evals"] == 0
+
+
 def regression(run_key: str, before: dict, after: dict, solved: float, floor: float, loose: bool) -> str | None:
     """The rule that ``after`` breaks against the baseline entry ``before``, or None.
 
     ``solved`` is the number of digits of a solved run and ``floor`` the digits that a run solved in the baseline must
     keep with the strict limits. The loose ones only ask it to stay solved, and never ask for more than the strict ones.
     """
+    if raised(after) and not raised(before):
+        return f"{run_key} now raises: {before} -> {after}"
     if before["lre"] >= solved:
         if after["lre"] < (min(floor, solved) if loose else floor):
             return f"{run_key} lost digits or is no longer solved: {before} -> {after}"
@@ -38,8 +45,6 @@ def regression(run_key: str, before: dict, after: dict, solved: float, floor: fl
         if after["evals"] > factor * before["evals"] + extra:
             return f"{run_key} needs more evaluations: {before} -> {after}"
         return None
-    if "error" in after and "error" not in before:
-        return f"{run_key} now raises: {before} -> {after}"
     # A run that already claimed convergence on a wrong answer (a known plateau) may still do so.
     if after["converged"] and after["lre"] < solved and not before["converged"]:
         return f"{run_key} now reports converged=True on a wrong answer: {before} -> {after}"

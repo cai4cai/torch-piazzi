@@ -56,6 +56,35 @@ def test_the_known_failures_are_runs_of_a_baseline():
     assert known <= set(BASELINE) | set(nist_benchmark.read_baseline())
 
 
+def test_a_known_failure_excuses_nothing_else(monkeypatch):
+    """A crash, or a false convergence where only an unsolved run is known, is a regression of a listed run too."""
+    monkeypatch.setattr(known_failures, "LOOSE", True)
+    claims = min(known_failures.NEWLY_CONVERGED_ON_A_WRONG_ANSWER)
+    unsolved = min(known_failures.NO_LONGER_SOLVED)
+    before = {"lre": 9.0, "converged": True, "evals": 50}
+    lost = {"lre": 2.0, "converged": False, "evals": 60}
+    wrong = {"lre": 2.0, "converged": True, "evals": 60}
+    crash = {"lre": 0.0, "converged": False, "evals": 0}  # as the NIST scoring records an exception
+    cases = [  # the run, its result, the exception that its test raises
+        (claims, lost, known_failures.KnownFailure),
+        (claims, wrong, known_failures.KnownFailure),
+        (claims, crash, AssertionError),
+        (unsolved, lost, known_failures.KnownFailure),
+        (unsolved, wrong, AssertionError),
+        (unsolved, crash, AssertionError),
+        ("not a listed run", lost, AssertionError),
+    ]
+    for run_key, after, expected in cases:
+        failure = baseline_rules.regression(run_key, before, after, 5.0, 8.0, True)
+        with pytest.raises(expected):
+            known_failures.report(run_key, failure, after, 5.0)
+    known_failures.report(unsolved, None, before, 5.0)  # no failure, nothing to report
+    # An assert of piazzi itself raises AssertionError, which the marks of a listed run must not excuse.
+    for run_key in (claims, unsolved):
+        assert [mark.kwargs["raises"] for mark in known_failures.marks(run_key)] == [known_failures.KnownFailure]
+    assert not issubclass(AssertionError, known_failures.KnownFailure)
+
+
 def test_the_loose_limits_still_catch_what_matters():
     """Fewer digits and somewhat more evaluations pass the loose limits only; a real regression breaks both."""
     solved = {"lre": 11.0, "converged": True, "evals": 10}
@@ -100,5 +129,4 @@ def test_no_regression(run_key):
     before = BASELINE[run_key]
     after = bench.run(solver, problem, int(start) - 1)
     loose = baseline_rules.LOOSE and not bench.in_default_run(run_key, before)
-    failure = check(run_key, after, loose)
-    assert failure is None, failure
+    known_failures.report(run_key, check(run_key, after, loose), after, bench.SOLVED)

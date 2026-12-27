@@ -25,6 +25,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
+import baseline_rules
 import torch
 
 import piazzi
@@ -82,7 +83,10 @@ class Benchmark:
         result = self.namespace["solve"](self.namespace["PROBLEMS"][problem], start, solver)
         evals = result["n_system"] + result["n_fun"] + result["n_fun_grad"]
         # Rounded down, so that a run just below the threshold (4.96 digits) is unsolved here, as in the notebook.
-        return {"lre": math.floor(result["lre"] * 10) / 10, "converged": bool(result["converged"]), "evals": evals}
+        entry = {"lre": math.floor(result["lre"] * 10) / 10, "converged": bool(result["converged"]), "evals": evals}
+        if baseline_rules.raised(entry):  # the notebook's message is then the repr of the exception: keep its name
+            entry["error"] = result["message"].partition("(")[0]
+        return entry
 
 
 def key(solver: str, problem: str, start: int) -> str:
