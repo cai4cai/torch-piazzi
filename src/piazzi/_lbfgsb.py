@@ -115,6 +115,10 @@ def bounded_direction(x, g, lb, ub, S, Y):
     ``xbar`` is the subspace minimiser reached from the generalised Cauchy point; ``x + t d`` is feasible for
     ``0 <= t <= 1``. Without memory (``S`` empty) the model is ``theta I`` with ``theta = 1``, so the direction is
     the projected steepest-descent step to the Cauchy point.
+
+    ``xbar`` is projected onto the box: the step that truncates the subspace minimiser at a bound can round to an ulp
+    beyond it. For a coordinate of ``x`` already on that bound, the direction would point out of the box (by 1e-17),
+    and the largest feasible step along it would be 0.
     """
     if S:
         theta = torch.dot(Y[-1], Y[-1]).item() / torch.dot(S[-1], Y[-1]).item()
@@ -122,4 +126,5 @@ def bounded_direction(x, g, lb, ub, S, Y):
     else:
         theta, W, M = 1.0, None, None
     xc, c = _cauchy_point(x, g, lb, ub, theta, W, M)
-    return _subspace_minimisation(x, g, xc, c, theta, W, M, lb, ub) - x
+    xbar = _subspace_minimisation(x, g, xc, c, theta, W, M, lb, ub)
+    return torch.minimum(torch.maximum(xbar, lb), ub) - x
