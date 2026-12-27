@@ -11,9 +11,13 @@ The marks hold where the loose limits do: everywhere but on a contributor's Mac,
 those of ``ON_EVERY_PLATFORM``. They excuse only a failed comparison with the baseline (``AssertionError``), not a
 crash.
 
-Found on Linux x86-64 with PyTorch 2.16.0 (CPU wheel), with its AVX-512 and its AVX2 kernels and on one of GitHub's
-runners: each fails with at least one of them. Remove the entries that a change fixes. A new failure is a regression
-until it is understood: do not add it here only to make the run green.
+Found on Linux x86-64 with PyTorch 2.16.0 (CPU wheel, AVX-512 and AVX2 kernels) and on GitHub's runners, and by two
+searches for the runs that the last bits decide. Each search solved every run 24 times, 12 with each set of kernels: one
+with a few units of rounding added to the start, one with each residual multiplied by a fixed 1 or 1 +- eps. A run found
+by the searches alone is listed only if it failed in both, since each also breaks runs that no platform does (a start
+that lies exactly on a bound, residuals that are exactly symmetric), and not if about half of its solves or more failed
+while no real run ever did: the searches then break it in a way that the platforms do not. Remove the entries that a
+change fixes. A new failure is a regression until it is understood: do not add it here only to make the run green.
 """
 
 from __future__ import annotations
@@ -25,32 +29,52 @@ from baseline_rules import LOOSE
 
 ISSUE = "https://github.com/cai4cai/torch-piazzi/issues/221"
 
-# The runs to look at first: with at least one of the two kernels they report converged=True on a wrong answer (below
-# the digits of a solved run), where the baseline solves the problem or says unconverged.
+# The runs to look at first: they were seen to report converged=True on a wrong answer (below the digits of a solved
+# run), where the baseline solves the problem or says unconverged.
 NEWLY_CONVERGED_ON_A_WRONG_ANSWER = {
+    "bfgs armijo|MGH10|2",
+    "bfgs hz|BoxBOD|1",
     "bfgs hz|Eckerle4|1",
     "bfgs hz|MGH17|1",
+    "bfgs wolfe|MGH10|2",
+    "bfgs|mgh.pb10|3",
+    "dogleg|mgh.pb18|2",
     "hzcg|mgh.pb18|1",
+    "lbfgs armijo|Gauss2|1",
+    "lbfgs armijo|MGH09|1",
     "lbfgs hz|Bennett5|1",
     "lbfgs hz|Eckerle4|1",
+    "lbfgs hz|Gauss1|2",
     "lbfgs hz|Roszman1|2",
+    "lbfgs wolfe|MGH10|2",
     "lbfgs wolfe|MGH17|1",
     "lm|mgh.pb18|3",
     "lm|mgh.pb2|2",
     "torchmin cg|Misra1a|2",
+    "torchmin newton-exact|Thurber|2",
 }
 
-# Solved in the baseline, no longer solved elsewhere, and not reported as converged.
+# Solved in the baseline, sometimes not elsewhere, and not reported as converged when they broke the loose limits.
 NO_LONGER_SOLVED = {
-    "dogleg|mgh.pb18|2",
-    "lbfgs armijo|Gauss2|1",
+    "hzcg|Chwirut2|1",
+    "lbfgs armijo|Gauss1|1",
+    "lbfgs armijo|Gauss1|2",
     "lbfgs armijo|Gauss2|2",
-    "lbfgs hz|Gauss1|2",
+    "lbfgs armijo|Lanczos1|2",
+    "lbfgs armijo|Lanczos3|2",
+    "lbfgs armijo|MGH10|2",
+    "lbfgs hz|Gauss1|1",
+    "lbfgs hz|Gauss2|1",
+    "lbfgs hz|Gauss2|2",
+    "lbfgs hz|Lanczos2|2",
+    "lbfgs wolfe|Gauss1|1",
     "lbfgs wolfe|Lanczos1|1",
     "lbfgs wolfe|Lanczos2|1",
+    "torchmin cg|Chwirut1|2",
     "torchmin cg|Rat42|2",
     "torchmin trust-krylov|Misra1c|1",
     "torchmin trust-ncg|Kirby2|2",
+    "torchmin trust-ncg|Thurber|1",
 }
 
 # These differ from the baseline on macOS too, by more than its strict limits allow.
