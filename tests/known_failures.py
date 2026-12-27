@@ -8,8 +8,9 @@ evaluations that this costs most runs. The runs listed here break them too: they
 as ``XPASS``.
 
 The marks hold where the loose limits do: everywhere but on a contributor's Mac, where these runs must pass, except
-those of ``ON_EVERY_PLATFORM``. They excuse only a failed comparison with the baseline (``AssertionError``), not a
-crash.
+those of ``ON_EVERY_PLATFORM``. They excuse only a failed comparison with the baseline (``KnownFailure``, which
+``report`` raises), and only of the kind that is known: not a run that raises, an ``assert`` of piazzi included, nor a
+run that newly reports ``converged=True`` on a wrong answer unless it is listed for that.
 
 Found on Linux x86-64 with PyTorch 2.16.0 (CPU wheel, AVX-512 and AVX2 kernels) and on GitHub's runners, and by two
 searches for the runs that the last bits decide. Each search solved every run 24 times, 12 with each set of kernels: one
@@ -25,7 +26,7 @@ from __future__ import annotations
 import sys
 
 import pytest
-from baseline_rules import LOOSE
+from baseline_rules import LOOSE, raised
 
 ISSUE = "https://github.com/cai4cai/torch-piazzi/issues/221"
 
@@ -96,10 +97,31 @@ def is_known_failure(run_key: str) -> bool:
     return LOOSE and run_key in NEWLY_CONVERGED_ON_A_WRONG_ANSWER | NO_LONGER_SOLVED
 
 
+class KnownFailure(Exception):
+    """A failed comparison with the baseline that is one of #221: the only exception that the marks excuse."""
+
+
+def excuses(run_key: str, after: dict, solved: float) -> bool:
+    """Whether the failed comparison of this run's result ``after`` is the known failure, not a new one."""
+    if not is_known_failure(run_key) or raised(after):
+        return False
+    claims_a_wrong_answer = after["converged"] and after["lre"] < solved
+    return not claims_a_wrong_answer or run_key in NEWLY_CONVERGED_ON_A_WRONG_ANSWER
+
+
+def report(run_key: str, failure: str | None, after: dict, solved: float) -> None:
+    """Fail the test of a run with the rule that it broke, if any: with ``KnownFailure`` if it is a known one."""
+    if failure is None:
+        return
+    if excuses(run_key, after, solved):
+        raise KnownFailure(failure)
+    raise AssertionError(failure)
+
+
 def marks(run_key: str) -> list[pytest.MarkDecorator]:
     """The marks of a run: none, unless it is known to fail or to hang on this platform."""
     if run_key in HANGS and sys.platform != "darwin":  # it ends on macOS, on GitHub's runner too
         return [pytest.mark.skip(reason=f"may never end on this platform: {ISSUE}")]
     if is_known_failure(run_key):
-        return [pytest.mark.xfail(strict=False, raises=AssertionError, reason=f"known failure: {ISSUE}")]
+        return [pytest.mark.xfail(strict=False, raises=KnownFailure, reason=f"known failure: {ISSUE}")]
     return []

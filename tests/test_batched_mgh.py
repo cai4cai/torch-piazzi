@@ -124,7 +124,7 @@ def test_batched_runs_keep_the_single_problem_baseline(method, problem, vectoris
         failure = check(run_key, after, loose)
         if failure:
             sensitive = run_key in bench.PLATFORM_SENSITIVE | BATCH_SENSITIVE
-            (known if sensitive or known_failures.is_known_failure(run_key) else failures).append(failure)
+            (known if sensitive or known_failures.excuses(run_key, after, bench.SOLVED) else failures).append(failure)
     assert not failures, failures
     if known:  # as in test_mgh_benchmark: a run whose path depends abruptly on rounding, or of #221, is then an xfail
         pytest.xfail(f"the path depends abruptly on rounding, or a known failure (known_failures.py): {known}")
