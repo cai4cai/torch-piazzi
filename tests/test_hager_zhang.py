@@ -285,6 +285,18 @@ def test_a_step_never_ends_at_zero():
         assert not ok or f_t.item() <= f0
 
 
+@pytest.mark.parametrize(("c", "t_max"), [(0.0, math.inf), (1.0, 0.0)])
+def test_a_zero_step_is_not_tried(c, t_max):
+    (x, f, _, _, t, x_first, _, ok), tried, (f0, _) = search(quadratic, c, t_max=t_max)
+    assert tried == [] and not ok and t == 0 and x.item() == 0 and f.item() == f0 and x_first is None
+
+
+def test_shrinking_a_non_finite_trial_does_not_reach_zero():
+    # From the smallest positive floats, shrinking underflows to 0, the start, where the loss is finite.
+    (_, _, _, _, t, _, _, ok), tried, _ = search(lambda t: (math.inf if t > 0 else 1.0, -1.0), 1e-320)
+    assert not ok and t > 0 and min(tried) > 0
+
+
 def test_broken_bracket_falls_back_instead_of_looping():
     # A gradient that disagrees with the values (here: always positive) breaks the bracket
     # invariant; the search must end within its budget, as a failure.

@@ -244,6 +244,22 @@ def test_underflow_in_the_first_slope(method, dtype, scale):
     assert res.n_fun_grad[1] == 1 and res.n_fun[1] == 0
 
 
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
+@pytest.mark.parametrize("option", ["lr", "max_step"])
+def test_a_first_step_that_underflows(method, line_search, option):
+    """An lr or a max_step of 1e-300 over a gradient of 1e30 is a step of 0. The strong Wolfe and Hager-Zhang searches
+    divided by it, and Armijo evaluated x again and reported it as converged. The other problem of the batch goes on."""
+    weights = torch.tensor([1e30, 1.0], dtype=D)
+    x0 = torch.full((2, 2), 3.0, dtype=D)
+    options = {option: 1e-300, "line_search": line_search, "max_iter": 3}
+    res = both(lambda x, w: w * (x - 1).square().sum(-1), x0, method, args=(weights,), options=options)
+    assert res.message[0] == "step length underflowed" and not res.converged[0]
+    assert res.n_iter[0] == 0 and res.n_fun_grad[0] == 1 and res.n_fun[0] == 0
+    assert torch.equal(res.x[0], x0[0])
+    assert res.message[1] != "step length underflowed"
+
+
 def test_a_step_that_does_not_move_x():
     """One ulp from a minimiser, a gradient of rounding size gives a step that leaves x unchanged, and the Armijo test
     accepts it when its bound rounds to the loss. That ends the run: as converged when the decrease predicted (about

@@ -18,8 +18,9 @@ import torch
 from problems import rosen
 
 import piazzi
-from piazzi._bounds import projected_gradient_norm
+from piazzi._bounds import projected_gradient_norm, step_to_bound
 from piazzi._lbfgsb import _cauchy_point, _compact, bounded_direction
+from piazzi.benchmark import get_problem
 
 INF = math.inf
 LINE_SEARCHES = ["armijo", "strong_wolfe", "hager_zhang"]
@@ -155,6 +156,43 @@ def test_direction_is_feasible_descent_and_beats_the_cauchy_point():
     assert (
         model_value(B, g, d) <= model_value(B, g, xc - x) + 1e-12
     )  # the subspace step never loses to the Cauchy point
+
+
+def test_direction_never_points_out_of_a_bound_that_x_is_on():
+    """The Cauchy point moves x[0] off its bound and the subspace step brings it back, which rounded to an ulp outside
+    the box in 16 of these 200 cases: d[0] was about -1e-17, and the largest feasible step along d was 0. Which cases
+    round outwards depends on the platform, so there are many."""
+    gen = torch.Generator().manual_seed(0)
+    x, lb, ub = t(0.0, 0.1, 0.2), t(0.0, -1.0, -1.0), t(1.0, 1.0, 1.0)
+    for _ in range(200):
+        j = 1 + 0.01 * torch.rand(3, 3, generator=gen, dtype=torch.float64)
+        s, y, g = t(-0.8, 0.2, -0.1) * j[0], t(-1.28, 0.342, -0.541) * j[1], t(-0.1, 0.7, -0.8) * j[2]
+        d = bounded_direction(x, g, lb, ub, [s], [y])
+        assert d[0] >= 0, d
+        assert step_to_bound(x, d, lb, ub)[0] >= 1 - 1e-15
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_a_direction_that_rounds_out_of_the_box_does_not_stop_the_search(dtype):
+    """MGH 16 with Gay's bounds and no max_step: a direction that pointed out of the box by an ulp capped the step at
+    0, and the Hager-Zhang search divided by it (ZeroDivisionError). The paper's second start only does so with some
+    versions of PyTorch, but about a quarter of the starts near it do with any (7 to 12 of the 40 here, by the
+    version and the dtype)."""
+    problem = get_problem("mgh.pb16", bounded=True)
+    lb, ub = (b.to(dtype) for b in problem.bounds)
+    for seed in range(40):
+        gen = torch.Generator().manual_seed(seed)
+        x0 = (problem.starts[1] * (1 + (seed > 0) * 0.01 * torch.rand(4, generator=gen, dtype=torch.float64))).to(dtype)
+        res = piazzi.lbfgs(
+            lambda x: 0.5 * problem.fun(x.double()).square().sum().to(dtype),
+            x0,
+            bounds=(lb, ub),
+            line_search="hager_zhang",
+            max_step=INF,
+            max_iter=100,
+        )
+        assert ((res.x >= lb) & (res.x <= ub)).all()
+        assert res.fun.item() < 44431, (seed, res.message)
 
 
 def test_projected_gradient_norm():

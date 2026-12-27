@@ -79,6 +79,8 @@ the prediction for `-lr * g / ||g||_1`, capped by `max_step`. If that decrease e
 the noise, the line search starts there. Comparing the predictions costs no objective evaluations.
 If the gradient is non-zero but its squared norm rounds to zero at the start, the run stops with
 `converged=False` and `squared gradient underflowed`. Rescale the loss or use a wider dtype.
+A first trial length that underflows to 0, because `lr` or `max_step` is extremely small for the size of the gradient,
+stops the run with `converged=False` and `step length underflowed`, without evaluating a trial.
 
 {func}`~piazzi.lbfgs` and {func}`~piazzi.bfgs` offer five line searches through `line_search`:
 

@@ -805,7 +805,7 @@ def hager_zhang_lengths(
     alphas, values, slopes = [0.0], [f_val], [gtd]
 
     def evaluate(t: float) -> Generator[tuple, Any, int]:
-        if len(alphas) - 1 > max_ls:
+        if len(alphas) - 1 > max_ls or not t > 0:  # a step that underflowed to 0 is the start, evaluated already
             raise _SearchEnded
         f_value, slope = yield HZ_TRIAL, t
         alphas.append(t)
@@ -1008,7 +1008,8 @@ def hager_zhang_steps(
     not, the search ends like a spent budget: it returns its best acceptable point, or fails.
 
     Difference from the Julia code: the budget is a number of evaluations (``max_ls`` after the
-    first), enforced exactly. When the budget is spent, or no finite point is found, the best
+    first), enforced exactly, and a step that underflows to 0 is never tried: it ends the search like a
+    spent budget. When the budget is spent, or no finite point is found, the best
     evaluated point whose loss is at most ``f + epsilon |f|`` and which satisfies Armijo (or the
     Wolfe conditions) is returned, else ``search_ok=False``. A non-finite value or slope shrinks
     the step (first trial) or bisects towards the last good step (expansion).
