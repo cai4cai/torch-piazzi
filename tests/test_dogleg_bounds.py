@@ -177,3 +177,27 @@ def test_stops_at_the_first_bound_after_a_trial_that_a_bound_cut():
     res = piazzi.least_squares(problem.fun, x0, method="dogleg", bounds=problem.bounds, max_iter=1000)
     assert res.converged, res.message
     assert problem.log_relative_error(res.fun.item()) >= 5.0
+
+
+@pytest.mark.parametrize("region", ["ellipsoid", "box"])
+def test_a_trial_without_a_finite_system_is_no_evidence_of_convergence(region):
+    """value_fun falls by less than its rounding noise at the first trial, where the system has no value: the run ended
+    there as converged. It goes on as if value_fun had no value there either."""
+
+    def value(x):
+        return 1 + 0.5 * (x * x).sum()
+
+    def walled(x):
+        return torch.where((x.abs() < 3e-8).any(), torch.nan, value(x))
+
+    def system(x):
+        return walled(x), x, torch.eye(1, dtype=x.dtype)
+
+    x0 = torch.tensor([4e-8], dtype=torch.float64)
+    res, ordinary = (
+        piazzi.dogleg(system, x0, value_fun=f, first_trial="value", bounds=(-1.0, 1.0), region=region, step_tol=1e-6)
+        for f in (value, walled)
+    )
+    assert res.n_system > ordinary.n_system  # the system evaluated at trials that value_fun accepted
+    assert res.n_iter > 1 and res.n_iter == ordinary.n_iter
+    assert torch.equal(res.x, ordinary.x) and res.message == ordinary.message
