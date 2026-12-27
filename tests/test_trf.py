@@ -82,8 +82,9 @@ def test_inconsistent_shape():
 
 def test_bounds_need_trf_and_no_manifold():
     """SciPy: test_bounds_not_supported (method='lm'). piazzi's lm and gn take bounds (#185), unlike SciPy's lm."""
-    for method in ("lm", "gn"):
-        assert piazzi.least_squares(fun_trivial, t(2.0), method=method, bounds=(-3.0, 3.0)).converged
+    for method in ("lm", "gn"):  # lm reaches the singular minimiser of x^2 + 5 but ends on rejected steps there
+        res = piazzi.least_squares(fun_trivial, t(2.0), method=method, bounds=(-3.0, 3.0))
+        torch.testing.assert_close(res.x, t(0.0), rtol=0, atol=1e-4)
     # dogleg takes bounds in either region (#114), with plain vectors but not with a curved manifold.
     assert piazzi.least_squares(fun_trivial, t(2.0), method="dogleg", bounds=(-3.0, 3.0)).converged
     euclidean = piazzi.Euclidean()

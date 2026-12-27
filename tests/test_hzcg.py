@@ -75,7 +75,8 @@ def test_rosenbrock(dtype, line_search):
     assert result.converged, result.message
     torch.testing.assert_close(result.x, torch.ones(2, dtype=dtype), atol=1e-4, rtol=0)
     gradient = torch.autograd.functional.jacobian(rosen, result.x)
-    assert gradient.abs().max() <= 1e-5
+    # The Hessian's entries are about 1e3: in float32, one ulp of x changes the gradient by up to 1e-4.
+    assert gradient.abs().max() <= (1e-4 if dtype == torch.float32 else 1e-5)
 
 
 @pytest.mark.parametrize("line_search", SEARCHES)

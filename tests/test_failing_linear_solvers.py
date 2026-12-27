@@ -127,8 +127,13 @@ def test_a_rank_deficient_jacobian_with_the_dogleg():
     assert torch.isfinite(res.x).all() and res.converged and res.fun < 1e-12
 
 
-@pytest.mark.parametrize(("name", "start"), [("mgh.pb33", 2), ("mgh.pb34", 2), ("mgh.pb13", 1), ("mgh.pb22", 1)])
-def test_lm_returns_a_checked_point_on_numerically_singular_problems(name, start):
+# J is singular at the minimiser of MGH 13 and 22: the steps shrink by a constant factor, and at a loss of 1e-22 the
+# damping keeps them above 1e-14.
+@pytest.mark.parametrize(
+    ("name", "start", "step_tol"),
+    [("mgh.pb33", 2, 1e-14), ("mgh.pb34", 2, 1e-14), ("mgh.pb13", 1, 1e-10), ("mgh.pb22", 1, 1e-10)],
+)
+def test_lm_returns_a_checked_point_on_numerically_singular_problems(name, start, step_tol):
     problem = get_problem(name, dtype=torch.float64)
     x0 = problem.starts[start]
     assert problem.fun is not None
@@ -140,7 +145,7 @@ def test_lm_returns_a_checked_point_on_numerically_singular_problems(name, start
         calls += 1
         return residual(x)
 
-    result = piazzi.least_squares(fun, x0, method="lm", max_iter=2000, step_tol=1e-14)
+    result = piazzi.least_squares(fun, x0, method="lm", max_iter=2000, step_tol=step_tol)
     assert torch.isfinite(result.x).all() and torch.isfinite(result.fun)
     torch.testing.assert_close(result.fun, 0.5 * residual(result.x).square().sum())
     assert result.fun <= 0.5 * residual(x0).square().sum()

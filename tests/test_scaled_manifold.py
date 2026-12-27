@@ -499,8 +499,12 @@ def test_x_scale_with_bounds_takes_the_steps_of_the_rescaled_problem(solver, dty
     s = torch.tensor([4.0, 0.25], dtype=dtype)
     x0 = torch.tensor([-1.2, 0.4], dtype=dtype)
     lb, ub = (b.to(dtype) for b in ROSEN_BOUNDS)
-    scaled = bounded_run(solver, rosenbrock_residuals, x0, (lb, ub), x_scale=s)
-    rescaled = bounded_run(solver, lambda y: rosenbrock_residuals(s * y), x0 / s, (lb / s, ub / s))
+    # Gauss-Newton's default cap follows x / x_scale, so it is the same in both runs. The stall rule of L-BFGS (gtol
+    # left at 0) weighs the gradient against max(abs(x), 1), which is not the same in y: in float32 it could end one
+    # run an iteration before the other, on the same path, so L-BFGS stops on a gradient tolerance here.
+    options = {"gtol": 1e-2 if dtype == torch.float32 else 1e-6} if solver.startswith("lbfgs") else {}
+    scaled = bounded_run(solver, rosenbrock_residuals, x0, (lb, ub), x_scale=s, **options)
+    rescaled = bounded_run(solver, lambda y: rosenbrock_residuals(s * y), x0 / s, (lb / s, ub / s), **options)
     assert scaled.converged, scaled.message
     assert torch.equal(scaled.x, s * rescaled.x)
     counts = ("n_iter", "n_fun_grad", "n_fun", "n_system")

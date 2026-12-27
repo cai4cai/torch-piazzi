@@ -338,7 +338,8 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
         super().__init__(
             driver, x, solve_device=solve_device, solve_dtype=solve_dtype, settings=settings, min_gain=0.0, **kwargs
         )
-        self.max_step, self.tau = settings["max_step"], settings["tau"]
+        self.max_step = math.inf if settings["max_step"] is None else settings["max_step"]
+        self.tau = settings["tau"]
         self.marquardt = settings["damping"] == "marquardt"
         self.solve_max = torch.finfo(solve_dtype).max
         self.ridge_cap = self.solve_max / 8.0

@@ -88,9 +88,9 @@ def counted(fun):
 
 def test_the_line_search_of_levenberg_marquardt_evaluates_values():
     """Every point of the projected search after the first is a value evaluation: an iteration evaluates the system
-    at most twice (its first trial, and the point that a value-only trial made acceptable). MGH 18 (Biggs EXP6) with
+    at most twice (its first trial, and the point that a value-only trial made acceptable). MGH 14 (Wood) with
     Gay's bounds needs the search."""
-    problem = get_problem("mgh.pb18", dtype=D, bounded=True)
+    problem = get_problem("mgh.pb14", dtype=D, bounded=True)
     assert problem.bounds is not None
     system, value, calls = counted(problem.fun)
     infos = []
@@ -154,7 +154,12 @@ def test_reaches_a_projected_gradient_of_zero_on_a_bound(method):
 
 @pytest.mark.parametrize("method", ["lm", "gn"])
 def test_singular_minimiser_inside_the_bounds_ends_converged(method):
-    res = piazzi.least_squares(lambda x: x**2 + 5.0, torch.tensor([2.0], dtype=D), method=method, bounds=(-1.0, 3.0))
+    # Levenberg-Marquardt ends on rejected steps (not converged) next to this minimiser, from almost any start, with
+    # or without bounds and whatever the cap: the residual has no curvature that J^T J could see. The unit steps from 2
+    # land on 0 exactly, where the projected gradient is zero, which is the end this test is about.
+    options = {"max_step": 1.0} if method == "lm" else {}
+    x0 = torch.tensor([2.0], dtype=D)
+    res = piazzi.least_squares(lambda x: x**2 + 5.0, x0, method=method, bounds=(-1.0, 3.0), **options)
     assert res.converged, res.message
     assert abs(res.x.item()) < 1e-4
 

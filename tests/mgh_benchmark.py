@@ -61,10 +61,11 @@ PLATFORM_SENSITIVE = {
     # them the accepted and rejected steps from iteration 16, differ between PyTorch versions: 78 to 116 evaluations for
     # a 1e-12 change of x0, on 2.15 and 2.16 alike. macOS: 81; PyTorch 2.16 on Linux: 111.
     "trf|mgh.pb18|1",
-    # The helical valley with bounds from x0 = (-1, 0, 0): on Linux the step capped at max_step lands on x1 = 0 exactly,
-    # where the benchmark's theta is its constant limit, so the gradient in x1 is 0 and, with x3 on its bound, the
-    # projected gradient is too: "projected gradient is zero" at 0 digits (as unbounded lm|mgh.pb7|1 on macOS). macOS
-    # misses the axis by rounding and solves it, 9 digits. Found by PR 186's CI, reproduced in an x86-64 container.
+    # The helical valley with bounds from x0 = (-1, 0, 0): with the max_step of 1 that was the default until #241,
+    # on Linux the capped step lands on x1 = 0 exactly, where the benchmark's theta is its constant limit, so the
+    # gradient in x1 is 0 and, with x3 on its bound, the projected gradient is too: "projected gradient is zero" at 0
+    # digits (as unbounded lm|mgh.pb7|1 on macOS). macOS misses the axis by rounding and solves it, 9 digits.
+    # Found by PR 186's CI, reproduced in an x86-64 container.
     "lm|mgh.pb7:bounded|1",
 }
 

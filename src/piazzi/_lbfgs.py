@@ -353,7 +353,7 @@ def quasi_newton(
     gll_memory: int = 10,
     zh_eta: float = 0.85,
     max_backtracks: int = 10,
-    max_step: float = 1.0,
+    max_step: float = math.inf,
     step_tol: float = 0.0,
     ftol: float = 0.0,
     gtol: float = 0.0,
@@ -719,7 +719,7 @@ def lbfgs(
     gll_memory: int = 10,
     zh_eta: float = 0.85,
     max_backtracks: int = 10,
-    max_step: float = 1.0,
+    max_step: float = math.inf,
     step_tol: float = 0.0,
     ftol: float = 0.0,
     gtol: float = 0.0,
@@ -784,7 +784,7 @@ def lbfgs(
     **Armijo backtracking** (``line_search="armijo"``, the default): each iteration
     tries the full step (``lr`` times the L-BFGS direction, scaled by
     ``min(1, 1 / ||g||_1)`` while there is no curvature history, at the start or after a
-    reset), capped so that no coordinate moves more than ``max_step``. If the
+    reset), shortened so that no coordinate moves more than ``max_step``, if one is given. If the
     sufficient-decrease condition (Armijo, parameter ``c1``) fails, the step is shrunk by
     quadratic interpolation up to ``max_backtracks`` times. Each trial point is evaluated
     with its autograd graph kept, and the backward pass runs only once a point is accepted:
@@ -930,7 +930,7 @@ def lbfgs(
             strong Wolfe, evaluations for Hager-Zhang), so a search makes at most ``max_backtracks + 1`` evaluations.
             Default: ``10``
         max_step (float, optional): largest change of any coordinate in one step (in the
-            units of ``x``, or of the tangent vector). Default: ``1.0``
+            units of ``x``, or of the tangent vector). Default: ``math.inf``, no cap
         step_tol (float, optional): stop, as converged, once an accepted step from the
             L-BFGS memory has a max-norm below this, in the units of ``x`` (or of the tangent vector): it
             is your own criterion, and an absolute one, so it depends on those units (a minimiser with entries
@@ -1040,7 +1040,7 @@ def bfgs(
     gll_memory: int = 10,
     zh_eta: float = 0.85,
     max_backtracks: int = 10,
-    max_step: float = 1.0,
+    max_step: float = math.inf,
     step_tol: float = 0.0,
     ftol: float = 0.0,
     gtol: float = 0.0,
@@ -1100,7 +1100,7 @@ def bfgs(
         max_backtracks (int, optional): maximum number of trial points in one line search after the
             first one. Default: ``10``
         max_step (float, optional): largest change of any coordinate in one step (in the units of ``x``,
-            or of the tangent vector). Default: ``1.0``
+            or of the tangent vector). Default: ``math.inf``, no cap
         step_tol (float, optional): stop, as converged, once an accepted step from the matrix has a
             max-norm below this, in the units of ``x`` (with the conditions of :func:`piazzi.lbfgs`; your own
             criterion). Default: ``0.0``, which is off

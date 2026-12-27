@@ -41,7 +41,8 @@ def trivial_system(x, **kwargs):
 @pytest.mark.parametrize("loss", LOSSES, ids=loss_id)
 def test_options(loss):
     res = piazzi.least_squares(fun_trivial, torch.tensor([2.0], dtype=torch.float64), loss=loss, step_tol=1e-12)
-    assert abs(res.x.item()) < 1e-8, res.message
+    # The loss is 12.5 + 5 x^2: below 2e-8 the second term is less than an ulp of the first.
+    assert abs(res.x.item()) < 1e-7, res.message
 
 
 def test_bad_loss_and_f_scale():

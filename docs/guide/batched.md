@@ -41,7 +41,7 @@ def fun(x, target):  # one loss per row
 
 
 res = piazzi.minimize_batched(fun, torch.zeros(3, 2, dtype=torch.float64), "lbfgs", args=(targets,))
-res.x, res.converged, res.n_fun_grad  # 9, 8 and 8 evaluations: each problem's own
+res.x, res.converged, res.n_fun_grad  # 13, 11 and 13 evaluations: each problem's own
 ```
 
 - **The gradients of a call come from one backward on the sum of its losses.** Because the rows are independent, that gives each row its own gradient. On a manifold, they are taken through one batched `plus` of tangent steps from the points (see {class}`~piazzi.Manifold`). Through {func}`piazzi.minimize` on the same batched function called on one row (`lambda x: fun(x[None], *rows)[0]`), a Euclidean problem takes the same path as in a batch run by the generators (`vectorised=False`, or fewer than 16 problems), bit for bit, since the reductions are those of the batched function either way. On a manifold, the batched `plus` can round differently from a single point's, depending on the PyTorch version, so a row can end a few ulps from its single run.

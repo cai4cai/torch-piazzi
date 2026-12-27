@@ -29,7 +29,7 @@ from ._line_search import (
     check_nonmonotone,
 )
 from ._linear_solvers import LinearSolver, resolve_linear_solver
-from ._manifolds import Manifold
+from ._manifolds import Manifold, point_size
 from ._progress import progress_handler
 from ._requests import Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
@@ -53,6 +53,16 @@ __all__ = ["GaussNewtonPhases", "gauss_newton", "levenberg_marquardt"]
 # How many times the measured rounding the last trial of a failed search may have risen for the step to count as
 # below it: the measure is the smaller of two rises, and rounding varies about it (up to 2.3 times in a failing fit).
 MEASURED_RISE = 4.0
+
+
+def step_cap(max_step: float | None, manifold: Manifold | None, x: torch.Tensor, *, batch: bool = False) -> Any:
+    """The largest change of a coordinate in one step of Gauss-Newton from ``x``: ``max_step``, if it is given.
+
+    By default ``max(1, size)``, with the ``size`` of the largest entry of ``x`` (:func:`piazzi._manifolds.point_size`):
+    the line search only shortens a step, and has no trust region or damping to keep the model's step from an
+    ill-conditioned point to a plateau far away. A tensor of shape ``(B,)`` with ``batch`` (one point per row).
+    """
+    return point_size(manifold, x, batch=batch).clamp(min=1.0) if max_step is None else max_step
 
 
 def armijo_bound(f_val: Any, reference: Any, t: Any, gtd: Any, c1: float) -> Any:
@@ -165,7 +175,7 @@ def gauss_newton(
     bounds: tuple | torch.Tensor | None = None,
     value_fun: Callable | None = None,
     max_iter: int = 100,
-    max_step: float = 1.0,
+    max_step: float | None = None,
     step_tol: float = 1e-5,
     ftol: float = 0.0,
     gtol: float = 0.0,
@@ -192,16 +202,16 @@ def gauss_newton(
 
     Minimises a loss given its gradient ``g`` and a curvature model ``H`` (usually
     ``J^T W J``) at each point. Only the ``(n, n)`` system is moved to ``solve_device`` and
-    solved in ``solve_dtype``: float64 on the CPU by default, which avoids float32 trouble
-    and is cheap when ``n`` is small. Steps are capped so that no coordinate moves more
-    than ``max_step``. The run is monotone: a step is accepted only if the loss is finite and
-    does not rise. In practice that holds up to rounding errors: a step below ``step_tol`` may
-    raise the loss by at most its rounding noise, ``8 * eps * |loss|`` in the loss's dtype, where
-    the two points cannot be told apart, and with bounds the system's loss at an accepted
-    value-only trial may lie as much above the previous one (another code path). The point
-    returned need not be the lowest evaluated, then, by up to that much (#99): ``recorded_best_x``
-    and ``recorded_best_fun`` of the result record the lowest loss evaluated, a rejected trial's
-    included. The exception is a
+    solved in ``solve_dtype``: float64 on the CPU by default, which avoids float32 trouble and is cheap when ``n``
+    is small. ``max_step`` caps the change of a coordinate in one step. By default Levenberg-Marquardt has no cap
+    (its damping shortens a step that fails), and Gauss-Newton, which has only a line search, moves no coordinate by
+    more than ``max(1, largest abs(x))`` from the point ``x``. The run is monotone: a step is accepted only if the
+    loss is finite and does not rise. In practice that holds up to rounding errors: a step below ``step_tol`` may
+    raise the loss by at most its rounding noise, ``8 * eps * |loss|`` in the loss's dtype, where the two points
+    cannot be told apart, and with bounds the system's loss at an accepted value-only trial may lie as much above
+    the previous one (another code path). The point returned need not be the lowest evaluated, then, by up to that
+    much (#99): ``recorded_best_x`` and ``recorded_best_fun`` of the result record the lowest loss evaluated, a
+    rejected trial's included. The exception is a
     non-monotone line search of Gauss-Newton (``line_search="gll"`` or ``"zh_average"``, below),
     which may accept a larger rise.
 
@@ -367,7 +377,10 @@ def gauss_newton(
         max_iter (int, optional): maximum number of iterations, accepted or rejected.
             Default: ``100``
         max_step (float, optional): largest change of any coordinate in one step (in the
-            units of ``x``, or of the tangent vector). Default: ``1.0``
+            units of ``x``, or of the tangent vector); ``math.inf`` for no cap. ``None`` is no cap for
+            ``method="lm"``, and for ``method="gn"`` the larger of 1 and the largest entry of the current ``x`` in
+            magnitude (of ``x / x_scale`` with an ``x_scale`` on plain vectors, of the stored point with a manifold,
+            such as the matrix of a pose), so that the cap grows with the size of the variables. Default: ``None``
         step_tol (float, optional): stop, as converged, once an accepted step's max-norm is
             below this. The step must estimate the distance to the minimiser: the full
             Gauss-Newton step before any backtracking, and for Levenberg-Marquardt, when the
@@ -527,7 +540,7 @@ def gauss_newton(
         damping=damping,
         remember_curvature=method == "lm",
         manifold=manifold,
-        max_step=max_step,
+        max_step=math.inf if max_step is None else max_step,  # Gauss-Newton sets its default at each point
         step_tol=step_tol,
         xtol=xtol,
         gn_ridge=gn_ridge,
@@ -604,6 +617,7 @@ def gauss_newton(
                 # bound with the gradient pointing out of the box, are pinned (with x_scale, in the scaled coordinates).
                 box_state = Box(x, limits, gc, manifold, solve_device, solve_dtype)
                 g_max, free = box_state.g_max, box_state.free
+            solves.max_step = float(step_cap(max_step, manifold, x))
             solves.linearise(mc, box_state, free, g_max)  # the pinned model, and an inexact solve's tolerance
             if (message := gradient_verdict(g_max, gtol, bounded)) is not None:
                 return result(it, True, message)
@@ -625,7 +639,7 @@ def gauss_newton(
                 iteration=it,
             )
             gp = solves.pinned.g  # with bounds, zero along the pinned coordinates
-            d = -gp * min(1.0, max_step / gp.abs().max().item())
+            d = -gp * min(1.0, solves.max_step / gp.abs().max().item())
             gtd = torch.dot(gc, d).item()
         t = 1.0
         dx = transfer(d, x.device, x.dtype)
@@ -834,15 +848,20 @@ class GaussNewtonPhases(SystemPhases):
         if self.tracker is not None:
             self.tracker.begin(rows, rows.take(self.point.x), rows.take(self.point.f_val))
 
-    def _newton_step(self, g: torch.Tensor, H: torch.Tensor, ridge: float) -> tuple[torch.Tensor, torch.Tensor]:
-        """The Gauss-Newton step of relative ridge ``ridge``, and where it is one: solved, and a descent direction."""
+    def _newton_step(
+        self, g: torch.Tensor, H: torch.Tensor, ridge: float, cap: float | torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The Gauss-Newton step of relative ridge ``ridge``, capped at ``cap``.
+
+        And where it is one: solved, and a descent direction.
+        """
         diag = H.diagonal(dim1=-2, dim2=-1)
         if self.marquardt:
             damp = ridge * marquardt_diagonal(diag)[1]
         else:
             damp = per_row(ridge * lane(diag.mean(-1)), g).expand_as(g)
         d, info = torch.linalg.solve_ex(H + torch.diag_embed(damp), -g)
-        d = self._capped(d, self.max_step)[0]
+        d = self._capped(d, cap)[0]
         return d, (info == 0).cpu() & (self._dot(g, d) < 0)
 
     def _step(self, rows):
@@ -851,9 +870,10 @@ class GaussNewtonPhases(SystemPhases):
         if not len(rows):
             return
         s, g, x = self.search, rows.take(self.point.g), rows.take(self.point.x)
-        d, newton = self._newton_step(g, rows.take(self.point.H), self.gn_ridge)
+        cap = step_cap(self.max_step, self.manifold, x, batch=True)
+        d, newton = self._newton_step(g, rows.take(self.point.H), self.gn_ridge, cap)
         if not bool(newton.all()):
-            d = torch.where(newton.to(d.device)[:, None], d, self._capped(-g, self.max_step)[0])
+            d = torch.where(newton.to(d.device)[:, None], d, self._capped(-g, cap)[0])
         dx = transfer(d, x.device, x.dtype)
         x_new = self._retract(x, dx)
         for kept, value in (
@@ -962,7 +982,8 @@ class GaussNewtonPhases(SystemPhases):
         small, fallback_short = newton & short, ~newton & short
         if not self.is_distance and bool(small.any()):  # a damped step: the lightly ridged one is judged instead
             check = rows.where(small)
-            d, solved = self._newton_step(check.take(self.point.g), check.take(self.point.H), self.check_ridge)
+            cap = step_cap(self.max_step, self.manifold, check.take(self.point.x), batch=True)
+            d, solved = self._newton_step(check.take(self.point.g), check.take(self.point.H), self.check_ridge, cap)
             small[small.clone()] = solved & self._short(check, d)
         ftol_hit = newton & function_change_small(self.ftol, rows.take(self.point.f_val), fn) & ~small
         it = self._move(rows, fn, reply)

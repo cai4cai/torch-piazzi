@@ -73,7 +73,8 @@ def test_hzcg(device, dtype, line_search):
         tensor([-1.2, 1.0], device, dtype),
         line_search=line_search,
         max_iter=500,
-        gtol=1e-5 if dtype == torch.float32 else 1e-9,
+        # The Hessian's entries are about 1e3 here: in float32, x next to (1, 1) resolves the gradient to about 1e-4.
+        gtol=1e-4 if dtype == torch.float32 else 1e-9,
     )
     assert result.converged, result.message
     assert_result(result, device, dtype, torch.ones(2))

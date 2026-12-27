@@ -95,7 +95,8 @@ def test_negative_tolerances_are_rejected(solver, name):
 def test_float32_ftol():
     t = torch.linspace(0, 4, 40)
     y = 2.5 * torch.exp(-1.3 * t) + 0.05 * torch.sin(7 * t)  # a non-zero residual at the minimum
-    res = piazzi.least_squares(lambda th: th[0] * torch.exp(-th[1] * t) - y, torch.tensor([1.0, 0.5]), ftol=1e-3)
+    # From (1, 0.5) the last step that changes the loss changes it by more than ftol, and the next is below rounding.
+    res = piazzi.least_squares(lambda th: th[0] * torch.exp(-th[1] * t) - y, torch.tensor([1.0, 2.0]), ftol=1e-3)
     assert res.converged and res.message == "function change below ftol"
     assert res.x.dtype == torch.float32
 

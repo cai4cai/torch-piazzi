@@ -64,7 +64,7 @@ from typing import cast
 import torch
 
 from ._arguments import check_choice
-from ._tensors import transfer
+from ._tensors import max_lane, transfer
 
 __all__ = [
     "SE3",
@@ -839,6 +839,21 @@ def coordinate_scale(manifold: Manifold, x: torch.Tensor, like: torch.Tensor) ->
         scale = manifold.scale_for(x, probe)
     scale = scale.expand(n) if scale.ndim == 0 else scale.reshape(n)
     return transfer(scale, like.device, like.dtype).clone()
+
+
+def point_size(manifold: Manifold | None, x: torch.Tensor, *, batch: bool = False) -> torch.Tensor:
+    """The largest entry of ``x`` in magnitude, on the CPU in float64: the size that Gauss-Newton's step cap follows.
+
+    With an ``x_scale`` on plain vectors, of ``x / x_scale``, the coordinates that the steps are in. On any other
+    manifold, of the stored point: its tangent coordinates are those of a step and give the point no size. ``x`` is one
+    point, or with ``batch`` one per row (``(B, N)``).
+    """
+    flat = x if batch else x.reshape(-1)
+    if isinstance(manifold, Scaled) and rescales_vectors(manifold):
+        flat = flat / manifold.scale_for(x, flat)
+    elif isinstance(manifold, JacobianScaled) and rescales_vectors(manifold):
+        flat = flat / manifold._scale_at(x, flat, moving=False)
+    return max_lane(flat)
 
 
 def vector_scale(x_scale: XScale, like: torch.Tensor) -> torch.Tensor:

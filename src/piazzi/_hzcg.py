@@ -112,7 +112,7 @@ def hzcg(
     c2: float = 0.9,
     hz_epsilon: float = 1e-6,
     max_backtracks: int = 20,
-    max_step: float = 1.0,
+    max_step: float = math.inf,
     ftol: float = 0.0,
     gtol: float | None = None,
     xtol: float = 0.0,
@@ -182,7 +182,7 @@ def hzcg(
             Default: ``100``
         lr (float, optional): positive finite initial line-search length, scaled
             by ``min(1, 1 / norm(g, 1))`` at the start or a restart. Later searches
-            start at twice the last accepted length, capped by ``max_step``.
+            start at twice the last accepted length, capped by ``max_step`` if one is given.
             Default: ``1.0``
         eta (float, optional): positive finite parameter of the original
             Hager-Zhang lower safeguard on ``beta``. Default: ``0.01``
@@ -199,7 +199,7 @@ def hzcg(
             in each search. Default: ``20``
         max_step (float, optional): positive maximum change of a coordinate in
             one trial, in the units of ``x`` or scaled tangent coordinates;
-            ``inf`` removes the cap. Default: ``1.0``
+            ``inf`` is no cap. Default: ``math.inf``
         ftol (float, optional): stop without certifying convergence after an
             uncapped accepted step changes the loss by at most
             ``ftol * max(abs(f_old), abs(f_new))``. Default: ``0.0`` (off)
