@@ -11,6 +11,9 @@ Each (solver, problem, start) run is compared with ``tests/nist_baseline.json``:
 - it must not need many more evaluations (25 % and a few more): evaluations are what piazzi saves;
 - a run that did not solve the problem must not newly claim ``converged=True``.
 
+Away from macOS, where the baseline was made, and on GitHub's runners, the limits are looser: a solved run must
+stay solved and may use four times the evaluations (see ``baseline_rules.py``).
+
 Improvements pass. After a confirmed improvement, regenerate the baseline (``uv run python scripts/nist_baseline.py``)
 to keep it: see AGENTS.md.
 The problems, the scoring and the solver settings come from the tagged cells of
@@ -19,6 +22,7 @@ The problems, the scoring and the solver settings come from the tagged cells of
 
 from __future__ import annotations
 
+import baseline_rules
 import known_failures
 import pytest
 import torch
@@ -27,8 +31,6 @@ from nist_benchmark import Benchmark, key, read_baseline
 pytestmark = pytest.mark.slow
 
 BASELINE = read_baseline()
-DIGITS_SLACK = 1.0  # digits a solved run may lose, for platform differences in rounding
-EVALS_SLACK = 1.25, 5  # a solved run may use this factor of its baseline evaluations, plus this many
 
 # Runs whose digits dropped on purpose: dogleg now stops at a stationary model instead of taking extra steps
 # (fewer evaluations, 137 instead of 139 and 14 instead of 28, at the price of digits). The baseline keeps the
@@ -88,16 +90,6 @@ def test_no_regression(bench, run_key):
             pytest.skip("pytorch-minimize is not installed")
     before = BASELINE[run_key]
     after = bench.run(solver, problem, int(start) - 1)
-    solved = bench.solved
-    if before["lre"] >= solved:
-        # No separate "still solved" test: a run just above the threshold may lose a digit on another platform.
-        floor = KNOWN_DIGIT_LOSSES.get(run_key, before["lre"] - DIGITS_SLACK)
-        assert after["lre"] >= floor, f"{run_key} lost digits or is no longer solved: {before} -> {after}"
-        factor, extra = EVALS_SLACK
-        assert after["evals"] <= factor * before["evals"] + extra, (
-            f"{run_key} needs more evaluations: {before} -> {after}"
-        )
-    else:
-        known_plateau = before["converged"]  # it already claimed convergence on a wrong answer
-        new_claim = after["converged"] and after["lre"] < solved and not known_plateau
-        assert not new_claim, f"{run_key} now reports converged=True on a wrong answer: {before} -> {after}"
+    floor = KNOWN_DIGIT_LOSSES.get(run_key, before["lre"] - baseline_rules.DIGITS_SLACK)
+    failure = baseline_rules.regression(run_key, before, after, bench.solved, floor, baseline_rules.LOOSE)
+    assert failure is None, failure

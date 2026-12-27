@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import warnings
 
+import baseline_rules
 import known_failures
 import mgh_benchmark as bench
 import pytest
 import torch
-from test_mgh_benchmark import BASELINE, DIGITS_SLACK, EVALS_SLACK
+from test_mgh_benchmark import BASELINE, check
 
 import piazzi
 
@@ -79,20 +80,6 @@ def cases():
                 yield pytest.param(method, problem, True, id=f"{method}+phases|{problem}", marks=marks)
 
 
-def check(run_key: str, after: dict) -> str | None:
-    """The rule of test_mgh_benchmark that ``after`` breaks against the baseline, or None."""
-    before = BASELINE[run_key]
-    if before["lre"] >= bench.SOLVED:
-        if after["lre"] < min(before["lre"] - DIGITS_SLACK, bench.MARGIN):
-            return f"{run_key} lost digits or is no longer solved: {before} -> {after}"
-        factor, extra = EVALS_SLACK
-        if after["evals"] > factor * before["evals"] + extra:
-            return f"{run_key} needs more evaluations: {before} -> {after}"
-    elif after["converged"] and after["lre"] < bench.SOLVED and not before["converged"]:
-        return f"{run_key} now reports converged=True on a wrong answer: {before} -> {after}"
-    return None
-
-
 @pytest.mark.parametrize(("method", "problem", "vectorised"), list(cases()))
 def test_batched_runs_keep_the_single_problem_baseline(method, problem, vectorised):
     pb, starts = bench.problem_and_starts(problem)
@@ -128,12 +115,13 @@ def test_batched_runs_keep_the_single_problem_baseline(method, problem, vectoris
         except torch.linalg.LinAlgError:  # a singular solve that the single runs record as an error
             assert any("error" in BASELINE[bench.key(method, problem, s)] for s in bench.STARTS)
             return
+    loose = baseline_rules.LOOSE and f"{method}|{problem}" not in DEFAULT_BATCHES
     failures, known = [], []
     for s in bench.STARTS:
         run_key = bench.key(method, problem, s)
         row = res.row(s)
         after = bench.score(pb, row.fun.item(), row.converged, row.n_fun_grad + row.n_fun + row.n_system)
-        failure = check(run_key, after)
+        failure = check(run_key, after, loose)
         if failure:
             sensitive = run_key in bench.PLATFORM_SENSITIVE | BATCH_SENSITIVE
             (known if sensitive or known_failures.is_known_failure(run_key) else failures).append(failure)
