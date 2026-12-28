@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Fixed in `piazzi.torchmin.minimize`**: a loss in small units (Rosenbrock multiplied by 1e-6, say) was reported as `converged=True` far from the minimiser, because its gradient is below torchmin's default `gtol` everywhere; with pytorch-minimize 0.2.0, which checks `gtol` before the first step, it could be at `x0`. The default now only counts where the gradient is also small relative to the loss; a `gtol` that you give counts as before. A run that starts next to a minimiser where the loss is 0 may need one to be reported as converged, so `newton-cg` and `newton-exact`, which have no `gtol` in torchmin, now accept it for this check.
+
+- **pytorch-minimize 0.2.0** is supported, with 0.1.0 and 0.1.1. With 0.2.0, `result.fun` and `info.fun_start` of the Newton and trust-region methods were `torch.func` wrappers that could not be saved, pickled or deep-copied; they are ordinary tensors again. Its `hess_mode="jacfwd"` no longer lets PyTorch's `torch.jit.script` deprecation warning through.
+
 - **Fixed in `lbfgs` with bounds**: the Hager-Zhang search could raise `ZeroDivisionError`, as on MGH 16 with Gay's bounds and `max_step=math.inf` (found in #241). The L-BFGS-B direction could round to an ulp outside the box at a coordinate already on its bound, so that the largest step inside the box was 0. The point that the direction leads to is now projected onto the box.
 
 - **Fixed in `lbfgs` and `bfgs`**, single and batched runs: a first step length that underflowed to 0 (an extreme `lr` or `max_step`, such as `1e-300` with a gradient of 1e30) raised `ZeroDivisionError` in the strong Wolfe or Hager-Zhang search, or was reported as `converged=True` at the start by Armijo. The run now ends with `converged=False` and `step length underflowed`, without evaluating the start again. The Hager-Zhang search never tries a step of 0.

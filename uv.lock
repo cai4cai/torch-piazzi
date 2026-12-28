@@ -3098,7 +3098,7 @@ wheels = [
 
 [[package]]
 name = "pytorch-minimize"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -3107,9 +3107,9 @@ dependencies = [
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "torch" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/dd/80/cc2ecebca52d111ae19f34e2b615693cd62a5de13d5e85e86a41cea4b04c/pytorch_minimize-0.1.0.tar.gz", hash = "sha256:8586c2050c7a0ec0d34178c1bd40206a4f9402f63ff6628f42481d6d5f2200c2", size = 53586, upload-time = "2026-01-23T21:46:21.813Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/36/ff/6560ad553dcb3abcef6fd9ba4a26fa1bf7920a0e0dce6d7e4409c5279d29/pytorch_minimize-0.2.0.tar.gz", hash = "sha256:24684be575ca4bbd7dbd68b80b8a9bcb4c1446ecefd46ee21435cd2abea125f1", size = 62819, upload-time = "2026-12-27T18:09:18.906Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/47/e4/7a4589d15a59782c0e9656a96bb6a55f6f50ed432371d89801bf8b6dcc90/pytorch_minimize-0.1.0-py3-none-any.whl", hash = "sha256:806e2d16177bf630d1c1cfb3fd7b09a26b3a78aad3bb7405595fb9b8e34ce7be", size = 69254, upload-time = "2026-01-23T21:46:19.099Z" },
+    { url = "https://files.pythonhosted.org/packages/08/08/6e8ab14d8e765e5c4f95d3bcd8ad0214663bedde2ddd1320756a530f64f1/pytorch_minimize-0.2.0-py3-none-any.whl", hash = "sha256:1e49facdc0485024f07578345c9a0791187616c4a338fa7fdbbda6da2ef946c3", size = 69940, upload-time = "2026-12-27T18:09:17.801Z" },
 ]
 
 [[package]]

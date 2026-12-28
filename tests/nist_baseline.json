@@ -1146,7 +1146,7 @@
   "torchmin trust-exact|DanWood|2": {"lre": 7.9, "converged": true, "evals": 5},
   "torchmin trust-exact|ENSO|1": {"lre": 6.9, "converged": true, "evals": 9},
   "torchmin trust-exact|ENSO|2": {"lre": 5.5, "converged": true, "evals": 5},
-  "torchmin trust-exact|Eckerle4|1": {"lre": -0.1, "converged": true, "evals": 7},
+  "torchmin trust-exact|Eckerle4|1": {"lre": -0.1, "converged": false, "evals": 7},
   "torchmin trust-exact|Eckerle4|2": {"lre": 4.9, "converged": true, "evals": 5},
   "torchmin trust-exact|Gauss1|1": {"lre": 10.5, "converged": true, "evals": 7},
   "torchmin trust-exact|Gauss1|2": {"lre": 10.5, "converged": true, "evals": 7},
