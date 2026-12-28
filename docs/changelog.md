@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Changed in `lbfgs` and `bfgs`**, single and batched runs (for #221): a run that your `step_tol`, `xtol` or `ftol` ends after an accepted step reports `converged=True` only if the gradient is small there too. It reported it wherever the step was short or changed the loss little, as on NIST's MGH09, in a flat valley at three times the minimum. The run still ends at the same point after the same evaluations, now with `converged=False` and a message that ends in `, but the gradient is not small`. If you use a loose tolerance to stop early, look at `message` rather than at `converged`.
+
 - **Fixed in `piazzi.torchmin.minimize`**: a loss in small units (Rosenbrock multiplied by 1e-6, say) was reported as `converged=True` far from the minimiser, because its gradient is below torchmin's default `gtol` everywhere; with pytorch-minimize 0.2.0, which checks `gtol` before the first step, it could be at `x0`. The default now only counts where the gradient is also small relative to the loss; a `gtol` that you give counts as before. A run that starts next to a minimiser where the loss is 0 may need one to be reported as converged, so `newton-cg` and `newton-exact`, which have no `gtol` in torchmin, now accept it for this check.
 
 - **pytorch-minimize 0.2.0** is supported, with 0.1.0 and 0.1.1. With 0.2.0, `result.fun` and `info.fun_start` of the Newton and trust-region methods were `torch.func` wrappers that could not be saved, pickled or deep-copied; they are ordinary tensors again. Its `hess_mode="jacfwd"` no longer lets PyTorch's `torch.jit.script` deprecation warning through.
