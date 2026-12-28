@@ -15,7 +15,7 @@ from .._charts import chart_for
 from .._logging import logged_backend
 from .._manifolds import Manifold, XScale
 from .._results import Callback, IterationInfo, OptimizeResult
-from .._tensors import check_x0, detach_tree, split_aux
+from .._tensors import check_x0, detach_tree, quiet_jvp_warnings, split_aux
 
 __all__ = ["METHODS", "minimize"]
 
@@ -37,13 +37,31 @@ _GRAD_RTOL = 1e-3
 def quiet_torchmin_warnings():
     """Silence a deprecation warning that torchmin's exact trust-region solver raises on every call.
 
-    ``torch.triangular_solve`` is deprecated in torch >= 1.11; torchmin 0.1.0 still uses it in
-    ``trustregion/exact.py``. Remove this filter once a torchmin release uses
-    ``torch.linalg.solve_triangular`` (upstream: https://github.com/rfeinman/pytorch-minimize).
+    ``torch.triangular_solve`` is deprecated in torch >= 1.11; torchmin 0.1.0 uses it in
+    ``trustregion/exact.py``. Remove this filter once piazzi requires torchmin 0.1.1, which no longer
+    does (upstream: https://github.com/rfeinman/pytorch-minimize).
     """
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", r"torch\.triangular_solve is deprecated", UserWarning, r"torchmin")
         yield
+
+
+def _gradient_verdict(gmax: float, first: float, x: torch.Tensor, loss: float, gtol: float | None, default: float):
+    """Whether a final gradient of max-norm ``gmax`` is that of a minimiser, and what it was compared with.
+
+    Small means at most ``_GRAD_RTOL`` times ``first``, the max-norm at ``x0``, or at most the user's ``gtol``. The
+    ``default`` tolerance of torchmin is absolute, in the units of the loss: it holds everywhere if the loss is
+    multiplied by a small enough number. Without a ``gtol`` it only counts where the gradient is as small for the size
+    of the loss and of ``x`` (``gmax * max(1, |x|) <= default * |loss|``), which that number does not change.
+    """
+    if gmax <= _GRAD_RTOL * first:
+        return True, ""
+    if gtol is not None:
+        return gmax <= gtol, f"above {max(gtol, _GRAD_RTOL * first):.2e}"
+    size = max(1.0, x.abs().max().item()) if x.numel() else 1.0
+    if gmax <= default and gmax * size <= default * abs(loss):
+        return True, ""
+    return False, f"above {_GRAD_RTOL:g} of its value at x0 ({first:.2e}) and not small for the loss"
 
 
 @logged_backend("torchmin")
@@ -66,7 +84,8 @@ def minimize(
     ``method`` and the keys of ``options`` are torchmin's. Everything stays in PyTorch: ``fun``
     and torchmin's solver run on the device and in the dtype of ``x0``. Gradients, Hessians and
     Hessian-vector products come from autograd, so the Newton-type and trust-region methods
-    need an objective that is twice differentiable.
+    need an objective that is twice differentiable, and with torchmin 0.2.0 one that
+    :mod:`torch.func` can transform.
 
     Args:
         fun (Callable): ``fun(x) -> loss``, or ``(loss, aux)`` with ``has_aux=True``, where
@@ -100,7 +119,9 @@ def minimize(
             iteration and an integer ``k`` every ``k``-th one. Default: ``False``
         options (dict, optional): torchmin's method-specific options (``max_iter``, ``gtol``,
             ``xtol``, ``history_size``, ``line_search``, ...). ``callback`` and ``return_all``
-            are not accepted; torchmin's own ``disp`` is. Default: ``None``
+            are not accepted; torchmin's own ``disp`` is. ``newton-cg`` and ``newton-exact`` have no
+            ``gtol`` in torchmin: there it does not stop the run, and only sets the gradient that
+            ``converged`` accepts. Default: ``None``
 
     Returns:
         OptimizeResult: ``x`` with the shape, dtype and device of ``x0``, ``fun`` the value and
@@ -108,16 +129,21 @@ def minimize(
         evaluation of ``fun`` in torchmin is a value-and-gradient one (its line searches
         included), so ``n_fun_grad`` counts the calls to ``fun``, ``n_fun`` is ``0`` and
         ``n_system`` is ``0``: the Hessian and Hessian-vector products of the Newton-type
-        and trust-region methods are autograd backward passes through the graph kept from
-        the evaluation, not evaluations of ``fun``, and are not counted. The trust-region
+        and trust-region methods are autograd passes through the evaluation, not
+        evaluations of ``fun``, and are not counted. The trust-region
         methods compute the gradient and the Hessian at every trial point, rejected ones
         included. ``converged`` is torchmin's ``success`` with two more checks: the final value is
-        finite, and the max-norm of the gradient there is at most ``options["gtol"]`` (torchmin's
-        default for the method if absent: ``1e-4`` for the trust-region methods, ``1e-5``
-        otherwise) or ``1e-3`` times the max-norm of the gradient at ``x0``,
-        whichever is larger. This matters for ``bfgs``, ``l-bfgs``,
-        ``newton-cg`` and ``newton-exact``, which also report success when a step or a decrease falls below
-        ``xtol``; such a stall at a large gradient is not converged, and ``message`` says so.
+        finite, and the max-norm of the gradient there is small: at most ``1e-3`` times the max-norm
+        at ``x0``, or at most ``options["gtol"]`` if you give one. Without ``gtol``, a gradient below
+        torchmin's default for the method (``1e-4`` for the trust-region methods, ``1e-5``
+        otherwise) also counts, but only if it is as small relative to the loss:
+        ``max(abs(g)) * max(1, max(abs(x)))`` at most that default times ``abs(fun)``. torchmin's
+        default is an absolute number, below which the gradient of a loss in small units is
+        everywhere: torchmin then stops far from the minimiser (0.2.0 can stop at ``x0``) and reports success. A run
+        that starts next to a minimiser where the loss is 0 can therefore be reported as not
+        converged: give a ``gtol`` in the units of your loss. The check also matters for ``bfgs``,
+        ``l-bfgs``, ``newton-cg`` and ``newton-exact``, which report success when a step or a decrease
+        falls below ``xtol``; such a stall at a large gradient is not converged. ``message`` says so in both cases.
         ``message`` is otherwise torchmin's, and ``raw`` is torchmin's own result. Those methods
         stop on ``xtol`` before moving to the last trial point, so ``x`` is then the previous
         iterate, and the last ``info.x`` the callback saw can differ from it. If the final
@@ -144,6 +170,9 @@ def minimize(
     for key in ("callback", "return_all"):
         if key in options:
             raise ValueError(f"options[{key!r}] is not supported: pass callback= to piazzi.torchmin.minimize")
+    gtol = options.get("gtol")
+    if method in ("newton-cg", "newton-exact"):  # torchmin's have no gtol: it is for the check of the gradient below
+        options.pop("gtol", None)
     chart = chart_for(x0, manifold, x_scale)  # torchmin has neither x_scale nor manifolds of its own
     if chart is not None:
         fun, x0, callback = chart.wrap_fun(fun), chart.x0, chart.wrap_callback(callback)
@@ -169,9 +198,12 @@ def minimize(
         return loss
 
     def lookup(xflat):
+        # torchmin 0.2.0 calls fun inside torch.func transforms, whose wrapper tensors have no storage (they cannot be
+        # saved or copied with deepcopy). The transforms have ended here, where a clone is an ordinary tensor. The
+        # tensors of aux are cloned where they are handed out.
         for xh, loss, aux in reversed(history):
             if torch.equal(xh, xflat):
-                return loss, aux
+                return loss.clone(), aux
         return None
 
     state: dict[str, Any] = {"it": 0, "x": like.clone(), "stopped": None}
@@ -203,7 +235,7 @@ def minimize(
             state["stopped"] = (state["x"], found)
         return stop
 
-    with quiet_torchmin_warnings():
+    with quiet_torchmin_warnings(), quiet_jvp_warnings():  # forward mode: hess_mode="jacfwd" of torchmin 0.2.0
         res = torchmin.minimize(
             wrapped,
             like.clone().reshape(shape),  # torchmin keeps views of what it is given
@@ -230,10 +262,9 @@ def minimize(
     grad = getattr(res, "grad", None)
     if converged and grad is not None and first_grad:
         gmax = grad.abs().max().item()
-        limit = max(options.get("gtol", _GTOL[method]), _GRAD_RTOL * first_grad[0])
-        if not gmax <= limit:
-            converged = False
-            message += f" (but the gradient max-norm is {gmax:.2e}, above {limit:.2e}: not a minimiser)"
+        converged, why = _gradient_verdict(gmax, first_grad[0], xflat, loss.item(), gtol, _GTOL[method])
+        if not converged:
+            message += f" (but the gradient max-norm is {gmax:.2e}, {why}: not a minimiser)"
     result = OptimizeResult(
         x=xflat.reshape(shape),
         fun=loss,

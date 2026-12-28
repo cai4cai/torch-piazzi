@@ -18,9 +18,9 @@ from .._tensors import jit_script_disabled
 
 try:
     with warnings.catch_warnings(), jit_script_disabled("pytorch-minimize"):
-        # torchmin decorates a class with torch.jit.script when it is imported. That warns that it is deprecated
-        # and, on Python 3.14+, that it "is not supported in Python 3.14+". Remove this filter once a torchmin
-        # release no longer does (upstream: https://github.com/rfeinman/pytorch-minimize, torchmin/function.py).
+        # torchmin 0.1.0 decorates a class with torch.jit.script when it is imported. That warns that it is deprecated
+        # and, on Python 3.14+, that it "is not supported in Python 3.14+". Remove this filter once piazzi requires
+        # torchmin 0.1.1, which no longer does (upstream: https://github.com/rfeinman/pytorch-minimize).
         warnings.filterwarnings(
             "ignore",
             r"`torch\.jit\.script` is (deprecated|not supported in Python 3\.14\+)",

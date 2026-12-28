@@ -1,9 +1,11 @@
 """Tests of ``piazzi.torchmin``: pytorch-minimize behind piazzi's calling convention."""
 
+import copy
 import itertools
 import subprocess
 import sys
 from collections import namedtuple
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -19,7 +21,7 @@ except ImportError:  # pytorch-minimize is optional
 
 needs_torchmin = pytest.mark.skipif(pzt is None, reason="pytorch-minimize is not installed")
 
-# trust-krylov is left out of the problem tests: torchmin 0.1.0 raises "reducible T matrix
+# trust-krylov is left out of the problem tests: torchmin raises "reducible T matrix
 # encountered" when its Lanczos process exhausts the space (see test_trust_krylov_upstream_failure).
 METHODS = ["bfgs", "l-bfgs", "cg", "newton-cg", "newton-exact", "dogleg", "trust-ncg", "trust-exact"]
 # BFGS and L-BFGS also stop on |f change| <= xtol (1e-8 by default), which can be before the gradient is small.
@@ -236,7 +238,7 @@ def test_entropy_matches_native_value():
 
 @needs_torchmin
 def test_trust_krylov_upstream_failure():
-    """torchmin 0.1.0's trust-krylov raises when its Lanczos process breaks down; piazzi does not hide it."""
+    """torchmin's trust-krylov raises when its Lanczos process breaks down; piazzi does not hide it."""
     with pytest.raises(RuntimeError, match="reducible"):
         pzt.minimize(rosen, torch.tensor([-1.2, 1.0], dtype=torch.float64), "trust-krylov")
 
@@ -251,12 +253,85 @@ def test_xtol_stall_at_a_large_gradient_is_not_converged(method):
 
 
 @needs_torchmin
-def test_converged_scale_invariant():
-    scale = 1e-9
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("scale", [1e-5, 1e-7, 1e-9])
+def test_converged_scale_invariant(scale, method):
+    """In small units the gradient is below torchmin's absolute gtol everywhere: it stops far from the minimiser (0.2.0
+    can stop at x0) and reports success, which piazzi passed on."""
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
+    res = pzt.minimize(lambda x: scale * rosen(x), x0, method)
+    if (res.x - 1).abs().max() > 0.1:
+        assert not res.converged
+        assert not res.raw.success or "not a minimiser" in res.message
+
+
+@needs_torchmin
+@pytest.mark.parametrize("method", ["bfgs", "cg", "trust-exact"])
+def test_a_small_gradient_at_the_start_converges(method):
+    """At a minimiser from the start, the gradient cannot fall to a fraction of its first value: torchmin's default
+    counts where the gradient is small for the loss, in any units, a gtol of the user's always, and so does a zero."""
+
+    def fun(x, scale=1.0, offset=1.0):
+        return scale * (0.5 * (x - 3).square().sum() + offset)
+
+    near = torch.full((2,), 3 + 1e-6, dtype=torch.float64)
+    for scale in (1.0, 1e-3):
+        res = pzt.minimize(lambda x, scale=scale: fun(x, scale), near, method)
+        assert res.converged == res.raw.success, res.message  # BFGS of 0.1.x fails there: too small a descent
+    res = pzt.minimize(lambda x: fun(x, offset=0.0), near, method, options={"gtol": 1e-5})
+    assert res.converged == res.raw.success, res.message
+    res = pzt.minimize(lambda x: fun(x, offset=0.0), torch.full_like(near, 3.0), method, options={"gtol": 1e-5})
+    assert res.converged == res.raw.success
+
+
+@needs_torchmin
+@pytest.mark.parametrize("method", ["newton-cg", "newton-exact"])
+def test_the_newton_methods_accept_gtol(method):
+    """torchmin's Newton methods have no gtol (they raised TypeError), but piazzi's check of the gradient needs one for
+    a run that starts next to a minimiser where the loss is 0. It does not stop the run, and options is not changed."""
+
+    def fun(x):
+        return (x - 1).pow(4).sum()
+
+    near = torch.full((2,), 1 + 1e-5, dtype=torch.float64)
+    res = pzt.minimize(fun, near, method)
+    assert res.raw.success and not res.converged and "not a minimiser" in res.message
+    options = {"gtol": 1e-10}
+    given = pzt.minimize(fun, near, method, options=options)
+    assert given.converged, given.message
+    assert options == {"gtol": 1e-10}
+    assert given.n_iter == res.n_iter and torch.equal(given.x, res.x)
+    assert not pzt.minimize(fun, near, method, options={"gtol": 1e-30}).converged
+
+
+@needs_torchmin
+@pytest.mark.parametrize("method", METHODS)
+def test_the_results_are_ordinary_tensors(method):
+    """torchmin 0.2.0 evaluates the objective inside torch.func transforms: result.fun and info.fun_start were
+    their wrappers, which have no storage and cannot be copied or saved."""
+    infos = []
     res = pzt.minimize(
-        lambda x: scale * rosen(x), torch.tensor([-1.2, 1.0], dtype=torch.float64), "bfgs", options={"xtol": 0.5}
+        lambda x: (rosen(x), {"r": 2 * x}),
+        torch.tensor([-1.2, 1.0], dtype=torch.float64),
+        method,
+        has_aux=True,
+        callback=infos.append,
     )
-    assert not res.converged
+    for result in (res, infos[0], infos[-1]):
+        for t in (result.x, result.fun, result.aux["r"]):
+            assert torch.equal(copy.deepcopy(t), t) and t.data_ptr() != 0
+    assert torch.equal(copy.deepcopy(infos[-1].fun_start), infos[-1].fun_start)
+
+
+@needs_torchmin
+@pytest.mark.parametrize("method", ["newton-exact", "trust-exact"])
+def test_forward_mode_hessians(method):
+    if tuple(map(int, version("pytorch-minimize").split(".")[:2])) < (0, 2):
+        pytest.skip("hess_mode is new in pytorch-minimize 0.2.0")
+    x0 = torch.tensor([-1.2, 1.0], dtype=torch.float64)
+    res = pzt.minimize(rosen, x0, method, options={"hess_mode": "jacfwd"})
+    assert res.converged and torch.allclose(res.x, torch.ones_like(x0), atol=1e-4)
+    assert res.n_fun_grad == res.raw.nfev
 
 
 @needs_torchmin
