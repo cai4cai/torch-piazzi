@@ -268,14 +268,18 @@ class SystemPhases:
         return points + d_x if self.manifold is None else self.manifold.plus(points, d_x).reshape(points.shape)
 
     @staticmethod
-    def _capped(d: torch.Tensor, max_step: float | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _capped(
+        d: torch.Tensor, max_step: float | torch.Tensor, units: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Each step of ``d`` shortened to a max-norm of ``max_step``, and its max-norm before (float64, on the CPU).
 
-        ``max_step`` is one number, or one per row (float64, on the CPU). An infinite step becomes NaN, a failed solve.
+        ``max_step`` is one number, or one per row (float64, on the CPU), and the norms are those of ``d``, or of
+        ``d * units`` with the ``units`` that ``max_step`` is in, a factor per coordinate. An infinite step
+        becomes NaN, a failed solve.
 
         A single run's (``DampedSolver.solve_damped``), whose factor is computed in float64 and then cast.
         """
-        step_max = max_lane(d)
+        step_max = max_lane(d if units is None else d * units)
         size = step_max.clamp(min=1e-12)
         factor = max_step / size if isinstance(max_step, torch.Tensor) else over(max_step, size)
         factor = torch.where(step_max == math.inf, 0.0, torch.where(factor < 1.0, factor, 1.0))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import threading
 import warnings
 
@@ -112,6 +113,16 @@ def per_row(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     for a vector ``(n,)`` becomes ``(1,)``.
     """
     return transfer(values, like.device, like.dtype)[..., None]
+
+
+def loss_at(x: torch.Tensor, loss: torch.Tensor) -> torch.Tensor:
+    """``loss``, or ``inf`` for a finite one where its flat point ``x`` is not finite: one point, or one per row.
+
+    A step that overflows the dtype of ``x`` puts a trial at infinity, where an objective that saturates still has a
+    finite loss, possibly a lower one: every acceptance test refuses a loss of ``inf``.
+    """
+    keep = torch.isfinite(x).all(-1).to(loss.device) | ~torch.isfinite(loss)  # a NaN stays one
+    return torch.where(keep, loss, torch.full_like(loss, math.inf))
 
 
 def dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

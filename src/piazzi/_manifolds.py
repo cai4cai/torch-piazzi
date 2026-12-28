@@ -844,16 +844,28 @@ def coordinate_scale(manifold: Manifold, x: torch.Tensor, like: torch.Tensor) ->
 def point_size(manifold: Manifold | None, x: torch.Tensor, *, batch: bool = False) -> torch.Tensor:
     """The largest entry of ``x`` in magnitude, on the CPU in float64: the size that Gauss-Newton's step cap follows.
 
-    With an ``x_scale`` on plain vectors, of ``x / x_scale``, the coordinates that the steps are in. On any other
-    manifold, of the stored point: its tangent coordinates are those of a step and give the point no size. ``x`` is one
-    point, or with ``batch`` one per row (``(B, N)``).
+    With the numbers of an ``x_scale`` on plain vectors, of ``x / x_scale``, the coordinates that the steps are in.
+    Otherwise, of the stored point: the tangent coordinates of a manifold are those of a step and give the point no
+    size, and ``x_scale="jac"`` measures the coordinates in the units of the residuals. ``x`` is one point, or with
+    ``batch`` one per row (``(B, N)``).
     """
     flat = x if batch else x.reshape(-1)
     if isinstance(manifold, Scaled) and rescales_vectors(manifold):
         flat = flat / manifold.scale_for(x, flat)
-    elif isinstance(manifold, JacobianScaled) and rescales_vectors(manifold):
-        flat = flat / manifold._scale_at(x, flat, moving=False)
     return max_lane(flat)
+
+
+def step_units(manifold: Manifold | None, x: torch.Tensor, step: torch.Tensor) -> torch.Tensor | None:
+    """What a unit of each coordinate of ``step`` is, in the units that :func:`point_size` measures ``x`` in.
+
+    The scale of the tangent coordinates for ``x_scale="jac"``, and for the numbers of an ``x_scale`` on a manifold;
+    None where the step is in those units already. Shaped to multiply ``step``, a tangent vector (or one per row).
+    """
+    if isinstance(manifold, JacobianScaled):
+        return manifold._scale_at(x, step, moving=False)
+    if isinstance(manifold, Scaled) and not rescales_vectors(manifold):
+        return manifold.scale_for(x, step)
+    return None
 
 
 def vector_scale(x_scale: XScale, like: torch.Tensor) -> torch.Tensor:

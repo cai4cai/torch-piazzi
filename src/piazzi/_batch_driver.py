@@ -35,6 +35,7 @@ from ._batch import _slice_tree
 from ._logging import BATCHED, current_row, resumed
 from ._requests import GRADIENT, SYSTEM, TRIAL, VALUE, Requests
 from ._results import OptimizeResult
+from ._tensors import loss_at
 
 __all__ = ["Answer", "BatchDriver", "Deferred", "PhaseProgram", "Reply", "Rows", "ScalarReply", "rows_of"]
 
@@ -382,6 +383,7 @@ class BatchDriver:
             chunk = members[start : start + step]
             x = everything[start : start + len(chunk)].reshape(len(chunk), *self._shape).to(self._device)
             replies, deferred = self._answer(kind, x, rows_of(self._args, chunk))
+            replies.loss = loss_at(everything[start : start + len(chunk)], replies.loss)
             n_mine = max(0, min(len(chunk), len(mine) - start))
             ours, wants = None, None
             if n_mine:

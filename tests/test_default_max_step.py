@@ -153,15 +153,109 @@ def test_each_problem_of_a_batch_has_its_own_cap(x_scale):
     assert len(set(res.n_iter.tolist())) > 1
 
 
-def test_the_cap_keeps_gauss_newton_off_a_far_plateau():
+def plateau(x):
     # A well with its bottom at 3, and a plateau beyond 50 that is lower than the start at -1. The slope at the start
     # is 1e-3, so the Gauss-Newton step is 745 long: it lands on the plateau, and any line search accepts that.
-    def fun(x):
-        return 1.0 - torch.exp(-0.5 * (x - 3.0) ** 2) - 0.01 * torch.sigmoid(x - 50.0)
+    return 1.0 - torch.exp(-0.5 * (x - 3.0) ** 2) - 0.01 * torch.sigmoid(x - 50.0)
 
+
+@pytest.mark.parametrize("x_scale", [None, "jac"])
+def test_the_cap_keeps_gauss_newton_off_a_far_plateau(x_scale):
     x0 = torch.tensor([-1.0], dtype=D)
-    assert abs(piazzi.least_squares(fun, x0, method="gn").x.item() - 3.0) < 1e-3
-    assert piazzi.least_squares(fun, x0, method="gn", max_step=math.inf).x.item() > 50.0
+    assert abs(piazzi.least_squares(plateau, x0, method="gn", x_scale=x_scale).x.item() - 3.0) < 1e-3
+    assert piazzi.least_squares(plateau, x0, method="gn", max_step=math.inf).x.item() > 50.0
+
+
+def test_levenberg_marquardt_can_jump_to_a_far_plateau():
+    # The documented price of no cap: the damping only shortens a step that does not reduce the loss.
+    x0 = torch.tensor([-1.0], dtype=D)
+    assert piazzi.least_squares(plateau, x0).x.item() > 50.0
+    assert abs(piazzi.least_squares(plateau, x0, max_step=1.0).x.item() - 3.0) < 1e-3
+
+
+@pytest.mark.parametrize("c", [1e-6, 1.0, 1e6, 1e9])
+def test_the_cap_of_gauss_newton_with_jacobian_scaling_does_not_depend_on_the_units_of_the_residuals(c):
+    ts = torch.linspace(0, 2, 10, dtype=D)
+    path = []
+    res = piazzi.least_squares(
+        lambda x: c * (x[0] + x[1] * ts - torch.exp(-ts) - 5.0),
+        torch.zeros(2, dtype=D),
+        method="gn",
+        x_scale="jac",
+        callback=lambda info: path.append(info.x.clone()),
+    )
+    assert path[0].abs().max().item() == pytest.approx(1.0)  # the cap, in the units of x
+    torch.testing.assert_close(res.x, torch.tensor([5.861628668875642, -0.414162867561033], dtype=D), rtol=1e-4, atol=0)
+    assert res.n_iter <= 9  # step_tol, in the scaled variables, does depend on c
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("x_scale", [0.01, 100.0, 1e6, [0.01, 0.01, 0.01, 1.0, 1.0, 1.0]])
+def test_the_cap_of_gauss_newton_on_a_manifold_does_not_depend_on_x_scale(x_scale, batched):
+    P, Q, _ = registration(1.0, 0)
+    Q = Q + torch.tensor([50.0, -30.0, 70.0], dtype=D)
+    options = {"method": "gn", "manifold": piazzi.SE3(), "step_tol": 0.0, "max_iter": 9}
+
+    def fun(x):
+        return P @ x[..., :3, :3].mT + x[..., None, :3, 3] - Q
+
+    x0 = torch.eye(4, dtype=D)
+    plain = piazzi.least_squares(fun, x0, **options)
+    assert plain.fun < 1e-10
+    if batched:
+        res = piazzi.least_squares_batched(fun, x0.expand(2, 4, 4), x_scale=x_scale, **options)
+        torch.testing.assert_close(res.x, plain.x.expand(2, 4, 4), rtol=0, atol=1e-4)
+    else:
+        res = piazzi.least_squares(fun, x0, x_scale=x_scale, **options)
+        torch.testing.assert_close(res.x, plain.x, rtol=0, atol=1e-4)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("method", ["gn", "lm"])
+def test_a_step_cut_to_a_cap_below_step_tol_does_not_count_as_converged(method, batched):
+    # step_tol is 1e-5: every step is shorter, and the minimiser is 1000 away.
+    solver, x0 = (
+        (piazzi.least_squares_batched, torch.zeros(1, 1, dtype=D)) if batched else (piazzi.least_squares, [0.0])
+    )
+    x0 = torch.as_tensor(x0, dtype=D)
+    res = solver(lambda x: x - 1000.0, x0, method=method, max_step=1e-6, max_iter=5)
+    assert not bool(torch.as_tensor(res.converged).any()), res.message
+
+
+def test_a_cap_below_step_tol_in_the_scaled_coordinates_does_not_end_the_run():
+    P, Q, _ = registration(1.0, 0)
+    Q = Q + torch.tensor([50.0, -30.0, 70.0], dtype=D)
+    options = {"method": "gn", "manifold": piazzi.SE3(), "x_scale": 1e6}
+    res = piazzi.least_squares(lambda x: P @ x[:3, :3].T + x[:3, 3] - Q, torch.eye(4, dtype=D), **options)
+    assert res.converged and res.fun < 1e-3  # the first steps are 1e-6 long in x / x_scale
+
+
+@pytest.mark.parametrize("run", ["single", "value_fun", "batched"])
+@pytest.mark.parametrize("start", [-8.0, -14.0])
+def test_a_step_that_overflows_the_dtype_of_x_is_not_accepted(start, run):
+    # The undamped step is above 3.4e38, inf in float32, where the residual still has a finite, lower value.
+    points = []
+    if run == "batched":
+        res = piazzi.least_squares_batched(plateau, torch.tensor([[start]]), vectorised=True)
+    else:
+        options = {"value_fun": lambda x: 0.5 * plateau(x).square().sum()} if run == "value_fun" else {}
+        res = piazzi.least_squares(
+            plateau, torch.tensor([start]), callback=lambda info: points.append(info.x.item()), **options
+        )
+    assert torch.isfinite(res.x).all() and torch.isfinite(res.recorded_best_x).all()
+    assert all(math.isfinite(x) for x in points)
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs", "hzcg"])
+def test_a_line_search_does_not_accept_an_infinite_point(method):
+    # The first step, along the normalised gradient, overflows float32; the loss at infinity is 0, its lowest value.
+    def fun(x):
+        return (1e30 / (1.0 + torch.exp(1e-38 * x))).sum()
+
+    x0 = torch.tensor([3.3e38])
+    points = []
+    res = getattr(piazzi, method)(fun, x0, callback=lambda info: points.append(info.x.item()), lr=1e38)
+    assert math.isfinite(res.x.item()) and all(math.isfinite(x) for x in points)
 
 
 SEARCHES = [(method, None) for method in ("lm", "gn")]

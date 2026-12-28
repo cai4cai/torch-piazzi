@@ -17,7 +17,7 @@ import torch
 
 from ._damped_solve import DampedSolver, marquardt_diagonal
 from ._local_quadratic_model import LocalQuadraticModel
-from ._stopping import below_noise, over, rounding_noise, unmoved
+from ._stopping import below_noise, cut_by_cap, over, rounding_noise, unmoved
 from ._tensors import LINALG_ERROR, lane, num, per_row
 from ._trust_region import Resume, Step, Trial, predicted_decrease
 from ._trust_region_phases import TrustRegionPhases
@@ -386,6 +386,7 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
         lightly = (rows.take(lm.damp) <= 1e-3 * rows.take(self.point.H).diagonal(dim1=-2, dim2=-1).abs()).all(-1).cpu()
         x_new = rows.take(self.trial_x)
         short = self._step_small(rows.take(self.point.x), rows.take(self.trial.step_max), x_new)
+        short &= ~cut_by_cap(rows.take(self.trial.step_max), self.max_step)
         gn_check = short & ~lightly  # the Gauss-Newton step must judge the distance: the generator's rule
         self._hand_off(rows.where(gn_check), step_known=True)
         stay = ~gn_check
