@@ -938,7 +938,7 @@ class Scaled(Manifold):
         For the solvers that work in the scaled coordinates (``x_scale``); :func:`vector_scale` validates and sizes an
         ``x_scale`` for plain vectors.
         """
-        scale = self.scale.to(dtype=like.dtype, device=like.device)
+        scale = transfer(self.scale, like.device, like.dtype)  # not one .to(): MPS has no float64
         if scale.ndim == 1 and scale.numel() != like.shape[-1]:
             raise ValueError(f"scale has {scale.numel()} entries, the tangent space has {like.shape[-1]}")
         return scale
@@ -1026,7 +1026,7 @@ class JacobianScaled(Manifold):
         if moving:
             self._current = entry
             self._base = entry[1]
-        return 1 / entry[1].to(dtype=like.dtype, device=like.device)
+        return 1 / transfer(entry[1], like.device, like.dtype)  # not one .to(): MPS has no float64
 
     def tangent_size(self, x):
         return self.manifold.tangent_size(x)

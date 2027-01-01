@@ -169,6 +169,34 @@ def test_projected_bounds_stay_exact(device, dtype, placement, solver, x_scale):
 
 @device_dtype
 @placement
+@pytest.mark.parametrize("batched", [False, True])
+def test_gauss_newton_cap_with_a_scale_on_a_manifold(device, dtype, placement, batched):
+    """Gauss-Newton's default step cap reads a scale on the device of x on the solve side: no float64 tensor on MPS."""
+    points = tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]], device, dtype)
+    truth = piazzi.se3_exp(tensor([0.3, -0.2, 0.1, 0.2, 0.1, -0.3], device, dtype))
+    target = points @ truth[:3, :3].mT + truth[:3, 3]
+    x0 = torch.eye(4, device=device, dtype=dtype)
+    options = {
+        "method": "gn",
+        "manifold": piazzi.SE3(),
+        "x_scale": tensor([2.0, 2.0, 2.0, 0.5, 0.5, 0.5], device, dtype),
+        **solve_options(placement, device, dtype),
+    }
+
+    def residuals(T):  # of one pose, or of a batch of them
+        return (points @ T[..., :3, :3].mT + T[..., None, :3, 3] - target).flatten(-2)
+
+    if batched:
+        result = piazzi.least_squares_batched(residuals, x0.expand(2, 4, 4).clone(), **options)
+    else:
+        result = piazzi.least_squares(residuals, x0, **options)
+    assert result.converged.all() if batched else result.converged, result.message
+    assert result.x.device.type == x0.device.type and result.x.dtype == dtype
+    torch.testing.assert_close(result.x, truth.expand_as(result.x), atol=1e-5, rtol=0)
+
+
+@device_dtype
+@placement
 @pytest.mark.parametrize("damping", ["identity", "marquardt"])
 def test_dogleg_subspace(device, dtype, placement, damping):
     """A small initial radius keeps the Gauss-Newton step outside it, so the 2-D boundary problem runs."""
