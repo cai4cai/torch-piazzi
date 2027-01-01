@@ -233,3 +233,19 @@ def test_pinned_models_of_every_form_solve_as_the_dense_one(form, method):
 def test_refuses_what_bounds_cannot_do(options, message):
     with pytest.raises(ValueError, match=message):
         piazzi.least_squares(lambda x: x - 1.0, torch.zeros(2, dtype=D), **options)
+
+
+@pytest.mark.parametrize("vectorised", [None, False])
+def test_no_free_coordinate_left_after_a_blocked_step_ends_the_search(vectorised):
+    """A negative curvature at a bound: the gradient points into the box and the Gauss-Newton step out of it, so the
+    coordinate is pinned and neither step moves. The cap of the zero gradient step divided by zero."""
+
+    def system(x):
+        return -x.sum(-1), -torch.ones_like(x), -torch.ones(*x.shape, 1, dtype=x.dtype)
+
+    x0, options = torch.zeros(1, dtype=torch.float64), {"method": "gn", "bounds": (0.0, 5.0)}
+    if vectorised is None:
+        res = piazzi.least_squares_system(system, x0, **options)
+    else:
+        res = piazzi.least_squares_system_batched(system, x0[None], vectorised=vectorised, **options).row(0)
+    assert res.message == "line search failed" and not res.converged and res.x.item() == 0.0

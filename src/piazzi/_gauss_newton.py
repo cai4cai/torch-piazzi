@@ -653,7 +653,7 @@ def gauss_newton(
                 iteration=it,
             )
             gp = solves.pinned.g  # with bounds, zero along the pinned coordinates
-            d = -gp * min(1.0, solves.max_step / solves.step_size(gp))
+            d = -gp * min(1.0, solves.max_step / max(solves.step_size(gp), 1e-12))  # zero if all are pinned
             gtd = torch.dot(gc, d).item()
         t = 1.0
         dx = transfer(d, x.device, x.dtype)
