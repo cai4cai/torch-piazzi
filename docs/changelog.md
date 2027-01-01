@@ -14,6 +14,8 @@
 
 - **Fixed in `lm` and `gn`**: with a `max_step` below `step_tol`, the first step, cut to `max_step`, ended the run with `converged=True` wherever it was. A step that is cut is no longer taken for the distance to the minimiser.
 
+- **Fixed in batched least squares**: the vectorised phases failed ("indices should be either on cpu or on the same device as the indexed tensor") under a default device other than the CPU, such as `torch.set_default_device("cuda")`. Their state is now made on the CPU whatever the default device.
+
 - **Fixed in `gauss_newton`** (`method="gn"`) with bounds: `ZeroDivisionError` when the Gauss-Newton step of a model with a negative curvature pointed out of the box at every free coordinate, whose gradients pointed into it. The run now ends with `line search failed`.
 
 - **Fixed in `piazzi.torchmin.minimize`**: a loss in small units (Rosenbrock multiplied by 1e-6, say) was reported as `converged=True` far from the minimiser, because its gradient is below torchmin's default `gtol` everywhere; with pytorch-minimize 0.2.0, which checks `gtol` before the first step, it could be at `x0`. The default now only counts where the gradient is also small relative to the loss; a `gtol` that you give counts as before. A run that starts next to a minimiser where the loss is 0 may need one to be reported as converged, so `newton-cg` and `newton-exact`, which have no `gtol` in torchmin, now accept it for this check.

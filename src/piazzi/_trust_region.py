@@ -584,7 +584,7 @@ def subspace_rows(
     x = torch.zeros(len(gs), 2, dtype=torch.float64, device="cpu")
     for j, minimum in zip(k, minima, strict=True):
         if minimum is not None:
-            found[j], x[j] = True, torch.tensor(minimum, dtype=torch.float64)
+            found[j], x[j] = True, torch.tensor(minimum, dtype=torch.float64, device="cpu")
     steps = per_row(x[:, 0], gs) * u1 + per_row(x[:, 1], gs) * u2
     line = per_row(-(radius / g_norm), gs) * gs
     return torch.where(plane.to(gs.device)[:, None], steps, line), found

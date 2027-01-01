@@ -258,9 +258,9 @@ class BatchDriver:
         self.batch, self._answer, self._args, self._shape, self._device = batch, answer, args, shape, device
         self.max_batch, self.solve_device = max_batch, solve_device
         self.run_id = run_id  # the ``run`` field of the batched run's log records
-        self.done = torch.zeros(batch, dtype=torch.bool)
-        self.converged = torch.zeros(batch, dtype=torch.bool)
-        self.n_iter = torch.zeros(batch, dtype=torch.long)
+        self.done = torch.zeros(batch, dtype=torch.bool, device="cpu")
+        self.converged = torch.zeros(batch, dtype=torch.bool, device="cpu")
+        self.n_iter = torch.zeros(batch, dtype=torch.long, device="cpu")
         self.messages: list[str] = [""] * batch
         self.ended: list[int] = []  # the problems that ended since the last round's record
         self.results: dict[int, OptimizeResult] = {}
@@ -338,7 +338,7 @@ class BatchDriver:
         Each round, the groups (by kind) of the requests pending at its start are answered in turn; a request that a
         generator makes during the round waits for the next one.
         """
-        everyone = torch.arange(self.batch)
+        everyone = torch.arange(self.batch, device="cpu")
         requests = [] if program is None else program.start()
         rounds = 0
         while requests or self._pending:
@@ -373,7 +373,7 @@ class BatchDriver:
 
     def _call(self, kind: str, requests: list[Request], theirs: list[int], program: PhaseProgram | None) -> None:
         """One call of ``kind`` per chunk, on the program's problems ``requests`` and the generators ``theirs``."""
-        mine = torch.cat([r[1].idx for r in requests]) if requests else torch.zeros(0, dtype=torch.long)
+        mine = torch.cat([r[1].idx for r in requests]) if requests else torch.zeros(0, dtype=torch.long, device="cpu")
         points = [r[2] for r in requests] + ([torch.stack([self._pending[i].x for i in theirs])] if theirs else [])
         if not points:
             return

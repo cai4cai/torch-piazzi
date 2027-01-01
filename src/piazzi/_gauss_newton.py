@@ -831,17 +831,21 @@ class GaussNewtonPhases(SystemPhases):
         batch, g, f64 = x.shape[0], self.point.g, torch.float64
         self.search = _PhaseSearch(
             d=torch.zeros_like(g),
-            dx=torch.zeros(batch, self.n, dtype=x.dtype),
-            newton=torch.zeros(batch, dtype=torch.bool),
-            gtd=torch.zeros(batch, dtype=f64),
-            step_max=torch.zeros(batch, dtype=f64),
-            t=torch.ones(batch, dtype=f64),
-            backtracks=torch.zeros(batch, dtype=torch.long),
-            first_unmoved=torch.zeros(batch, dtype=torch.bool),
-            measure=(torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64)),
-            short_fallbacks=torch.zeros(batch, dtype=torch.long),
-            to_bound=torch.full((batch,), math.inf, dtype=f64),
-            faces=torch.zeros(batch, self.n, dtype=torch.bool),
+            dx=torch.zeros(batch, self.n, dtype=x.dtype, device="cpu"),
+            newton=torch.zeros(batch, dtype=torch.bool, device="cpu"),
+            gtd=torch.zeros(batch, dtype=f64, device="cpu"),
+            step_max=torch.zeros(batch, dtype=f64, device="cpu"),
+            t=torch.ones(batch, dtype=f64, device="cpu"),
+            backtracks=torch.zeros(batch, dtype=torch.long, device="cpu"),
+            first_unmoved=torch.zeros(batch, dtype=torch.bool, device="cpu"),
+            measure=(
+                torch.zeros(batch, dtype=f64, device="cpu"),
+                torch.zeros(batch, dtype=f64, device="cpu"),
+                torch.zeros(batch, dtype=f64, device="cpu"),
+            ),
+            short_fallbacks=torch.zeros(batch, dtype=torch.long, device="cpu"),
+            to_bound=torch.full((batch,), math.inf, dtype=f64, device="cpu"),
+            faces=torch.zeros(batch, self.n, dtype=torch.bool, device="cpu"),
         )
         # The auxiliary output of the point that a non-monotone search returns.
         self.best_aux: list[Any] | None = None if self.tracker is None or self.aux is None else [None] * batch

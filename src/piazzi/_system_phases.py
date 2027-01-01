@@ -97,9 +97,9 @@ class SystemPhases:
         self.gtol, self.xtol, self.max_rejections = settings["gtol"], settings["xtol"], settings["max_rejections"]
         batch = x.shape[0]
         self.n = x.shape[1] if manifold is None else manifold.tangent_size(x[0])
-        self.everyone = driver.rows(torch.arange(batch))
+        self.everyone = driver.rows(torch.arange(batch, device="cpu"))
         f64 = torch.float64
-        self.stage = torch.full((batch,), START, dtype=torch.long)
+        self.stage = torch.full((batch,), START, dtype=torch.long, device="cpu")
         # The dtypes of the system's losses (set by the first reply) and of value_fun's, which may differ: the losses of
         # either kind are kept in float64 (which holds both) and handed back in their own dtype.
         self.loss_dtype = self.value_dtype = torch.float64
@@ -107,13 +107,13 @@ class SystemPhases:
         H = torch.zeros(batch, self.n, self.n, dtype=solve_dtype, device=solve_device)
         self.point = _PhasePoint(
             x=x,
-            f=torch.empty(0),
-            f_val=torch.zeros(batch, dtype=f64),
+            f=torch.empty(0, device="cpu"),
+            f_val=torch.zeros(batch, dtype=f64, device="cpu"),
             g=g,
             H=H,
-            fresh=torch.ones(batch, dtype=torch.bool),
-            it=torch.zeros(batch, dtype=torch.long),
-            f_start=torch.empty(0),
+            fresh=torch.ones(batch, dtype=torch.bool, device="cpu"),
+            it=torch.zeros(batch, dtype=torch.long, device="cpu"),
+            f_start=torch.empty(0, device="cpu"),
         )
         self.report = report
         self.aux: list[Any] | None = [None] * batch if has_aux else None  # each problem's, at its point
@@ -126,11 +126,13 @@ class SystemPhases:
                 scale = coordinate_scale(manifold, x[0], x[0]).expand_as(x)
             self.box = BoxRows(*bounds, scale, g)
         self.trial_x = x.clone()  # each problem's current trial point
-        self.trial_system = torch.zeros(batch, dtype=torch.bool)  # whether its system evaluates it, or value_fun
+        self.trial_system = torch.zeros(
+            batch, dtype=torch.bool, device="cpu"
+        )  # whether its system evaluates it, or value_fun
         self.record = _PhaseRecord(
-            n_system=torch.zeros(batch, dtype=torch.long),
-            n_fun=torch.zeros(batch, dtype=torch.long),
-            best_val=torch.full((batch,), math.inf, dtype=f64),
+            n_system=torch.zeros(batch, dtype=torch.long, device="cpu"),
+            n_fun=torch.zeros(batch, dtype=torch.long, device="cpu"),
+            best_val=torch.full((batch,), math.inf, dtype=f64, device="cpu"),
             best_x=x.clone(),
         )
 
@@ -160,12 +162,12 @@ class SystemPhases:
             "fun": self.point.f.clone(),
             "aux": [None] * batch if self.aux is None else self.aux,
             "n_iter": driver.n_iter,
-            "n_fun_grad": torch.zeros(batch, dtype=torch.long),
+            "n_fun_grad": torch.zeros(batch, dtype=torch.long, device="cpu"),
             "n_fun": self.record.n_fun,
             "n_system": self.record.n_system,
             "converged": driver.converged,
             "message": driver.messages,
-            "n_linear_iter": torch.zeros(batch, dtype=torch.long),
+            "n_linear_iter": torch.zeros(batch, dtype=torch.long, device="cpu"),
             "recorded_best_x": self.record.best_x.masked_fill(none[:, None], math.nan),
             "recorded_best_fun": self.record.best_val.masked_fill(none, math.nan).to(self.loss_dtype),
         }
@@ -200,7 +202,10 @@ class SystemPhases:
         Returns each problem's stage when it asked.
         """
         if not self.point.f.numel():  # the first reply, of the system at x0: the dtype of its losses
-            self.loss_dtype, self.point.f = reply.loss.dtype, torch.zeros(self.point.x.shape[0], dtype=reply.loss.dtype)
+            self.loss_dtype, self.point.f = (
+                reply.loss.dtype,
+                torch.zeros(self.point.x.shape[0], dtype=reply.loss.dtype, device="cpu"),
+            )
             self.point.f_start = self.point.f.clone()
         if reply.kind == VALUE:
             self.value_dtype = reply.loss.dtype
@@ -291,7 +296,7 @@ class SystemPhases:
         To be called once the problem is at its new point, and before its run is ended. Returns which problems their
         callback stops: :meth:`_stop` ends them, after the other stops of the iteration.
         """
-        stop = torch.zeros(len(rows), dtype=torch.bool)
+        stop = torch.zeros(len(rows), dtype=torch.bool, device="cpu")
         if self.report is None:
             return stop
         point, record = self.point, self.record

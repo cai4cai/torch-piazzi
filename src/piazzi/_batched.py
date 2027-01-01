@@ -303,7 +303,7 @@ def _least_squares_answer(
             if kind == SYSTEM:
                 out = system(x, *chunk_args)
                 loss, g, H = _system_batch(out, k, has_aux, state_device, solve_device, solve_dtype)
-                aux = AuxRows(out[3], k, torch.arange(k)) if has_aux else None
+                aux = AuxRows(out[3], k, torch.arange(k, device="cpu")) if has_aux else None
                 return Reply(SYSTEM, loss, g, H, aux), None
             assert value_fun is not None  # a value request is only made with a value_fun
             return Reply(VALUE, _value_losses(value_fun(x, *chunk_args), k, state_device)), None

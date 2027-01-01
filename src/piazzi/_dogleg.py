@@ -1006,22 +1006,28 @@ class DoglegPhases(TrustRegionPhases):
         self.first_trial, self.marquardt = settings["first_trial"], settings["damping"] == "marquardt"
         batch, g, f64 = x.shape[0], self.point.g, torch.float64
         self.state = _PhaseRadius(
-            radius=torch.zeros(batch, dtype=f64),
-            mu=torch.full((batch,), MIN_MU, dtype=f64),
-            full_first=torch.full((batch,), self.first_trial != "value"),
+            radius=torch.zeros(batch, dtype=f64, device="cpu"),
+            mu=torch.full((batch,), MIN_MU, dtype=f64, device="cpu"),
+            full_first=torch.full((batch,), self.first_trial != "value", device="cpu"),
             scale=torch.ones_like(g),
             gs=torch.zeros_like(g),
-            g_norm=torch.zeros(batch, dtype=f64),
-            alpha=torch.zeros(batch, dtype=f64),
-            has_gn=torch.zeros(batch, dtype=torch.bool),
+            g_norm=torch.zeros(batch, dtype=f64, device="cpu"),
+            alpha=torch.zeros(batch, dtype=f64, device="cpu"),
+            has_gn=torch.zeros(batch, dtype=torch.bool, device="cpu"),
             gn=torch.zeros_like(g),
             gns=torch.zeros_like(g),
-            gn_norm=torch.zeros(batch, dtype=f64),
-            gn_pred=torch.zeros(batch, dtype=f64),
-            mu_used=torch.full((batch,), math.inf, dtype=f64),
-            step_norm=torch.zeros(batch, dtype=f64),
-            case=torch.full((batch,), -1, dtype=torch.long),  # no step yet, or a subspace step: no case of dogleg_case
-            noise=(torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64)),
+            gn_norm=torch.zeros(batch, dtype=f64, device="cpu"),
+            gn_pred=torch.zeros(batch, dtype=f64, device="cpu"),
+            mu_used=torch.full((batch,), math.inf, dtype=f64, device="cpu"),
+            step_norm=torch.zeros(batch, dtype=f64, device="cpu"),
+            case=torch.full(
+                (batch,), -1, dtype=torch.long, device="cpu"
+            ),  # no step yet, or a subspace step: no case of dogleg_case
+            noise=(
+                torch.zeros(batch, dtype=f64, device="cpu"),
+                torch.zeros(batch, dtype=f64, device="cpu"),
+                torch.zeros(batch, dtype=f64, device="cpu"),
+            ),
         )
 
     def _initial(self, rows):
@@ -1039,7 +1045,7 @@ class DoglegPhases(TrustRegionPhases):
                 at = fresh.where(again)
                 at.put(self.box.free, at.take(self.box.free) & ~blocked[again.to(blocked.device)])
                 self._linearise(at)
-        solved = torch.ones(len(rows), dtype=torch.bool)
+        solved = torch.ones(len(rows), dtype=torch.bool, device="cpu")
         if self.box_region:
             return solved, *self._box_trial(rows)
         st = self.state
@@ -1061,7 +1067,7 @@ class DoglegPhases(TrustRegionPhases):
             uphill = ~(self._dot(rows.take(self.point.g), d) < 0)
             if bool(uphill.any()):
                 at, on = rows.where(uphill), uphill.to(ss.device)
-                ss[on] = self._path(at, torch.zeros(len(at), dtype=torch.bool))[0]
+                ss[on] = self._path(at, torch.zeros(len(at), dtype=torch.bool, device="cpu"))[0]
                 d[on] = ss[on] / at.take(st.scale)
         rows.put(st.step_norm, lane(torch.linalg.vector_norm(ss, dim=-1)))
         rows.put(st.case, case)
@@ -1109,8 +1115,8 @@ class DoglegPhases(TrustRegionPhases):
         alpha = cauchy_length(self._dot(gs, gs), self._dot(u, self._product(H, u)))
         # The Gauss-Newton step, the ridge raised where the solve gives no finite descent step, up to MAX_MU.
         mu, gn = fresh.take(st.mu), torch.zeros_like(g)
-        has_gn = torch.zeros(len(fresh), dtype=torch.bool)
-        mu_used = torch.full((len(fresh),), math.inf, dtype=torch.float64)
+        has_gn = torch.zeros(len(fresh), dtype=torch.bool, device="cpu")
+        mu_used = torch.full((len(fresh),), math.inf, dtype=torch.float64, device="cpu")
         pending = torch.ones_like(has_gn)
         while bool((active := pending & (mu < MAX_MU)).any()):
             on = active.to(g.device)
@@ -1177,7 +1183,7 @@ class DoglegPhases(TrustRegionPhases):
             rows.take(st.radius),
         )
         case, distance, finite = rows.take(st.case), self._is_distance(rows), torch.isfinite(fn)
-        counts, stalled = torch.ones(len(rows), dtype=torch.bool), self._stalled(rows)
+        counts, stalled = torch.ones(len(rows), dtype=torch.bool, device="cpu"), self._stalled(rows)
         inside = ~rows.take(t.clipped) & (case == GAUSS_NEWTON)
         if self.box is not None:
             after = radius_after_reject(radius, inside, step_norm)

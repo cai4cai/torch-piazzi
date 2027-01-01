@@ -97,13 +97,13 @@ class TrustRegionPhases(SystemPhases):
         batch, g = x.shape[0], self.point.g
 
         def numbers() -> torch.Tensor:
-            return torch.zeros(batch, dtype=torch.float64)
+            return torch.zeros(batch, dtype=torch.float64, device="cpu")
 
         def flags() -> torch.Tensor:
-            return torch.zeros(batch, dtype=torch.bool)
+            return torch.zeros(batch, dtype=torch.bool, device="cpu")
 
         self.rejected = _PhaseRejected(
-            rejections=torch.zeros(batch, dtype=torch.long),
+            rejections=torch.zeros(batch, dtype=torch.long, device="cpu"),
             has_rejected=flags(),
             x=x.clone(),
             d=torch.zeros_like(g),
@@ -112,14 +112,14 @@ class TrustRegionPhases(SystemPhases):
         self.trial = _PhaseTrial(
             d=torch.zeros_like(g),
             s=torch.zeros_like(g),
-            dx=torch.zeros(batch, self.n, dtype=x.dtype),
+            dx=torch.zeros(batch, self.n, dtype=x.dtype, device="cpu"),
             pred=numbers(),
             pred_path=numbers(),
             slope=numbers(),
             to_bound=numbers(),
-            faces=torch.zeros(batch, self.n, dtype=torch.bool),
+            faces=torch.zeros(batch, self.n, dtype=torch.bool, device="cpu"),
             a=numbers(),
-            searches=torch.zeros(batch, dtype=torch.long),
+            searches=torch.zeros(batch, dtype=torch.long, device="cpu"),
             searched=flags(),
             clipped=flags(),
             moved=flags(),
@@ -164,7 +164,7 @@ class TrustRegionPhases(SystemPhases):
 
     def _first_full(self, rows) -> torch.Tensor:
         """Whether each problem's first trial from its current point evaluates the full system."""
-        return torch.ones(len(rows), dtype=torch.bool)
+        return torch.ones(len(rows), dtype=torch.bool, device="cpu")
 
     def _bet(self, rows, accepted: torch.Tensor) -> None:
         """Note the outcome of each problem's first trial from a point (``accepted`` at ``a = 1``, or not)."""
@@ -221,7 +221,11 @@ class TrustRegionPhases(SystemPhases):
         if not len(rows):
             return
         t, rejected, x, g, H = self.trial, self.rejected, rows.take(self.point.x), *self._model(rows)
-        s, slope, clipped = d, torch.zeros(len(rows), dtype=torch.float64), torch.zeros(len(rows), dtype=torch.bool)
+        s, slope, clipped = (
+            d,
+            torch.zeros(len(rows), dtype=torch.float64, device="cpu"),
+            torch.zeros(len(rows), dtype=torch.bool, device="cpu"),
+        )
         if built is not None:
             x_new = built
         elif self.projected:
@@ -398,7 +402,7 @@ class TrustRegionPhases(SystemPhases):
         if not len(rows):
             return
         t, rejected = self.trial, self.rejected
-        self._bet(rows, torch.zeros(len(rows), dtype=torch.bool))
+        self._bet(rows, torch.zeros(len(rows), dtype=torch.bool, device="cpu"))
         at = rows.where(rows.take(t.moved))
         for kept, value in ((rejected.x, t.x_first), (rejected.f, t.f_first), (rejected.d, t.d)):
             at.put(kept, at.take(value))

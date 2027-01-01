@@ -404,10 +404,10 @@ class NonmonotoneRows:
     def __init__(self, line_search: str, gll_memory: int, zh_eta: float, x: torch.Tensor):
         self.gll, self.eta = line_search == "gll", zh_eta
         batch, f64 = x.shape[0], torch.float64
-        self.started = torch.zeros(batch, dtype=torch.bool)
-        self.recent = torch.zeros(batch, gll_memory if self.gll else 1, dtype=f64)
+        self.started = torch.zeros(batch, dtype=torch.bool, device="cpu")
+        self.recent = torch.zeros(batch, gll_memory if self.gll else 1, dtype=f64, device="cpu")
         self.average, self.weight, self.lowest, self.ref, self.point_f = (
-            torch.zeros(batch, dtype=f64) for _ in range(5)
+            torch.zeros(batch, dtype=f64, device="cpu") for _ in range(5)
         )
         self.point_x = x.clone()
 

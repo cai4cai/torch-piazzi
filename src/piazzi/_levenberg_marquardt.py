@@ -343,21 +343,21 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
         self.ridge_cap = self.solve_info.max / 8.0
         batch, g, f64 = x.shape[0], self.point.g, torch.float64
         self.state = _PhaseDamping(
-            lam=torch.zeros(batch, dtype=f64),
-            nu=torch.full((batch,), 2.0, dtype=f64),
+            lam=torch.zeros(batch, dtype=f64, device="cpu"),
+            nu=torch.full((batch,), 2.0, dtype=f64, device="cpu"),
             seen=torch.full_like(g, -math.inf),
             d=torch.zeros_like(g),
             damp=torch.zeros_like(g),
-            gn_trial=torch.zeros(batch, dtype=torch.bool),
-            try_gn=torch.zeros(batch, dtype=torch.bool),
-            gn_tried=torch.zeros(batch, dtype=torch.bool),
-            gn_lam=torch.zeros(batch, dtype=f64),
-            floor_ratio=torch.zeros(batch, dtype=f64),
-            pred_first=torch.full((batch,), math.inf, dtype=f64),
-            has_first=torch.zeros(batch, dtype=torch.bool),
+            gn_trial=torch.zeros(batch, dtype=torch.bool, device="cpu"),
+            try_gn=torch.zeros(batch, dtype=torch.bool, device="cpu"),
+            gn_tried=torch.zeros(batch, dtype=torch.bool, device="cpu"),
+            gn_lam=torch.zeros(batch, dtype=f64, device="cpu"),
+            floor_ratio=torch.zeros(batch, dtype=f64, device="cpu"),
+            pred_first=torch.full((batch,), math.inf, dtype=f64, device="cpu"),
+            has_first=torch.zeros(batch, dtype=torch.bool, device="cpu"),
             first_x=x.clone(),
-            gn_checked=torch.full((batch,), -1, dtype=torch.long),
-            gn_pred=torch.full((batch,), math.nan, dtype=f64),
+            gn_checked=torch.full((batch,), -1, dtype=torch.long, device="cpu"),
+            gn_pred=torch.full((batch,), math.nan, dtype=f64, device="cpu"),
         )
 
     def _cap(self, rows, like):
@@ -366,7 +366,7 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
     def _unit(self, H: torch.Tensor) -> torch.Tensor:
         """What each problem's ``lam`` multiplies (``curvature_unit``), for its curvature ``H``."""
         if self.marquardt:
-            return torch.ones(len(H), dtype=torch.float64)
+            return torch.ones(len(H), dtype=torch.float64, device="cpu")
         return lane(H.diagonal(dim1=-2, dim2=-1).amax(-1))
 
     def _initial(self, rows):
@@ -529,5 +529,5 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
             x_gn = self._retract(rows, x, d)
         else:
             dx = transfer(self._feasible(rows, d), x.device, x.dtype)
-            x_gn = self.box.trial(rows, x, torch.ones(len(rows), dtype=torch.float64), dx)[0]
+            x_gn = self.box.trial(rows, x, torch.ones(len(rows), dtype=torch.float64, device="cpu"), dx)[0]
         return descends & unmoved(self.manifold, x, x_gn, batch=True)

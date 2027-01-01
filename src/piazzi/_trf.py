@@ -298,7 +298,7 @@ def _constrained_step(model, x, lb, ub, p, p_h, radius, theta):
     if best.dim() == 0:
         k = int(best)
         return (p, r, ag)[k], (p_h, r_h, ag_h)[k], -(p_value, r_value, ag_value)[k]
-    rows, k = torch.arange(len(best)), best.long()
+    rows, k = torch.arange(len(best), device="cpu"), best.long()
     on, k_on = rows.to(p.device), k.to(p.device)
     steps, steps_h = torch.stack([p, r, ag]), torch.stack([p_h, r_h, ag_h])
     return steps[k_on, on], steps_h[k_on, on], -torch.stack([p_value, r_value, ag_value])[k, rows]
@@ -906,25 +906,25 @@ class TrustRegionReflectivePhases(SystemPhases):
             gt=torch.zeros_like(g),
             gn_h=torch.zeros_like(g),
             distance=torch.zeros_like(g),
-            newton=torch.zeros(batch, dtype=torch.bool),
-            is_distance=torch.zeros(batch, dtype=torch.bool),
-            gn_norm=torch.zeros(batch, dtype=f64),
-            gn_pred=torch.zeros(batch, dtype=f64),
-            theta=torch.zeros(batch, dtype=f64),
-            alpha=torch.zeros(batch, dtype=f64),
+            newton=torch.zeros(batch, dtype=torch.bool, device="cpu"),
+            is_distance=torch.zeros(batch, dtype=torch.bool, device="cpu"),
+            gn_norm=torch.zeros(batch, dtype=f64, device="cpu"),
+            gn_pred=torch.zeros(batch, dtype=f64, device="cpu"),
+            theta=torch.zeros(batch, dtype=f64, device="cpu"),
+            alpha=torch.zeros(batch, dtype=f64, device="cpu"),
         )
         self.region = _PhaseRegion(
-            radius=torch.zeros(batch, dtype=f64),
-            radius0=torch.zeros(batch, dtype=f64),
-            full_first=torch.full((batch,), self.first_trial != "value"),
-            pred=torch.zeros(batch, dtype=f64),
-            step_max=torch.zeros(batch, dtype=f64),
-            step_norm=torch.zeros(batch, dtype=f64),
-            fn=torch.zeros(batch, dtype=f64),
-            rejections=torch.zeros(batch, dtype=torch.long),
-            has_rejected=torch.zeros(batch, dtype=torch.bool),
+            radius=torch.zeros(batch, dtype=f64, device="cpu"),
+            radius0=torch.zeros(batch, dtype=f64, device="cpu"),
+            full_first=torch.full((batch,), self.first_trial != "value", device="cpu"),
+            pred=torch.zeros(batch, dtype=f64, device="cpu"),
+            step_max=torch.zeros(batch, dtype=f64, device="cpu"),
+            step_norm=torch.zeros(batch, dtype=f64, device="cpu"),
+            fn=torch.zeros(batch, dtype=f64, device="cpu"),
+            rejections=torch.zeros(batch, dtype=torch.long, device="cpu"),
+            has_rejected=torch.zeros(batch, dtype=torch.bool, device="cpu"),
             rejected_x=x.clone(),
-            rejected_f=torch.zeros(batch, dtype=f64),
+            rejected_f=torch.zeros(batch, dtype=f64, device="cpu"),
         )
 
     def receive(self, rows, reply):
@@ -1039,7 +1039,10 @@ class TrustRegionReflectivePhases(SystemPhases):
         unit = mean.clamp(min=torch.finfo(g.dtype).tiny)
         reg = _reg_term(scaled, rows.take(self.region.radius))
         step = torch.zeros_like(g)
-        newton, light = torch.zeros(len(rows), dtype=torch.bool), torch.zeros(len(rows), dtype=torch.bool)
+        newton, light = (
+            torch.zeros(len(rows), dtype=torch.bool, device="cpu"),
+            torch.zeros(len(rows), dtype=torch.bool, device="cpu"),
+        )
         for factor in RIDGES:  # as a single run: the ridge grows while the solve fails or gives no descent step
             asking = ~newton
             if not bool(asking.any()):
@@ -1100,7 +1103,7 @@ class TrustRegionReflectivePhases(SystemPhases):
             asking = still
             if asking:
                 at = torch.tensor(asking, device=lam.device)
-                denom = lam[at] + per_row(torch.tensor(questions, dtype=torch.float64), lam)
+                denom = lam[at] + per_row(torch.tensor(questions, dtype=torch.float64, device="cpu"), lam)
                 norms, slopes = (gt[at] / denom).norm(dim=-1), ((gt[at] ** 2) / denom**3).sum(-1)
                 for j, norm, slope in zip(asking, lane(norms).tolist(), lane(slopes).tolist(), strict=True):
                     answers[j] = norm, slope
@@ -1121,7 +1124,7 @@ class TrustRegionReflectivePhases(SystemPhases):
             known, fn = self._try(rows)
             if not len(known):
                 return
-            self._settle(known, fn, torch.zeros(len(known), dtype=torch.bool), None)
+            self._settle(known, fn, torch.zeros(len(known), dtype=torch.bool, device="cpu"), None)
             rows = known.where(~self.driver.done[known.idx])  # rejected: a shorter step from the same point
 
     def _try(self, rows):

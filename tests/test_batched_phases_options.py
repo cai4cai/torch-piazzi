@@ -517,3 +517,26 @@ def test_aux_of_a_problem_without_free_coordinates(line_search, vectorised):
     )
     assert set(res.message) == {"no free parameters"}
     assert torch.equal(torch.stack([aux["x"] for aux in res.aux]), x0)
+
+
+@pytest.mark.parametrize("extras", ["none", "bounds", "reports"])
+@pytest.mark.parametrize("options", METHODS, ids=str)
+def test_the_state_does_not_follow_the_default_device(options, extras):
+    """The phases keep their state on the CPU under another default device (here meta): made on that device, the masks
+    could not index the CPU's points, and a run of 16 problems failed under ``torch.set_default_device("cuda")``."""
+    x0, args, true = fits(torch.float32, 0.02)
+    settings = {"value_fun": value, "args": args, "max_iter": 30, "vectorised": True, **options}
+    if extras == "bounds":
+        settings["bounds"] = box = limits("own", true)
+        x0 = start(x0, box)
+    if extras == "reports":
+        settings |= {"callback": lambda info: None, "has_aux": True}
+
+    def function(x, *args):
+        return (*system(x, *args), {"x": x}) if extras == "reports" else system(x, *args)
+
+    expected = piazzi.least_squares_system_batched(function, x0, **settings)
+    with torch.device("meta"):
+        res = piazzi.least_squares_system_batched(function, x0, **settings)
+    assert res.x.device.type == "cpu" and res.n_iter.device.type == "cpu"
+    assert torch.equal(res.x, expected.x) and res.message == expected.message
