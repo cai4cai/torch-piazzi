@@ -9,7 +9,7 @@ from typing import Any, Literal
 import torch
 
 from ._arguments import check_tolerances
-from ._bounds import parse_bounds, projected_gradient, projected_gradient_norm, step_in_box, step_to_bound
+from ._bounds import parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
 from ._evaluation import ScalarEvaluator
 from ._lbfgsb import bounded_direction
 from ._line_search import (
@@ -21,7 +21,15 @@ from ._line_search import (
     curvature_steps,
     quadratic_step,
 )
-from ._manifolds import Manifold, XScale, coordinate_scale, rescales_vectors, scaled_manifold, unscaled_gradient
+from ._manifolds import (
+    Manifold,
+    Scaled,
+    XScale,
+    coordinate_scale,
+    rescales_vectors,
+    scaled_manifold,
+    unscaled_gradient,
+)
 from ._progress import progress_handler
 from ._requests import FUN_GRAD, TRIAL, Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
@@ -237,37 +245,67 @@ def step_verdict(
 
 # The messages of a run that your own tolerance ended where the gradient is not small: not converged.
 UNSUPPORTED = {code: f"{STEP_VERDICTS[code]}, but the gradient is not small" for code in (1, 2)}
-# The relative change of the loss per relative change of a coordinate up to which the gradient counts as small for them.
-FLAT = 1e-4
-# The fraction of the loss at the start up to which the loss counts as gone: a minimiser with a zero loss. The runs on
-# NIST that claimed a wrong answer ended at 8e-9 of it and more, the tests' runs at a zero loss at 3e-15 and less.
-VANISHED = 1e-12
+# What the gradient is compared with there (``supported``), chosen on 2,700 such stops on NIST and MGH, with six
+# settings of the tolerances: fewer false claims than any rule on the decrease that the memory predicts.
+FALLEN, FLAT, STATIONARY, VANISHED = 1e-3, 1e-4, 1e-7, 1e-10
 
 
-def largest_slope(manifold: Manifold | None, x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
-    """The largest ``abs(g_i * x_i)``: the change of the loss, to first order, for a relative change of one coordinate.
+def free_gradient(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> torch.Tensor:
+    """The gradient without the entries that push ``x`` out of the box at a bound it is on, all shaped ``(n,)``.
 
-    ``g``, shaped ``(..., t)``, is in the units of ``x``, shaped ``(..., n)``. On a manifold the tangent coordinates are
-    not those of ``x``, and the product of the max-norms, which is never smaller, stands in for it.
+    Unlike the projected gradient, whose entries are at most the distance to a bound (a length, in the units of ``x``),
+    it is the gradient of the loss wherever ``x`` can move.
     """
-    if manifold is None or rescales_vectors(manifold):
-        return (g * x).abs().amax(-1)
-    return g.abs().amax(-1) * x.abs().amax(-1)
+    return g.masked_fill(((x <= lb) & (g > 0)) | ((x >= ub) & (g < 0)), 0.0)
 
 
-def supported(slope: Any, f: Any, f0: Any, small: Any, eps: float) -> Any:
+def slopes(
+    manifold: Manifold | None, x: torch.Tensor, g: torch.Tensor, path: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """How much the loss changes, to first order, for three changes of one coordinate (the largest over them).
+
+    The changes are the coordinate's size, its size or 1 if that is larger, and the length of its path in the run.
+    ``g`` and ``path`` (the sum of ``abs(step)``) are in the coordinates of the steps (of ``x_scale``), shaped
+    ``(..., t)``, and ``x`` is shaped ``(..., n)``. The size is the larger of ``abs(x)``, in those coordinates, and the
+    path. On a manifold the entries of ``x`` are not the coordinates of a step, and a translation far from the origin
+    says nothing about a rotation: there the size is the path, or 1 (``x_scale`` is what the user calls a typical size).
+    """
+    size = path
+    if manifold is None:
+        size = torch.maximum(path, x.abs())
+    elif rescales_vectors(manifold):
+        scale = manifold.scale_for(x, g) if isinstance(manifold, Scaled) else 1.0
+        size = torch.maximum(path, (x / scale).abs())
+    typical = (g.abs() * size.clamp(min=1.0)).amax(-1)
+    relative = (g.abs() * size).amax(-1) if manifold is None or rescales_vectors(manifold) else typical
+    return relative, typical, (g.abs() * path).amax(-1)
+
+
+def supported(relative: Any, typical: Any, travelled: Any, f: Any, f0: Any, noise: Any, eps: float) -> Any:
     """Whether the gradient supports a claim of convergence where your ``step_tol``, ``xtol`` or ``ftol`` ends a run.
 
     Those only say that the last step was short or changed the loss little, as any step does along a curved valley whose
-    curvature the memory overestimates: ``lbfgs`` ended NIST's MGH09 so, at three times the minimum (#221). The gradient
-    supports them if it passes the check of the built-in stall rule (``small``, :func:`relative_gradient_small`), or if
-    no coordinate's relative change moves the loss ``f`` by more than ``FLAT`` of it (``slope``, :func:`largest_slope`;
-    ``eps ** (1 / 3)`` in float32, where a gradient near a minimiser is rounding noise). The second allows coordinates
-    of very different sizes, for which the max-norms of the first are too strict. Neither can hold at a zero loss, where
-    the gradient vanishes more slowly than the loss: there it is enough that the loss fell to ``VANISHED`` of ``f0``,
-    the loss at the start.
+    curvature the memory overestimates: ``lbfgs`` ended NIST's MGH09 so, at three times the minimum (#221). The decrease
+    that the memory predicts does not tell either: it is as small there, for the same reason. The gradient does not
+    depend on the memory. ``relative``, ``typical`` and ``travelled`` are its :func:`slopes`. Two things must hold:
+
+    - the slope has fallen: ``travelled``, the decrease that the path of the run would give at the present slope, is at
+      most ``FALLEN`` of the decrease since the start, ``f0 - f`` (or within the loss's rounding ``noise``). This has no
+      units and no origin, and a constant added to the loss does not change it, but after a far start it always holds.
+    - the slope is small: ``relative <= FLAT * abs(f)``, or, for a loss close to zero, of which the slope is no small
+      fraction at any minimiser, ``typical <= STATIONARY * max(abs(f), 1)``, or the loss is gone: below ``VANISHED`` of
+      ``f0`` and ``FLAT`` itself (after a far start the first is true all along a valley).
+
+    The 1 and ``FLAT`` in the last line are absolute: a loss in tiny units (multiplied by 1e-9) passes it more easily.
+
+    In float32 ``FLAT`` is ``eps ** (1 / 3)`` and ``STATIONARY`` ``1e3 * eps``, since a gradient near a minimiser is
+    rounding noise. The values are float64 tensors, one entry per problem (a single run passes zero-dimensional ones).
     """
-    return small | (abs(f) <= VANISHED * abs(f0)) | (slope <= max(FLAT, eps ** (1 / 3)) * abs(f))
+    flat = relative <= max(FLAT, eps ** (1 / 3)) * abs(f)
+    stationary = typical <= max(STATIONARY, 1e3 * eps) * torch.clamp(abs(f), min=1.0)
+    fallen = travelled <= FALLEN * (f0 - f) + noise
+    vanished = (abs(f) <= VANISHED * abs(f0)) & (abs(f) <= FLAT)
+    return fallen & (flat | stationary | vanished)
 
 
 class LimitedMemory:
@@ -446,7 +484,8 @@ def quasi_newton(
         # The point returned had already passed the gradient and step checks without stopping when the run
         # left it, and its loss is lower than the last iterate's by more than rounding noise: a stopping rule
         # met at the last iterate says nothing about it.
-        if converged and tracker is not None and not torch.equal(bx, x):
+        judged = converged or message in UNSUPPORTED.values()
+        if judged and tracker is not None and not torch.equal(bx, x):
             converged = False
             message = f"{message} at the last iterate, which is not the best accepted point"
         return run.result(bx, bf, baux, n_iter, converged, message)
@@ -482,12 +521,7 @@ def quasi_newton(
     eps = torch.finfo(g.dtype).eps
     x0_max, f0 = x.abs().max().item(), f.item()  # the scales of the start, for the relative gradient
     built_in = built_in_step(step_tol, xtol, eps)
-
-    def gradient_of_x(x_: torch.Tensor, g_: torch.Tensor) -> torch.Tensor:
-        """The gradient, or the projected gradient with bounds, in the units of ``x`` whatever ``x_scale``."""
-        if not bounded:
-            return unscaled_gradient(manifold, x_, g_.reshape(-1))
-        return projected_gradient(x_, g_ if scale is None else g_ / scale, lb, ub)
+    path = torch.zeros_like(g.reshape(-1))  # the sum of abs(step) per coordinate, for the check of your tolerances
 
     def optimality(x_: torch.Tensor, g_: torch.Tensor, units_of_x: bool = False) -> float:
         """The max-norm of the gradient, or of the projected gradient with bounds.
@@ -496,7 +530,9 @@ def quasi_newton(
         gradient of the stall rule, so that ``x_scale`` changes the path of a run and not when it is done).
         """
         if units_of_x:
-            return gradient_of_x(x_, g_).abs().max().item()
+            if not bounded:
+                return unscaled_gradient(manifold, x_, g_.reshape(-1)).abs().max().item()
+            return projected_gradient_norm(x_, g_ if scale is None else g_ / scale, lb, ub)
         if not bounded:
             return g_.abs().max().item()
         if scale is None:
@@ -662,6 +698,7 @@ def quasi_newton(
             return mk_result(it + 1, False, "gradient is not finite")
         # The tangent step (x - x_prev without a manifold); in the box, the step taken after keeping x inside it.
         s_vec = (x - x_prev if scale is None else (x - x_prev) / scale) if bounded else t * d
+        path = path + s_vec.reshape(-1).abs()
         y_vec = g_new - g
         # Keep only pairs with positive curvature, relative to the scale of s and y. Armijo does
         # not guarantee it, nor does a strong Wolfe search that ended on Armijo alone (budget
@@ -730,9 +767,14 @@ def quasi_newton(
                     flag(step0_stalled),
                 )
             )
-            if verdict in UNSUPPORTED:
-                slope = num(largest_slope(manifold, x, gradient_of_x(x, g)).item())
-                if not supported(slope, num(f_value), num(f0), flag(gradient_is_small()), eps):
+            if verdict in UNSUPPORTED and not stall:
+                if bounded:
+                    widths = slopes(None, x if scale is None else x / scale, free_gradient(x, g, lb, ub), path)
+                else:
+                    widths = slopes(manifold, x, g.reshape(-1), path)
+                relative, typical, travelled = (num(w.item()) for w in widths)
+                f_noise = num(rounding_noise(f_value, f.dtype))
+                if not supported(relative, typical, travelled, num(f_value), num(f0), f_noise, eps):
                     return mk_result(it + 1, False, UNSUPPORTED[verdict])
             if verdict:
                 return mk_result(it + 1, True, STEP_VERDICTS[verdict])
@@ -798,10 +840,15 @@ def lbfgs(
 
     Your ``step_tol``, ``xtol`` and ``ftol`` end the run where an accepted step meets them, but a short step or a small
     change of the loss is no proof of a minimiser: along a curved valley, both happen far from it. The run is reported
-    as converged only if the gradient there, which is known at no extra cost, supports it: if it passes the check of
-    the next paragraph, or if no relative change of one entry of ``x`` changes the loss, to first order, by more than
-    1e-4 of it (``max_i |g_i x_i| <= 1e-4 |f|``; ``eps ** (1 / 3)``, 5e-3, in float32; on a manifold,
-    ``max|g| * max|x|``), or if the loss fell to 1e-12 of that at the start. Otherwise the run ends at the same
+    as converged only if the gradient there, which is known at no extra cost, supports it, by two measures. The slope
+    must have fallen: at the slope of the end, the path of any coordinate in the run would change the loss by at most
+    1e-3 of what the run gained. And it must be small: changing any entry of ``x`` by its size (the larger of
+    ``abs(x_i)`` and the length of its path) changes the loss, to first order, by at most 1e-4 of ``abs(f)``
+    (``eps ** (1 / 3)``, 5e-3, in float32), or, for a loss close to zero, with sizes of at least 1 (1 in the units of
+    ``x_scale``), by at most 1e-7 of ``max(abs(f), 1)`` (1e-4 in float32); a loss below 1e-4 that fell to 1e-10 of that
+    at the start counts as zero. With bounds, the entries that push ``x`` out of the box at a bound do not count. On a
+    manifold the size is the length of the path in the tangent coordinates, at least 1, so that the verdict does not
+    depend on the origin: give ``x_scale`` if 1 is not a typical change of each. Otherwise the run ends at the same
     point with ``converged=False`` and the message followed by ``, but the gradient is not small``. A loose tolerance,
     such as ``ftol=1e-2``, usually ends so.
 
@@ -1339,6 +1386,7 @@ class QuasiNewtonPhases(CurvatureSearches):
         self.it, self.fails, self.stalled = (torch.zeros(batch, dtype=long) for _ in range(3))
         self.x_stalled = x.clone()
         self.x0_max = max_lane(x)  # the scale of the start, for the relative gradient
+        self.path = torch.zeros_like(self.g)  # the sum of abs(step) per coordinate, for the check of your tolerances
         # The current line search: its direction and first step, the slope and the decrease it predicts, the max-norm
         # of the direction, the current trial (step, point, loss and backtracks so far), and its first trial point.
         self.t, self.t0, self.gtd, self.pred, self.d_max = (torch.zeros(batch, dtype=f64) for _ in range(5))
@@ -1397,7 +1445,8 @@ class QuasiNewtonPhases(CurvatureSearches):
         """The results; with a non-monotone search, the point it returned (a stop elsewhere does not vouch for it)."""
         columns = super().columns()
         if self.nonmonotone is not None:
-            self.nonmonotone.finish(columns, self.x, self.driver.converged, self.driver.messages)
+            stops = self.driver.converged, self.driver.messages
+            self.nonmonotone.finish(columns, self.x, *stops, unsupported=UNSUPPORTED.values())
         return columns
 
     def _step(self, rows) -> None:
@@ -1605,6 +1654,8 @@ class QuasiNewtonPhases(CurvatureSearches):
                 return
         t, t0, gtd = rows.take(self.t), rows.take(self.t0), rows.take(self.gtd)
         s = per_row(t, g_new) * rows.take(self.d)
+        path = rows.take(self.path) + s.abs()
+        rows.put(self.path, path)
         y = g_new - rows.take(self.g)
         sy = lane(dot(s, y))
         has_first = rows.take(self.has_first)
@@ -1619,16 +1670,14 @@ class QuasiNewtonPhases(CurvatureSearches):
         near = has_first & within(self.manifold, x, rows.take(self.x_first), NEAR_ULPS * self.eps, batch=True)
         noise = rounding_noise(f_start, self.loss_dtype)
         decrease = f_start - f if self.nonmonotone is None else (f_start - f).abs()  # a non-monotone search may rise
-        g_x = unscaled_gradient(self.manifold, x_new[0], g_new)
-        small = relative_gradient_small(
-            max_lane(g_x),
+        stalled_here = relative_step_small(stall_step(self.eps), x, x_new, batch=True) & relative_gradient_small(
+            max_lane(unscaled_gradient(self.manifold, x_new[0], g_new)),
             max_lane(x_new),
             rows.take(self.x0_max),
             f,
             rows.take(self.f0),
             self.eps,
         )
-        stalled_here = relative_step_small(stall_step(self.eps), x, x_new, batch=True) & small
         verdict = step_verdict(
             step_small,
             rows.take(self.step0_small),
@@ -1642,7 +1691,9 @@ class QuasiNewtonPhases(CurvatureSearches):
             rows.take(self.step0_stalled),
         )
         verdict = torch.where(used, verdict, 0)
-        claims = supported(lane(largest_slope(self.manifold, x_new, g_x)), f, rows.take(self.f0), small, self.eps)
+        relative, typical, travelled = (lane(w) for w in slopes(self.manifold, x_new, g_new, path))
+        f0, f_noise = rows.take(self.f0), rounding_noise(f, self.loss_dtype)
+        claims = stalled_here | supported(relative, typical, travelled, f, f0, f_noise, self.eps)
         iterations = rows.take(self.it) + 1
         for code, message in UNSUPPORTED.items():
             unsupported = (verdict == code) & ~claims

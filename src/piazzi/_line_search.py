@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -432,17 +432,24 @@ class NonmonotoneRows:
         better.put(self.point_x, x_new[best])
         better.put(self.point_f, f[best])
 
-    def finish(self, columns: dict[str, Any], x: torch.Tensor, converged: torch.Tensor, messages: list[str]) -> None:
+    def finish(
+        self,
+        columns: dict[str, Any],
+        x: torch.Tensor,
+        converged: torch.Tensor,
+        messages: list[str],
+        unsupported: Collection[str] = (),
+    ) -> None:
         """Put the point each problem returned into the result ``columns``, given its last iterate ``x``.
 
         A stop at a last iterate that is not the point returned does not vouch for it: ``converged`` becomes False and
-        the message says so.
+        the message says so. So does that of a stop whose message, in ``unsupported``, judges the last iterate too.
         """
         differs = self.started & ~(self.point_x == x).all(-1)
         loss = columns["fun"].dtype
         columns["x"] = torch.where(self.started[:, None], self.point_x, columns["x"])
         columns["fun"] = torch.where(self.started, self.point_f.to(loss), columns["fun"])
-        warn = differs & converged
+        warn = differs & (converged | torch.tensor([m in unsupported for m in messages], dtype=torch.bool))
         columns["converged"] = converged & ~differs
         columns["message"] = [
             f"{m} at the last iterate, which is not the best accepted point" if w else m

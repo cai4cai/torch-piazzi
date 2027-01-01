@@ -119,18 +119,12 @@ def step_in_box(
     return torch.where(y <= lb / scale, lb, torch.where(y >= ub / scale, ub, moved))
 
 
-def projected_gradient(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> torch.Tensor:
-    """The projected gradient ``x - P(x - g)``: ``g`` with the part of a step down it that leaves the box cut off."""
+def projected_gradient_norm(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> float:
+    """Max-norm of the projected gradient ``P(x - g) - x`` (the optimality measure of L-BFGS-B)."""
     pg = g.clone()
     neg, pos = g < 0, g > 0
     pg[neg] = torch.maximum(x - ub, g)[neg]  # a step down the gradient stops at the upper bound
     pg[pos] = torch.minimum(x - lb, g)[pos]
-    return pg
-
-
-def projected_gradient_norm(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> float:
-    """Max-norm of the projected gradient ``P(x - g) - x`` (the optimality measure of L-BFGS-B)."""
-    pg = projected_gradient(x, g, lb, ub)
     return pg.abs().max().item() if pg.numel() else 0.0
 
 

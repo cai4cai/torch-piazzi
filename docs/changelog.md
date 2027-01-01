@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Changed in `lbfgs` and `bfgs`**, single and batched runs (for #221): a run that your `step_tol`, `xtol` or `ftol` ends after an accepted step reports `converged=True` only if the gradient is small there too. It reported it wherever the step was short or changed the loss little, as on NIST's MGH09, in a flat valley at three times the minimum. The run still ends at the same point after the same evaluations, now with `converged=False` and a message that ends in `, but the gradient is not small`. If you use a loose tolerance to stop early, look at `message` rather than at `converged`.
+- **Changed in `lbfgs` and `bfgs`**, single and batched runs (for #221): a run that your `step_tol`, `xtol` or `ftol` ends after an accepted step reports `converged=True` only if the gradient is small there too. Small means that its slope fell to 1e-3 of the average descent of the run and is small next to the loss (see the solvers guide): that does not depend on the origin of a pose, on a bound that is not active, or on a small constant added to the loss. It reported it wherever the step was short or changed the loss little, as on NIST's MGH09, in a flat valley at three times the minimum. The run still ends at the same point after the same evaluations, now with `converged=False` and a message that ends in `, but the gradient is not small`. If you use a loose tolerance to stop early, look at `message` rather than at `converged`.
 
 - **NumPy 2.6** is supported in `piazzi.scipy.minimize`: with `method="trust-exact"`, SciPy 1.18 and earlier call a function that NumPy 2.6 deprecates, and the warning, an error for code that turns warnings into errors, is silenced.
 
