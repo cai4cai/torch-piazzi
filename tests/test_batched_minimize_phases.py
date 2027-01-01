@@ -298,7 +298,8 @@ def test_registration_on_se3_with_a_shared_scale(method):
     To a tolerance, not bit for bit: the batched exponential of SE(3) rounds differently from one point at a time. HZCG
     often ends "line search failed" at the minimiser there (as single runs do), on a path that this rounding moves:
     its phases are compared with the true poses only (its generators, whose runs can stop elsewhere, by a few
-    1e-5, after max_iter, are left out).
+    1e-5, after max_iter, are left out). The two runs of L-BFGS or BFGS stop on a last step below step_tol = 1e-10, and
+    rounding can give one of them another iteration, so they agree to a few step_tol, not to step_tol itself.
     """
     gen = torch.Generator().manual_seed(0)
     B = 24
@@ -323,7 +324,7 @@ def test_registration_on_se3_with_a_shared_scale(method):
         a = piazzi.minimize_batched(fun, x0, method, vectorised=False, **kwargs)
         assert b.converged.all(), set(b.message)
         torch.testing.assert_close(b.x, T, atol=1e-6, rtol=1e-6)
-        torch.testing.assert_close(b.x, a.x, atol=1e-10, rtol=0)
+        torch.testing.assert_close(b.x, a.x, atol=5e-10, rtol=0)
 
 
 @pytest.mark.parametrize("method", ["lbfgs", "hzcg"])

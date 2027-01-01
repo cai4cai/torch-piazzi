@@ -38,8 +38,14 @@ BUDGET = 1000  # MGH_RESIDUAL_BUDGET, the iterations of the residual solvers in 
 # a batch of one takes the batched path of a batch of three, and the single run's evaluations change as much when its
 # start moves by one ulp in one coordinate.
 BATCH_SENSITIVE = {
-    "lm|mgh.pb9|3",  # Gaussian from 100 x0: 251 evaluations batched; 112 to 606 alone from starts one ulp apart
-    "lm|mgh.pb26|1",  # trigonometric from x0: 59 batched; 37 to 49 alone from starts one ulp apart (unsolved both ways)
+    # Freudenstein and Roth from 100 x0 ends at its other minimum (cost 24.49) every time, but whether it reports so
+    # depends on rounding: batched, converged=True after 56 evaluations; alone, "too many rejected steps in a row"
+    # after 60, and converged=True from one of the four starts one ulp apart.
+    "lm|mgh.pb2|3",
+    "lm|mgh.pb26|1",  # trigonometric from x0: 59 evaluations batched; 37 to 61 alone from starts one ulp apart
+    # Biggs EXP6 with bounds from x0: 830 evaluations batched; 255 to 4,906 alone from starts one ulp apart, all to the
+    # same 7.7 digits. Before #241 the default step cap of 1 hid this: 2,761 from nearly all of them.
+    "gn|mgh.pb18:bounded|1",
     # Brown almost-linear from 100 x0 has two minimisers: batched, trf ends at the local one (cost 0.5, converged, as
     # the benchmark accepts for it); alone, starts one ulp apart end at the optimum (4 of 8) or there (3 of 8).
     "trf|mgh.pb27|3",
