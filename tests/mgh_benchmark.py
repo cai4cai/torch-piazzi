@@ -73,6 +73,13 @@ PLATFORM_SENSITIVE = {
     # The Gaussian from 100 x0: 5.6 digits every time, but 33 to 89 evaluations for a change of x0 by 1e-15 to 1e-13
     # (its third unknown grows from a rounding error). tests/test_lm_stalls.py checks that it is solved.
     "lm|mgh.pb9|3",
+    # Freudenstein and Roth from 100 x0 ends at its other minimum every time, but whether it reports so depends on
+    # rounding: "too many rejected steps in a row" on macOS, converged=True on Linux, and there one or the other from
+    # starts one ulp apart.
+    "lm|mgh.pb2|3",
+    # Biggs EXP6 from 10 x0: unsolved on both, unconverged on macOS and converged=True on Linux, where starts one ulp
+    # apart take 3,546 to 8,267 evaluations and end with 2.2 to 7.8 digits.
+    "hzcg|mgh.pb18|2",
 }
 
 
