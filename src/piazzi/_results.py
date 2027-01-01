@@ -143,6 +143,7 @@ class OptimizeResult:
         converged (bool): whether the run stopped at a minimiser to working precision or an enabled tolerance: on a
             step or decrease below tolerance (``step_tol``, rounding noise, or an
             optimiser's own tolerances), at a zero gradient or one below ``gtol``, or with no free parameters.
+            L-BFGS, BFGS and HZCG also check the gradient where one of your tolerances ends the run.
         message (str): why the run stopped.
         raw (Any): the backend's own result object for third-party wrappers
             (:mod:`piazzi.scipy`), or the optimiser for :class:`torch.optim.Optimizer`

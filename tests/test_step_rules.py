@@ -61,13 +61,177 @@ def test_the_stall_rule_does_not_depend_on_the_units_of_the_loss(method, c):
     assert res.converged and res.fun.item() / c < 1e-12, (res.message, res.fun.item() / c)
 
 
-def test_step_tol_and_xtol_are_off_by_default_and_stay_unconditional():
-    # Your own criteria are enough: they end the run at a point with a large gradient, as they say.
+def test_your_step_tol_ends_the_run_but_does_not_make_it_converged():
+    # Your own criteria are enough to end the run, at a point with a large gradient too, but not to call it converged.
     p = get_problem("scipy.rosen", n=2)
     loss = half_squares(p)
     res = piazzi.lbfgs(loss, p.starts[1].clone(), step_tol=1.0)
-    assert res.converged and res.message == "step below step_tol" and res.fun.item() > 1.0
+    assert not res.converged and res.message == "step below step_tol, but the gradient is not small"
+    assert res.fun.item() > 1.0
     assert piazzi.lbfgs(loss, p.starts[1].clone(), max_iter=5000).fun.item() < 1e-12
+
+
+def moved_by_rounding(x0, count):
+    """``count`` copies of ``x0``, shaped ``(count, n)``, each entry moved by up to 4 units of rounding."""
+    ulps = torch.randint(-4, 5, (count, x0.numel()), generator=torch.Generator().manual_seed(0))
+    return x0 * (1 + torch.finfo(x0.dtype).eps * ulps.to(x0.dtype))
+
+
+def test_a_stop_on_ftol_in_a_flat_valley_is_not_convergence():
+    # #221: from NIST's first start of MGH09, about a quarter of the runs whose starts differ by rounding take a step
+    # at (0.012, 189, 6.9, 4.7) that changes the loss by less than ftol. They reported convergence there, at three
+    # times the minimum. Which starts do depends on the platform, so this takes enough of them for some to do it.
+    p = get_problem("nist.strd.MGH09")
+    x0 = moved_by_rounding(p.starts[0], 48)
+    options = {"max_iter": 500, "max_step": math.inf, "step_tol": 1e-8, "ftol": 1e-14}
+    res = piazzi.minimize_batched(torch.vmap(half_squares(p)), x0, method="lbfgs", options=options)
+    solved = torch.tensor([p.log_relative_error(f.item()) > 4 for f in res.fun])
+    assert solved.any() and (~solved).any()
+    assert not (res.converged & ~solved).any()
+    assert res.converged[solved].all()
+    flat = "function change below ftol, but the gradient is not small"
+    assert flat in {res.message[i] for i in (~solved).nonzero().flatten().tolist()}
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize("options", [{"step_tol": 0.5}, {"xtol": 0.3}, {"ftol": 0.5}, {"step_tol": 1e-6}])
+def test_single_and_batched_runs_agree_on_the_support_of_the_gradient(method, options):
+    # Early stops (not converged) and stops at the minimiser (converged), alone and in the vectorised phases.
+    p = get_problem("scipy.rosen", n=2)
+    loss = lambda x: half_squares(p)(x) + 1.0  # noqa: E731
+    x0 = torch.stack([p.starts[0], p.starts[1], torch.tensor([1.1, 1.2], dtype=D)])
+    options = {"max_iter": 500, **options}
+    batch = piazzi.minimize_batched(torch.vmap(loss), x0, method=method, options=options, vectorised=True)
+    for i, start in enumerate(x0):
+        single = piazzi.minimize(loss, start.clone(), method, options=options)
+        assert (single.converged, single.message) == (bool(batch.converged[i]), batch.message[i])
+        assert single.converged == (options.get("step_tol") == 1e-6), single.message
+
+
+@pytest.mark.parametrize("c", [1e-9, 1.0, 1e9])
+@pytest.mark.parametrize("factor", [1.0, 2.0])
+@pytest.mark.parametrize("bounded", [False, True])
+def test_the_support_of_the_gradient_does_not_depend_on_units(c, factor, bounded):
+    # Coordinates of sizes 1e3 and 1e-3, a loss in any unit, any x_scale, with and without bounds.
+    size = torch.tensor([1e3, 1e-3], dtype=D)
+
+    def loss(x):
+        u = x / size
+        return c * (1 + 0.5 * (u[0] - 1) ** 2 + 5 * (u[1] - u[0] ** 2) ** 2)
+
+    x0 = size * torch.tensor([-1.2, 1.1], dtype=D)
+    options = {"max_iter": 500, "max_step": math.inf, "x_scale": size * factor}
+    if bounded:
+        options["bounds"] = (size * -5, size * 5)
+    done = piazzi.lbfgs(loss, x0, ftol=1e-13, **options)
+    assert done.converged, done.message
+    assert torch.allclose(done.x / size, torch.ones(2, dtype=D), atol=1e-4)
+    early = piazzi.lbfgs(loss, x0, ftol=0.9, **options)
+    assert not early.converged and early.message == "function change below ftol, but the gradient is not small"
+
+
+def test_a_bound_supports_the_convergence_of_a_constrained_minimiser():
+    # The gradient does not vanish at a minimiser on a bound: the projected one does.
+    res = piazzi.lbfgs(
+        lambda x: 1 + 0.5 * (x - 3).square().sum(), torch.zeros(2, dtype=D), bounds=(-1.0, 1.0), ftol=1e-10
+    )
+    assert res.converged and res.x.tolist() == [1.0, 1.0], res.message
+
+
+@pytest.mark.parametrize(("dtype", "step_tol"), [(torch.float64, 1e-6), (torch.float32, 1e-3)])
+@pytest.mark.parametrize("method", METHODS)
+def test_a_loss_that_vanished_supports_your_step_tol(method, dtype, step_tol):
+    # At a zero loss the gradient is large relative to the loss, however close the minimiser is.
+    p = get_problem("scipy.rosen", n=2, dtype=dtype)
+    res = method(half_squares(p), p.starts[0].clone(), step_tol=step_tol, max_iter=500)
+    assert res.converged and torch.allclose(res.x, torch.ones(2, dtype=dtype), atol=1e-3), (res.message, res.x)
+
+
+def run_alone_and_in_a_batch(loss, x0, method="lbfgs", **options):
+    """The result of a single run, whose verdict the batched run of the same problem must share."""
+    options = {"max_step": math.inf, **options}
+    res = piazzi.minimize(loss, x0.clone(), method, options=options)
+    batch = piazzi.minimize_batched(torch.vmap(loss), x0.expand(2, *x0.shape).clone(), method=method, options=options)
+    assert batch.converged.tolist() == [res.converged] * 2 and batch.message == [res.message] * 2
+    return res
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize("offset", [0.0, 1e-6, -1e-6])
+def test_a_constant_near_zero_does_not_hide_a_minimiser(method, offset):
+    # A gradient of 1e-8 is no small fraction of a loss of 1e-6, however close the minimiser is.
+    res = run_alone_and_in_a_batch(
+        lambda x: 0.5 * (x - 3).square().sum() + (x[0] - 3) ** 4 + offset,
+        torch.tensor([1.0, 2.0], dtype=D),
+        method,
+        xtol=1e-6,
+    )
+    assert torch.allclose(res.x, torch.full((2,), 3.0, dtype=D), atol=1e-6)
+    assert res.converged and res.message == "step below step_tol", res.message
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+@pytest.mark.parametrize("options", [{"ftol": 1e-3}, {"step_tol": 1e-2}])
+def test_a_far_start_does_not_support_a_stop_in_a_valley(method, options):
+    # The loss starts at 1e18 and is 5,100 in the valley, at x = (-100, 10003): a vanishing fraction, not a zero loss.
+    loss = half_squares(get_problem("scipy.rosen", n=2))
+    res = run_alone_and_in_a_batch(loss, torch.tensor([-12000.0, 10000.0], dtype=D), method, **options)
+    assert res.fun.item() > 1e3
+    assert not res.converged and res.message.endswith("but the gradient is not small"), res.message
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+def test_an_x_near_zero_does_not_hide_the_gradient(method):
+    # After two short steps from zero, a relative change of x = (3e-6, 2e-4) changes the loss by 8e-5 of it, with a
+    # gradient of 500.
+    weights = torch.tensor([1.0, 100.0], dtype=D)
+    res = run_alone_and_in_a_batch(
+        lambda x: 1 + 0.5 * (weights * (x - 5) ** 2).sum(), torch.zeros(2, dtype=D), method, max_step=1e-4, ftol=1e-3
+    )
+    assert not res.converged and res.message == "function change below ftol, but the gradient is not small"
+
+
+@pytest.mark.parametrize("size", [1.0, 1e-3, 1e-5])
+@pytest.mark.parametrize("x_scale", [False, True])
+def test_bounds_that_are_not_active_do_not_support_a_stop(size, x_scale):
+    # The projected gradient is at most the distance to a bound: 5e-3 for variables of 1e-3, whatever the gradient.
+    def loss(x):
+        u = x / size
+        return 1 + 0.5 * (u[0] - 1) ** 2 + 5 * (u[1] - u[0] ** 2) ** 2
+
+    options = {"ftol": 1e-2, "max_step": math.inf, "bounds": (-5 * size, 5 * size)}
+    if x_scale:
+        options["x_scale"] = size
+    res = piazzi.lbfgs(loss, size * torch.tensor([-1.2, 1.1], dtype=D), **options)
+    assert res.fun.item() > 2
+    assert not res.converged and res.message == "function change below ftol, but the gradient is not small"
+
+
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+def test_a_pose_far_from_the_origin_converges_like_one_near_it(method):
+    # Moving the target along x changes the translation of the pose, not the fit: the slope of a rotation (radians)
+    # has nothing to do with a translation of 5,000.
+    M = piazzi.SE3()
+    g = torch.Generator().manual_seed(0)
+    P = 30 * torch.randn(40, 3, generator=g, dtype=D)
+    noise = 0.5 * torch.randn(40, 3, generator=g, dtype=D)
+    x_scale = torch.tensor([30.0, 30.0, 30.0, 1.0, 1.0, 1.0], dtype=D)
+    verdicts = []
+    for shift in (0.0, 5000.0):
+        T = piazzi.se3_exp(torch.tensor([shift, 1.0, -2.0, 0.2, -0.1, 0.3], dtype=D))
+        Q = P @ T[:3, :3].T + T[:3, 3] + noise
+        x0 = torch.eye(4, dtype=D)
+        x0[:3, 3] = T[:3, 3] + 1
+        res = piazzi.minimize(
+            lambda X, Q=Q: 0.5 * (P @ X[:3, :3].T + X[:3, 3] - Q).square().mean(),
+            x0,
+            method,
+            manifold=M,
+            x_scale=x_scale,
+            options={"ftol": 1e-12, "max_step": math.inf},
+        )
+        verdicts.append((res.converged, res.message))
+    assert verdicts == [(True, "function change below ftol")] * 2
 
 
 def test_a_batch_takes_the_same_rule():

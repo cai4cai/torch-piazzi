@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import warnings
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import replace
@@ -30,6 +32,19 @@ AUTO_HESS = {"trust-exact", "dogleg"}
 GRADIENT_FREE = {"nelder-mead", "powell", "cobyla", "cobyqa"}
 # Auxiliary outputs kept for the derivative-free methods besides the best and the reported point (see _EvaluationMemo).
 RECENT_AUX_LIMIT = 8
+
+
+@contextlib.contextmanager
+def quiet_isfortran_warnings():
+    """Silence NumPy's deprecation of ``numpy.isfortran`` where SciPy itself calls it.
+
+    :func:`scipy.linalg.norm`, which ``trust-exact`` uses, calls it in SciPy 1.18 and earlier, and NumPy 2.6 warns that
+    it is deprecated. Only SciPy can change that, and it did, in https://github.com/scipy/scipy/pull/26590 (SciPy 2.0):
+    drop this filter once the minimum SciPy version includes it.
+    """
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", r"numpy\.isfortran is deprecated", DeprecationWarning, r"scipy\.linalg")
+        yield
 
 
 @logged_backend("scipy")
@@ -403,18 +418,19 @@ def minimize(
 
         scipy_callback = reporting_callback
 
-    res = scipy.optimize.minimize(
-        scipy_fun,
-        t2n(like),
-        method=method,
-        jac=scipy_jac,
-        hess=scipy_hess,
-        hessp=scipy_hessp,
-        bounds=bounds_to_scipy(bounds),
-        callback=scipy_callback,
-        options=options,
-        **kwargs,
-    )
+    with quiet_isfortran_warnings():
+        res = scipy.optimize.minimize(
+            scipy_fun,
+            t2n(like),
+            method=method,
+            jac=scipy_jac,
+            hess=scipy_hess,
+            hessp=scipy_hessp,
+            bounds=bounds_to_scipy(bounds),
+            callback=scipy_callback,
+            options=options,
+            **kwargs,
+        )
     # SciPy's final x is usually the last point evaluated; otherwise evaluate it once more.
     if memo is not None:
         saved = memo(res.x, final=True)

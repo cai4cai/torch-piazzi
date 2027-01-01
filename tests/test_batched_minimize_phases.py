@@ -155,6 +155,16 @@ def test_non_monotone_stop_at_a_last_iterate_that_is_not_the_best_point(method, 
     assert not res.converged.any()
 
 
+@pytest.mark.parametrize("line_search", ["armijo", "strong_wolfe", "hager_zhang"])
+@pytest.mark.parametrize("method", ["lbfgs", "bfgs"])
+def test_a_batch_whose_searches_all_fail_at_once(method, line_search):
+    """With a gradient of the wrong sign no search finds a decrease: the phases raised IndexError on the empty set of
+    accepted steps with the strong Wolfe and Hager-Zhang searches."""
+    fun = lambda x: (2 * x.detach() ** 2 - x**2).sum(-1)  # noqa: E731
+    res = both(fun, torch.ones(3, 2, dtype=torch.float64), method, options={"line_search": line_search})
+    assert not res.converged.any() and all(m.startswith("line search failed") for m in res.message), res.message
+
+
 def test_float32_noise_floor_verdicts():
     """Near a zero residual in float32, runs end on the evidence of a failed search ("step below the resolution of x",
     "step below step_tol" from a near full step): the phases weigh it as the generators do."""

@@ -32,6 +32,14 @@ def run(solver, **kwargs):
 SOLVERS = ["lm", "gn", "dogleg", "lbfgs"]
 
 
+def check_stop(solver, res, message):
+    """The run ended on a loose tolerance: as converged, except L-BFGS, which says that the gradient is not small."""
+    if solver == "lbfgs":
+        assert not res.converged and res.message == f"{message}, but the gradient is not small"
+    else:
+        assert res.converged and res.message == message
+
+
 @pytest.mark.parametrize("solver", SOLVERS)
 def test_tolerances_are_off_by_default(solver):
     base = run(solver)
@@ -61,7 +69,7 @@ def test_gtol_stops_earlier_than_the_default(solver):
 def test_ftol_stops_earlier_than_the_default(solver):
     full = run(solver)
     res = run(solver, ftol=1e-1)
-    assert res.converged and res.message == "function change below ftol"
+    check_stop(solver, res, "function change below ftol")
     assert 0 < res.n_iter < full.n_iter
     assert res.fun >= full.fun
 
@@ -71,7 +79,7 @@ def test_ftol_applies_to_an_accepted_step_only(solver):
     # ftol=2 is met by any accepted step (the change is at most the larger of the two values), so it
     # stops after the first accepted iteration, never at x0.
     res = run(solver, ftol=2.0)
-    assert res.converged and res.message == "function change below ftol"
+    check_stop(solver, res, "function change below ftol")
     assert not torch.equal(res.x, X0) and res.fun < rosenbrock_scalar(X0)
 
 
@@ -79,7 +87,7 @@ def test_ftol_applies_to_an_accepted_step_only(solver):
 def test_xtol_stops_earlier_than_a_tight_step_tol(solver):
     full = run(solver)
     res = run(solver, xtol=1e-2)
-    assert res.converged and res.message == "step below step_tol"
+    check_stop(solver, res, "step below step_tol")
     assert res.n_iter < full.n_iter
     if solver != "lbfgs":  # L-BFGS can take short steps along the valley
         assert torch.allclose(res.x, full.x, atol=0.5)
@@ -209,6 +217,7 @@ def test_lbfgs_ftol_ignores_the_unscaled_first_step():
 def test_lbfgs_reports_the_tolerance_met_on_an_accepted_memory_step(dtype, options, message):
     x0 = torch.tensor([8.0], dtype=dtype)
     res = piazzi.lbfgs(lambda x: 10.0 + 0.5 * x.square().sum(), x0, lr=0.125, **({"step_tol": 0.0} | options))
-    assert res.converged and res.message == message
+    # The tolerance ends the run, but x is far from the minimiser at 0: the gradient does not support a convergence.
+    assert not res.converged and res.message == f"{message}, but the gradient is not small"
     # The first step uses steepest descent; the second moves by 0.984375 with a non-zero loss decrease.
     assert res.n_iter == 2 and res.x.item() == 6.890625
