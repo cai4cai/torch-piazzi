@@ -335,9 +335,11 @@ def test_value_losses_keep_their_dtype_through_a_hand_off(monkeypatch):
     def value_fun(x, t, y):
         return exponential_value(x.double(), t.double(), y.double())
 
-    piazzi.least_squares_system_batched(
-        exponential_system, x0, args=(t, y), value_fun=value_fun, tau=1.0, vectorised=True
-    )
+    def system(x, t, y):  # a fifth of the curvature: the steps overshoot, and are tried again at a minimiser too
+        loss, g, H = exponential_system(x, t, y)
+        return loss, g, 0.2 * H
+
+    piazzi.least_squares_system_batched(system, x0, args=(t, y), value_fun=value_fun, tau=1.0, vectorised=True)
     assert kept_dtypes and set(kept_dtypes) == {torch.float64}
     assert rejected_dtypes and torch.float64 in rejected_dtypes
 

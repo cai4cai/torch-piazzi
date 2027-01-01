@@ -70,6 +70,9 @@ PLATFORM_SENSITIVE = {
     # digits (as unbounded lm|mgh.pb7|1 on macOS). macOS misses the axis by rounding and solves it, 9 digits.
     # Found by PR 186's CI, reproduced in an x86-64 container.
     "lm|mgh.pb7:bounded|1",
+    # The Gaussian from 100 x0: 5.6 digits every time, but 33 to 89 evaluations for a change of x0 by 1e-15 to 1e-13
+    # (its third unknown grows from a rounding error). tests/test_lm_stalls.py checks that it is solved.
+    "lm|mgh.pb9|3",
 }
 
 

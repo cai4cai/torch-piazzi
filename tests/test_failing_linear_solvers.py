@@ -224,7 +224,7 @@ def test_lm_damping_has_no_floor_until_a_solve_fails(damping):
         step_tol=0,
         max_iter=6,
     )
-    assert strengths == pytest.approx([1e-3 / 3**k for k in range(6)], rel=1e-9)
+    assert strengths == pytest.approx([1e-3 * 0.003**k for k in range(6)], rel=1e-9)  # the model is exact
 
 
 @pytest.mark.parametrize("damping", ["identity", "marquardt"])

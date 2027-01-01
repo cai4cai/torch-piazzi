@@ -49,6 +49,9 @@ BATCH_SENSITIVE = {
     # Brown almost-linear from 100 x0 has two minimisers: batched, trf ends at the local one (cost 0.5, converged, as
     # the benchmark accepts for it); alone, starts one ulp apart end at the optimum (4 of 8) or there (3 of 8).
     "trf|mgh.pb27|3",
+    # The Gaussian from 100 x0: 5.6 digits every time, but 33 to 89 evaluations for a change of x0 by 1e-15 to 1e-13
+    # (its third unknown grows from a rounding error). tests/test_lm_stalls.py checks that it is solved.
+    "lm|mgh.pb9|3",
 }
 
 

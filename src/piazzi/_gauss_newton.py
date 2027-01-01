@@ -227,7 +227,8 @@ def gauss_newton(
 
     - ``method="lm"`` (Levenberg-Marquardt): step ``-(H + lam D)^{-1} g``, with ``lam``
       initialised from ``tau`` and updated from the gain ratio (actual / predicted
-      decrease) by Nielsen's rule. Damping grows after each rejection up to the largest
+      decrease) by Nielsen's rule, which divides it by 3 at most, or multiplied by 0.003 after a step
+      whose decrease the model predicted to within 1 %. Damping grows after each rejection up to the largest
       ridge that ``solve_dtype`` can hold. If the solve fails (``torch.linalg.LinAlgError``:
       damping lost in the rounding of a singular ``H``), it grows at once to at least machine
       epsilon in the solve dtype times the largest curvature, and accepted steps no longer lower
@@ -506,7 +507,7 @@ def gauss_newton(
         >>> system = piazzi.residual_model(lambda p: p[0] * torch.exp(-p[1] * t) - y)
         >>> res = piazzi.gauss_newton(system, torch.tensor([1.0, 1.0], dtype=torch.float64))
         >>> res.x
-        tensor([2.0000, 3.0000], dtype=torch.float64)
+        tensor([2., 3.], dtype=torch.float64)
     """
     if method not in ("gn", "lm"):
         raise ValueError("method must be 'gn' or 'lm'")

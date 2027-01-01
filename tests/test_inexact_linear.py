@@ -188,18 +188,19 @@ def test_cg_breakdown_counts_the_iterations_made():
 @pytest.mark.parametrize("method", ["gn", "lm"])
 def test_inexact_distance_check_falls_back_to_the_ridged_step_on_a_singular_h(method):
     pytest.importorskip("torchsparsegradutils")
-    # Two copies of one parameter: H is singular, so the undamped solve has no small residual.
-    target = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
+    # Two copies of one parameter: H is singular, so the undamped solve has no small residual. The residuals are not all
+    # zero at the minimiser, x[0] + x[1] = 2.12: the gradient there is a rounding error, not exactly zero, which would
+    # end the run before the check.
     res = piazzi.least_squares(
-        lambda x: torch.stack([x[0] + x[1] - 2.0, x[2] - 3.0, 0.5 * (x[0] + x[1]) - 1.0]),
+        lambda x: torch.stack([x[0] + x[1] - 2.0, x[2] - 3.0, 0.5 * (x[0] + x[1]) - 1.3]),
         torch.zeros(3, dtype=torch.float64),
         method=method,
         linear_solver=piazzi.cg_solver(preconditioner=None, tol=1e-12),
         inexact_linear=True,
         gtol=0.0,
         ftol=0.0,
-        step_tol=1e-8,
+        step_tol=1e-6,
     )
     assert res.converged and "step below step_tol" in res.message, res.message
-    assert res.x[0].item() + res.x[1].item() == pytest.approx(2.0, abs=1e-6)
-    assert res.x[2].item() == pytest.approx(target[2].item(), abs=1e-6)
+    assert res.x[0].item() + res.x[1].item() == pytest.approx(2.12, abs=1e-6)
+    assert res.x[2].item() == pytest.approx(3.0, abs=1e-6)
