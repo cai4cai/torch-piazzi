@@ -212,37 +212,3 @@ def test_lm_counts_a_searched_repeated_point_as_a_rejection():
     )
     assert not res.converged and res.message == "too many rejected steps in a row"
     assert res.n_iter == 5
-
-
-@pytest.mark.parametrize("damping", ["identity", "marquardt"])
-def test_levenberg_marquardt_resumed_at_its_start_is_the_uninterrupted_run(damping):
-    """The hand-off of the batched phases resumes the generator from a state: from the state at x0 (evaluated, damping
-    set from tau, no trial yet), the run is the uninterrupted one, bit for bit."""
-    from piazzi._levenberg_marquardt import LevenbergMarquardtResume
-    from piazzi._local_quadratic_model import LocalQuadraticModel
-    from piazzi._requests import requests_of, run
-    from piazzi._trust_region import Resume
-
-    t = torch.linspace(0, 1, 20, dtype=torch.float64)
-    y = 2 * torch.exp(-3 * t) + 0.01 * torch.sin(40 * t)
-    system = piazzi.residual_model(lambda p: p[0] * torch.exp(-p[1] * t) - y)
-    x0 = torch.tensor([1.0, 0.5], dtype=torch.float64)
-    alone = piazzi.gauss_newton(system, x0, damping=damping)
-    start = LocalQuadraticModel._from_system_output(system(x0.clone()), False)._as_normal()
-    loss, H = start.loss, start.H
-    model = LocalQuadraticModel(loss, start.g, H)
-    lam = 1e-3 * (H.diagonal().max().item() if damping == "identity" else 1.0)
-    state = LevenbergMarquardtResume(
-        Resume(x0.clone(), loss, None, model, 0, 0, None, True, 1, 0, (x0.clone(), loss)),
-        lam=lam,
-        nu=2.0,
-        curvature_seen=None,
-        pred_first=float("inf"),
-        first_x=None,
-        step=None,
-        point=None,
-    )
-    resumed = run(requests_of(piazzi.gauss_newton)(system, x0, damping=damping, _resume=state))
-    assert torch.equal(resumed.x, alone.x) and resumed.message == alone.message
-    assert (resumed.n_iter, resumed.n_system, resumed.n_fun) == (alone.n_iter, alone.n_system, alone.n_fun)
-    assert torch.equal(resumed.recorded_best_x, alone.recorded_best_x)

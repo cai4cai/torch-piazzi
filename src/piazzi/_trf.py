@@ -23,7 +23,7 @@ from typing import Any
 import torch
 
 from ._arguments import check_choice, check_tolerances
-from ._bounds import first_bound, in_box, make_strictly_feasible, parse_strict_bounds, rows_in_box
+from ._bounds import first_bound, in_box, make_strictly_feasible, parse_strict_bounds, rows_in_box, strict_bound_rows
 from ._evaluation import SystemEvaluator
 from ._linear_solvers import LinearSolver, resolve_linear_solver
 from ._manifolds import Manifold
@@ -57,7 +57,7 @@ from ._tensors import (
     transfer,
     underflow_safe_norm,
 )
-from ._trust_region import Subspace
+from ._trust_region import Subspace, subspace_rows
 
 __all__ = ["TrustRegionReflectivePhases", "trf"]
 
@@ -235,6 +235,26 @@ def _scale_model(x, g, lb, ub, scale_inv, bounded, size=None):
     v, dv = _cl_scaling(x, g, lb, ub, size)
     d = torch.where(dv != 0, v * scale_inv, v).sqrt() * scale
     return max_lane(g * v), d, g * dv * scale, d * g
+
+
+# The ridges that the subspace solver tries in turn, relative to the curvature.
+RIDGES = (0.0, *(10.0**k for k in range(-10, 1, 2)))
+
+
+def _reg_term(scaled, radius):
+    """SciPy's regularisation of the subspace solver's Gauss-Newton step, for one problem or one per row.
+
+    The decrease that the model predicts for the Cauchy step in the region, over the squared radius.
+    """
+
+    def rule(norm, a, b, c, radius):
+        if norm == 0:  # a scaled gradient of zero: the run stops before using the model
+            return (0.0,)
+        _, ag_value = _minimize_quadratic_1d(a, b, c, 0.0, radius / norm)
+        return (max(-ag_value / radius / radius, 0.0),)  # not radius**2, which underflows below about 1e-162
+
+    ag_h = -scaled.g_h
+    return _by_row(rule, lane(safe_norm(ag_h)), *scaled.along(ag_h), radius)[0]
 
 
 def _eigenbasis(H, d, diag_h, g_h):
@@ -615,10 +635,10 @@ def trf(
             else:
                 bh_diag = self.d**2 * mc.diag() + diag_h
                 unit = max(bh_diag.mean().item(), torch.finfo(gc.dtype).tiny)
-                reg = self._reg_term(radius)
+                reg = _reg_term(self.scaled, num(radius)).item()
                 # A singular H (and no regularisation) makes the linear solve fail, or return a step that is
                 # not a descent direction: retry with a ridge that grows from 1e-10 of the curvature.
-                for extra in (0.0, *(unit * 10.0**k for k in range(-10, 1, 2))):
+                for extra in (unit * factor for factor in RIDGES):
                     try:
                         gn = solve(mc, (diag_h + reg + extra) / self.d**2)
                     except LINALG_ERROR:
@@ -632,15 +652,6 @@ def trf(
             if self.gn_h is not None:
                 self.gn_norm = underflow_safe_norm(self.gn_h)
                 self.gn_pred = -self.scaled.value(self.gn_h)
-
-        def _reg_term(self, radius):
-            ag_h = -self.scaled.g_h
-            g_h_norm = underflow_safe_norm(ag_h)
-            if g_h_norm == 0:  # a scaled gradient of zero: the run stops before using the model
-                return 0.0
-            a, b, c = (v.item() for v in self.scaled.along(ag_h))
-            _, ag_value = _minimize_quadratic_1d(a, b, c, 0.0, radius / g_h_norm)
-            return max(-ag_value / radius / radius, 0.0)  # not radius**2, which underflows below about 1e-162
 
         def tr_step(self, radius):
             """The trust-region step in the hat variables."""
@@ -801,9 +812,10 @@ def trf(
 class _PhaseModel:
     """Each problem's linearisation in the scaled variables (:class:`_Scaled`), with ``H`` diagonalised.
 
-    ``newton`` says whether ``B_h`` has full rank, and ``gn_h``, its norm, its predicted decrease and ``distance``
-    (``d gn_h``, the Gauss-Newton step in ``x``) hold only there. ``alpha`` is the multiplier of the last step from the
-    point, NaN for none.
+    ``newton`` says whether there is a Gauss-Newton step (``B_h`` has full rank, or with the subspace solver a solve
+    gave one), and ``gn_h``, its norm, its predicted decrease and ``distance`` (``d gn_h``, that step in ``x``) hold
+    only there; ``is_distance`` whether it estimates the distance to the minimiser. ``alpha`` is the multiplier of the
+    last step from the point, NaN for none (``lam``, ``V``, ``gt`` and ``alpha`` are those of the exact solver).
     """
 
     scale_inv: torch.Tensor
@@ -816,6 +828,7 @@ class _PhaseModel:
     gn_h: torch.Tensor
     distance: torch.Tensor
     newton: torch.Tensor
+    is_distance: torch.Tensor
     gn_norm: torch.Tensor
     gn_pred: torch.Tensor
     theta: torch.Tensor
@@ -842,12 +855,13 @@ class _PhaseRegion:
 class TrustRegionReflectivePhases(SystemPhases):
     """Trust Region Reflective as vectorised phases (:class:`piazzi._batch_driver.PhaseProgram`), bounds included.
 
-    The loop of :func:`piazzi.trf` with the exact subproblem solver, for the problems at the same stage together: the
-    Coleman-Li scaling and one batched eigendecomposition at each new point; the Gauss-Newton step, or the step on the
-    trust-region boundary, whose root findings (:func:`_more_root`, one generator per problem) are answered together;
-    with bounds, the reflected and Cauchy steps; and the acceptance test, the radius update and the stops. Every rule of
-    the runs it covers is here, so no problem is handed to its generator. The rules are those of a single run, the
-    functions of tensors of this module and of :mod:`piazzi._stopping`.
+    The loop of :func:`piazzi.trf` for the problems at the same stage together: the Coleman-Li scaling at each new
+    point; the Gauss-Newton step, or the step on the trust-region boundary, with the exact subproblem solver (one
+    batched eigendecomposition, and root findings, :func:`_more_root`, one generator per problem, that are answered
+    together) or the subspace one (batched solves, and :func:`piazzi._trust_region.subspace_rows`); with bounds, the
+    reflected and Cauchy steps; and the acceptance test, the radius update and the stops. Every rule of a single run is
+    here, so no problem is handed to its generator. The rules are the functions of tensors of this module and of
+    :mod:`piazzi._stopping`.
 
     ``bounds`` are the lower and upper bounds, one flat row per problem, or ``None``; ``settings`` the keyword arguments
     of :func:`piazzi.trf` with their defaults.
@@ -867,12 +881,7 @@ class TrustRegionReflectivePhases(SystemPhases):
             "damping",
         }
     )
-    BOUNDS = True
-
-    @staticmethod
-    def refuses(settings: dict[str, Any]) -> str | None:
-        """Why the phases do not cover a run with these ``settings``, or None if they do."""
-        return "tr_solver='subspace'" if settings.get("tr_solver") == "subspace" else None
+    bound_rows = staticmethod(strict_bound_rows)
 
     def __init__(self, driver, x: torch.Tensor, *, settings: dict[str, Any], bounds=None, **kwargs):
         self.bounded = bounds is not None
@@ -882,6 +891,7 @@ class TrustRegionReflectivePhases(SystemPhases):
         super().__init__(driver, x, settings=settings, **kwargs)
         self.initial_radius, self.first_trial = settings["initial_radius"], settings["first_trial"]
         self.marquardt = settings["damping"] == "marquardt"
+        self.subspace = settings["tr_solver"] == "subspace"
         g, H, batch, f64 = self.point.g, self.point.H, x.shape[0], torch.float64
         # The bounds on the solve side, where the steps are made (on a manifold these are tangent, without bounds).
         self.lb_h = transfer(self.lb, g.device, g.dtype) if self.bounded else torch.full_like(g, -math.inf)
@@ -897,6 +907,7 @@ class TrustRegionReflectivePhases(SystemPhases):
             gn_h=torch.zeros_like(g),
             distance=torch.zeros_like(g),
             newton=torch.zeros(batch, dtype=torch.bool),
+            is_distance=torch.zeros(batch, dtype=torch.bool),
             gn_norm=torch.zeros(batch, dtype=f64),
             gn_pred=torch.zeros(batch, dtype=f64),
             theta=torch.zeros(batch, dtype=f64),
@@ -987,23 +998,61 @@ class TrustRegionReflectivePhases(SystemPhases):
         return _Scaled(rows.take(m.d), rows.take(m.g_h), rows.take(m.diag_h), lambda v: self._product(H, v))
 
     def _linearise(self, rows):
-        """Diagonalise each new model, and take its Gauss-Newton step where it has full rank."""
+        """Take each new model's Gauss-Newton step, where it has one; for the exact solver, diagonalise the model."""
         if not len(rows):
             return
         m, scaled = self.model, self._scaled(rows)
+        if self.subspace:
+            distance, newton, is_distance = self._solved_step(rows, scaled)
+            self._put_newton(rows, scaled, distance / scaled.d, distance, newton, is_distance)
+            return
         lam, V, gt, newton = _eigenbasis(rows.take(self.point.H), scaled.d, scaled.diag_h, scaled.g_h)
         gn_h = torch.where(newton.to(lam.device)[:, None], -_times(V, gt / lam), 0.0)
         for kept, value in (
             (m.lam, lam),
             (m.V, V),
             (m.gt, gt),
+        ):
+            rows.put(kept, value)
+        self._put_newton(rows, scaled, gn_h, scaled.d * gn_h, newton, newton)
+
+    def _put_newton(self, rows, scaled: _Scaled, gn_h, distance, newton, is_distance) -> None:
+        m = self.model
+        for kept, value in (
             (m.newton, newton),
+            (m.is_distance, is_distance),
             (m.gn_h, gn_h),
-            (m.distance, scaled.d * gn_h),
+            (m.distance, distance),
             (m.gn_norm, lane(safe_norm(gn_h))),
             (m.gn_pred, -scaled.value(gn_h)),
         ):
             rows.put(kept, value)
+
+    def _solved_step(self, rows, scaled: _Scaled) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The regularised Gauss-Newton step of each new model in ``x`` (0 without one), for the subspace solver.
+
+        Also where there is one, and where its ridge is light enough to estimate the distance to the minimiser.
+        """
+        g, H = rows.take(self.point.g), rows.take(self.point.H)
+        d2 = scaled.d**2
+        mean = lane((d2 * H.diagonal(dim1=-2, dim2=-1) + scaled.diag_h).mean(-1))
+        unit = mean.clamp(min=torch.finfo(g.dtype).tiny)
+        reg = _reg_term(scaled, rows.take(self.region.radius))
+        step = torch.zeros_like(g)
+        newton, light = torch.zeros(len(rows), dtype=torch.bool), torch.zeros(len(rows), dtype=torch.bool)
+        for factor in RIDGES:  # as a single run: the ridge grows while the solve fails or gives no descent step
+            asking = ~newton
+            if not bool(asking.any()):
+                break
+            on, ridge = asking.to(g.device), reg + unit * factor
+            damp = (scaled.diag_h + per_row(reg, g) + per_row(unit * factor, g)) / d2
+            d, info = torch.linalg.solve_ex(H[on] + torch.diag_embed(damp[on]), -g[on])
+            ok = (info == 0).cpu() & torch.isfinite(d).all(-1).cpu() & (self._dot(g[on], d) < 0)
+            found = asking.nonzero()[:, 0][ok]
+            step[found.to(g.device)] = d[ok.to(g.device)]
+            newton[found] = True
+            light[found] = (ridge <= 1e-3 * unit)[found]
+        return step, newton, light
 
     def _region_step(self, rows) -> torch.Tensor:
         """Each problem's step in its trust region: the Gauss-Newton step where it fits, or one on the boundary."""
@@ -1014,7 +1063,18 @@ class TrustRegionReflectivePhases(SystemPhases):
         rows.where(inside).put(m.alpha, 0.0)
         cut = rows.where(~inside)
         if len(cut):
-            p_h[(~inside).to(p_h.device)] = self._boundary_step(cut, newton[~inside], radius[~inside])
+            step = self._subspace_step if self.subspace else self._boundary_step
+            p_h[(~inside).to(p_h.device)] = step(cut, newton[~inside], radius[~inside])
+        return p_h
+
+    def _subspace_step(self, rows, newton: torch.Tensor, radius: torch.Tensor) -> torch.Tensor:
+        """Each problem's subspace step to the boundary, or the one along the gradient where there is none."""
+        g_h = rows.take(self.model.g_h)
+        p_h = per_row(-(radius / lane(safe_norm(g_h))), g_h) * g_h
+        if bool(newton.any()):
+            at, on = rows.where(newton), newton.to(g_h.device)
+            steps, found = subspace_rows(g_h[on], at.take(self.model.gn_h), self._scaled(at).bh, radius[newton])
+            p_h[on] = torch.where(found.to(g_h.device)[:, None], steps, p_h[on])
         return p_h
 
     def _boundary_step(self, rows, newton: torch.Tensor, radius: torch.Tensor) -> torch.Tensor:
@@ -1081,7 +1141,7 @@ class TrustRegionReflectivePhases(SystemPhases):
                 radius, theta = o.take(region.radius), o.take(self.model.theta)
                 step = _constrained_step(self._scaled(o), x_h[out], lb[out], ub[out], p[out], p_h[out], radius, theta)
                 p[out], p_h[out], pred[out.cpu()] = step
-        x_new = self._retract(x, p)
+        x_new = self._retract(rows, x, p)
         if self.bounded:
             x_new = make_strictly_feasible(x_new, rows.take(self.lb), rows.take(self.ub))
         first = rows.take(region.rejections) == 0
@@ -1140,17 +1200,18 @@ class TrustRegionReflectivePhases(SystemPhases):
         """Move each problem to its accepted trial, and the stops there."""
         if not len(rows):
             return
-        x, distance = rows.take(self.point.x), rows.take(self.model.distance)
-        x_gn = self._retract(x, distance) if self.xtol > 0 else x
-        close = rows.take(self.model.newton) & self._step_small(x, max_lane(distance), x_gn)
+        distance = rows.take(self.model.distance)
+        close = rows.take(self.model.is_distance) & self._short(rows, distance)
         ftol_hit = function_change_small(self.ftol, rows.take(self.point.f_val), fn) & ~close
         stalled = stalled & ~close & ~ftol_hit
         it = self._move(rows, lane(reply.loss), reply)
         rows.put(self.region.rejections, 0)
         rows.put(self.region.has_rejected, False)
+        stop = self._notify(rows, True, it)
         self.driver.finish(rows.where(close), True, "step below step_tol", it[close])
         self.driver.finish(rows.where(ftol_hit), True, "function change below ftol", it[ftol_hit])
         self.driver.finish(rows.where(stalled), True, "predicted decrease below rounding noise", it[stalled])
+        self._stop(rows, stop, it)
 
     def _reject(self, rows, fn, stalled, radius):
         """Count each rejected trial, and the stops after it."""
@@ -1167,8 +1228,9 @@ class TrustRegionReflectivePhases(SystemPhases):
         region.rejections[rows.idx] += 1
         self.point.it[rows.idx] += 1
         it = rows.take(self.point.it)
-        judged = rows.take(m.newton) & torch.isfinite(fn) & ~stalled
-        still = judged & unmoved(self.manifold, x, self._retract(x, rows.take(m.distance)), batch=True)
+        stop = self._notify(rows, False, it)
+        judged = rows.take(m.is_distance) & torch.isfinite(fn) & ~stalled
+        still = judged & unmoved(self.manifold, x, self._retract(rows, x, rows.take(m.distance)), batch=True)
         noisy = judged & ~still & below_noise(rows.take(m.gn_pred), fn, rows.take(self.point.f_val), self.loss_dtype)
         going = ~stalled & ~still & ~noisy
         collapsed = going & ~(radius > 0)
@@ -1179,3 +1241,4 @@ class TrustRegionReflectivePhases(SystemPhases):
         self.driver.finish(rows.where(still), True, "step below the resolution of x", it[still])
         self.driver.finish(rows.where(collapsed), False, "trust region collapsed", it[collapsed])
         self.driver.finish(rows.where(stuck), False, "too many rejected steps in a row", it[stuck])
+        self._stop(rows, stop, it)

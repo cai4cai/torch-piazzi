@@ -158,10 +158,13 @@ def ceres_step(t: float, f0: float, slope: float, f_t: float) -> float:
     :func:`quadratic_step` within ``[1e-3 t, 0.6 t]``, and half of ``t`` when ``f_t`` is not finite (Ceres's invalid
     sample). ``f0`` and ``slope`` are the loss and its derivative along the path at ``0``.
     """
-    if not math.isfinite(f_t):
-        return 0.5 * t
-    step = quadratic_step(num(t), num(f_t), num(f0), num(slope), (CERES_MAX_CONTRACTION, CERES_MIN_CONTRACTION))
-    return float(step)
+    return float(ceres_steps(num(t), num(f0), num(slope), num(f_t))) if math.isfinite(f_t) else 0.5 * t
+
+
+def ceres_steps(t: Any, f0: Any, slope: Any, f_t: Any) -> Any:
+    """:func:`ceres_step` on float64 tensors with one entry per problem."""
+    step = quadratic_step(t, f_t, f0, slope, (CERES_MAX_CONTRACTION, CERES_MIN_CONTRACTION))
+    return torch.where(torch.isfinite(f_t), step, 0.5 * t)
 
 
 def ceres_armijo(f: float, f0: float, t: float, slope: float) -> bool:
@@ -170,7 +173,15 @@ def ceres_armijo(f: float, f0: float, t: float, slope: float) -> bool:
     ``f <= f0 + 1e-4 t slope`` and ``f < f0``, which rounding can hide when ``t slope`` is below an ulp of ``f0``; a
     non-finite ``f`` never passes.
     """
-    return math.isfinite(f) and f < f0 and f <= f0 + CERES_SUFFICIENT_DECREASE * t * slope
+    return math.isfinite(f) and bool(ceres_sufficient(f, f0, t, slope))
+
+
+def ceres_sufficient(f: Any, f0: Any, t: Any, slope: Any) -> Any:
+    """:func:`ceres_armijo` for a finite ``f``, on numbers or on float64 tensors with one entry per problem.
+
+    ``-inf`` passes: the caller tests that the loss is finite.
+    """
+    return (f < f0) & (f <= f0 + CERES_SUFFICIENT_DECREASE * t * slope)
 
 
 def projected_armijo_steps(
@@ -415,8 +426,11 @@ class NonmonotoneRows:
             rows.put(column, f if column.ndim == 1 else f[:, None].expand(-1, column.shape[1]))
         rows.put(self.weight, 1.0)
 
-    def accept(self, rows, x_new: torch.Tensor, f: torch.Tensor, dtype: torch.dtype) -> None:
-        """Note the accepted points ``x_new`` with losses ``f``: the reference loss and the point to return."""
+    def accept(self, rows, x_new: torch.Tensor, f: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Note the accepted points ``x_new`` with losses ``f``: the reference loss and the point to return.
+
+        Returns which of them are now the points to return.
+        """
         if self.gll:
             window = torch.cat([rows.take(self.recent)[:, 1:], f[:, None]], 1)
             rows.put(self.recent, window)
@@ -431,6 +445,7 @@ class NonmonotoneRows:
         better = rows.where(best)
         better.put(self.point_x, x_new[best])
         better.put(self.point_f, f[best])
+        return best
 
     def finish(self, columns: dict[str, Any], x: torch.Tensor, converged: torch.Tensor, messages: list[str]) -> None:
         """Put the point each problem returned into the result ``columns``, given its last iterate ``x``.

@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Protocol
 
 import torch
 
@@ -33,9 +34,9 @@ from ._stopping import (
     start_verdict,
     trial_small,
 )
-from ._tensors import flag, num, retract, transfer
+from ._tensors import dot, flag, lane, num, per_row, retract, transfer
 
-__all__ = ["Resume", "Step", "Subspace", "Trial", "TrustRegionStrategy", "predicted_decrease", "trust_region"]
+__all__ = ["Step", "Subspace", "Trial", "TrustRegionStrategy", "predicted_decrease", "subspace_rows", "trust_region"]
 
 
 def predicted_decrease(mc: LocalQuadraticModel, s: torch.Tensor) -> float:
@@ -124,41 +125,6 @@ class Trial:
     rho_path: float
 
 
-@dataclass
-class Resume:
-    """The state of a run of :func:`trust_region` at the start of an iteration, from which it continues.
-
-    What a batched run's vectorised phases (:class:`piazzi._trust_region_phases.TrustRegionPhases`) hand to the
-    generator of a problem that leaves them: the loop then runs that iteration and the rest as if it had run from the
-    start, with the counts and the lowest loss recorded so far.
-
-    Attributes:
-        x (Tensor): the current point, flat.
-        f (Tensor): its loss.
-        aux (Any): its auxiliary output.
-        model (LocalQuadraticModel): its model, on the solve side.
-        iteration (int): the iteration to run next.
-        rejections (int): the rejections in a row so far.
-        rejected (tuple, optional): the last rejected trial since the last accepted one: its point (before the line
-            search), its loss and its direction.
-        full_first (bool): whether the next first trial from a linearisation evaluates the full system.
-        n_system (int): the evaluations of the system so far. n_fun (int): the value-only ones.
-        recorded_best (tuple, optional): the lowest finite loss evaluated so far and its point, ``(x, loss)``.
-    """
-
-    x: torch.Tensor
-    f: torch.Tensor
-    aux: Any
-    model: LocalQuadraticModel
-    iteration: int
-    rejections: int
-    rejected: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
-    full_first: bool
-    n_system: int
-    n_fun: int
-    recorded_best: tuple[torch.Tensor, torch.Tensor] | None
-
-
 class TrustRegionStrategy(Protocol):
     """How a trust-region method computes its step and adapts its radius or damping (Ceres's ``TrustRegionStrategy``).
 
@@ -229,7 +195,6 @@ def trust_region(
     monotone: bool,
     solve_device: str | torch.device,
     solve_dtype: torch.dtype,
-    resume: Resume | None = None,
 ) -> Requests[OptimizeResult]:
     """Run a trust-region method from ``x`` (already checked against ``limits``) with ``strategy``.
 
@@ -243,22 +208,11 @@ def trust_region(
     trial that was accepted at ``a = 1``, without backtracking). A trial point equal to the last rejected one reuses its
     loss and is never accepted itself; the projected search still runs from it unless the direction repeats too.
 
-    With ``resume``, the run continues from that state (the strategy holds its own, set up by its solver): the start
-    is neither evaluated nor checked again, ``strategy.start`` is not called, and the counts and the lowest loss
-    recorded are those of the state.
-
     A generator of evaluation requests (:mod:`piazzi._requests`), which returns the result.
     """
     eval_sys, eval_trial = evaluator.request_system, evaluator.request_trial
     bounded = limits is not None
-    if resume is None:
-        f, aux, mc = yield from eval_sys(x)
-    else:
-        x, f, aux, mc = resume.x, resume.f, resume.aux, resume.model
-        run.counts.n_system, run.counts.n_fun = resume.n_system, resume.n_fun
-        if resume.recorded_best is not None:
-            best_x, best_loss = resume.recorded_best
-            run.recorded_best = best_x.reshape(run.shape).clone(), best_loss.clone(), best_loss.item()
+    f, aux, mc = yield from eval_sys(x)
 
     def result(n_iter: int, converged: bool, message: str) -> OptimizeResult:
         return run.result(x, f, aux, n_iter, converged, message)
@@ -266,22 +220,19 @@ def trust_region(
     def notify(it: int, f_start: torch.Tensor, accepted: bool) -> bool:
         return run.notify(it, x, f, f_start, aux, accepted)
 
-    first_iteration, rejections = 0, 0
+    rejections = 0
     # The last rejected trial: its point (before the line search), its loss there, and its direction.
     rejected: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-    if resume is None:
-        if (verdict := start_verdict(f, mc.g.numel(), limits)) is not None:
-            return result(0, *verdict)
-        strategy.start(mc)
-    else:
-        first_iteration, rejections, rejected = resume.iteration, resume.rejections, resume.rejected
+    if (verdict := start_verdict(f, mc.g.numel(), limits)) is not None:
+        return result(0, *verdict)
+    strategy.start(mc)
     new_model = True
     box: Box | None = None  # with bounds, the bounds as the current model sees them
     # Whether the first trial from a linearisation evaluates the full system: a bet that it is accepted.
-    full_first = first_trial != "value" if resume is None else resume.full_first
+    full_first = first_trial != "value"
     aux_new = aux
     f_val = f.item()  # the loss of the current point, read once: kept until the point changes
-    for it in range(first_iteration, max_iter):
+    for it in range(max_iter):
         f_start = f
         if new_model:
             # Checks H (the evaluator formed it, and mc keeps it), not J: J^T J can overflow where J is finite.
@@ -494,14 +445,96 @@ def trust_region(
     return result(max_iter, False, "max_iter reached")
 
 
+Matrix2 = list[list[float]]  # a (2, 2) matrix, as nested lists
+
+
+def _boundary_polynomial(B: Matrix2, g: list[float], radius: float) -> list[float] | None:
+    """The polynomial whose roots give the stationary points of a model of two variables on a circle, or ``None``.
+
+    Stationary points satisfy ``(B + y I) x = -g`` with ``|x| = radius``, which gives a polynomial of degree four in
+    ``y`` (see Ceres's ``MakePolynomialForBoundaryConstrainedProblem``): its coefficients, the highest degree first.
+    ``None`` if one is not finite.
+    """
+    (b00, b01), (b10, b11) = B
+    g0, g1 = g
+    det_b, tr_b, r2 = b00 * b11 - b01 * b10, b00 + b11, radius * radius
+    adj = ((b11, -b01), (-b10, b00))
+    adj_g = (adj[0][0] * g0 + adj[0][1] * g1, adj[1][0] * g0 + adj[1][1] * g1)
+    poly = [
+        r2,
+        2.0 * r2 * tr_b,
+        r2 * (tr_b * tr_b + 2.0 * det_b) - (g0 * g0 + g1 * g1),
+        -2.0 * (g0 * adj_g[0] + g1 * adj_g[1] - r2 * det_b * tr_b),
+        r2 * det_b * det_b - (adj_g[0] * adj_g[0] + adj_g[1] * adj_g[1]),  # not ** 2, which raises on overflow
+    ]
+    return poly if all(math.isfinite(c) for c in poly) else None
+
+
+def _companion(polynomials: list[list[float]]) -> torch.Tensor:
+    """The companion matrices of polynomials of degree four, whose eigenvalues are their roots: ``(k, 4, 4)``."""
+    companion = torch.zeros(len(polynomials), 4, 4, dtype=torch.float64, device="cpu")
+    companion[:, 1:, :-1] = torch.eye(3, dtype=torch.float64, device="cpu")
+    coefficients = torch.tensor(polynomials, dtype=torch.float64, device="cpu")
+    companion[:, :, -1] = -coefficients[:, 1:].flip(-1) / coefficients[:, :1]
+    return companion
+
+
+def _boundary_minimum(B: Matrix2, g: list[float], radius: float, roots: list[float]) -> tuple[float, float] | None:
+    """The minimiser of the model on the circle of ``radius``, from the real parts of the polynomial's ``roots``."""
+    (b00, b01), (b10, b11) = B
+    g0, g1 = g
+    best, best_value = None, math.inf
+    for y in roots:
+        det = (b00 + y) * (b11 + y) - b01 * b10
+        if det == 0 or not math.isfinite(det):
+            continue
+        x0 = -((b11 + y) * g0 - b01 * g1) / det
+        x1 = -(-b10 * g0 + (b00 + y) * g1) / det
+        n = math.hypot(x0, x1)
+        if not (n > 0 and math.isfinite(n)):
+            continue
+        x0, x1 = x0 * radius / n, x1 * radius / n  # project onto the boundary
+        value = 0.5 * (x0 * (b00 * x0 + b01 * x1) + x1 * (b10 * x0 + b11 * x1)) + g0 * x0 + g1 * x1
+        if value < best_value:
+            best, best_value = (x0, x1), value
+    return best
+
+
+def _optimal_on_boundary(B: Matrix2, g: list[float], x: tuple[float, float]) -> bool:
+    """First-order optimality on the circle: ``B x + g`` must point against ``x`` (Ceres checks the angle)."""
+    (b00, b01), (b10, b11) = B
+    grad = (b00 * x[0] + b01 * x[1] + g[0], b10 * x[0] + b11 * x[1] + g[1])
+    denom = math.hypot(*x) * math.hypot(*grad)
+    return denom > 0 and not -(x[0] * grad[0] + x[1] * grad[1]) / denom < COSINE_THRESHOLD
+
+
+def _subspace_minima(B: list[Matrix2], g: list[list[float]], radius: list[float]) -> list[tuple[float, float] | None]:
+    """The coordinates of each model's step on its circle, or ``None`` where the caller should take a traditional one.
+
+    The eigenvalues of all the companion matrices come from one call.
+    """
+    polynomials = [_boundary_polynomial(*model) for model in zip(B, g, radius, strict=True)]
+    solvable = [poly for poly in polynomials if poly is not None]
+    if not solvable:
+        return [None] * len(polynomials)
+    roots = iter(torch.linalg.eigvals(_companion(solvable)).real.tolist())
+    minima = []
+    for poly, b, gradient, r in zip(polynomials, B, g, radius, strict=True):
+        x = None if poly is None else _boundary_minimum(b, gradient, r, next(roots))
+        minima.append(x if x is not None and _optimal_on_boundary(b, gradient, x) else None)
+    return minima
+
+
+COSINE_THRESHOLD = 0.99  # Ceres: kCosineThreshold
+PARALLEL = 1e-10  # below this sine between them, the gradient and the Gauss-Newton step span a line
+
+
 class Subspace:
     """The two-dimensional model on the span of the scaled gradient and the Gauss-Newton step.
 
     The subspace step of Ceres Solver's ``SUBSPACE_DOGLEG``, which :func:`piazzi.dogleg` (``dogleg_type="subspace"``)
-    and :func:`piazzi.trf` take within their trust regions.
+    and :func:`piazzi.trf` take within their trust regions. :func:`subspace_rows` is its batched form.
     """
-
-    COSINE_THRESHOLD = 0.99  # Ceres: kCosineThreshold
 
     def __init__(self, gs, gns, hess_scaled):
         self.one_dimensional = False
@@ -509,7 +542,7 @@ class Subspace:
         u1 = gs / g_norm
         u2 = gns - torch.dot(u1, gns) * u1
         n2 = u2.norm().item()
-        if not n2 > 1e-10 * gns.norm().item():  # gradient and Gauss-Newton step coincide
+        if not n2 > PARALLEL * gns.norm().item():  # gradient and Gauss-Newton step coincide
             self.one_dimensional = True
             return
         u2 = u2 / n2
@@ -518,56 +551,40 @@ class Subspace:
         hu = [hess_scaled(u) for u in self.basis]
         self.B = [[torch.dot(u, h).item() for h in hu] for u in self.basis]
 
-    def boundary_minimum(self, radius):
-        """Minimiser of the model on the circle of ``radius``, or None if the root finding fails.
-
-        Stationary points satisfy ``(B + y I) x = -g`` with ``|x| = radius``, which gives a
-        polynomial of degree four in ``y`` (see Ceres's ``MakePolynomialForBoundaryConstrainedProblem``).
-        """
-        (b00, b01), (b10, b11) = self.B
-        g0, g1 = self.g
-        det_b, tr_b, r2 = b00 * b11 - b01 * b10, b00 + b11, radius * radius
-        adj = ((b11, -b01), (-b10, b00))
-        adj_g = (adj[0][0] * g0 + adj[0][1] * g1, adj[1][0] * g0 + adj[1][1] * g1)
-        poly = [
-            r2,
-            2.0 * r2 * tr_b,
-            r2 * (tr_b * tr_b + 2.0 * det_b) - (g0 * g0 + g1 * g1),
-            -2.0 * (g0 * adj_g[0] + g1 * adj_g[1] - r2 * det_b * tr_b),
-            r2 * det_b * det_b - (adj_g[0] * adj_g[0] + adj_g[1] * adj_g[1]),  # not ** 2, which raises on overflow
-        ]
-        if not all(math.isfinite(c) for c in poly):
-            return None
-        companion = torch.zeros(4, 4, dtype=torch.float64)
-        companion[1:, :-1] = torch.eye(3, dtype=torch.float64)
-        companion[:, -1] = -torch.tensor(poly[:0:-1], dtype=torch.float64) / poly[0]
-        best, best_value = None, math.inf
-        for y in torch.linalg.eigvals(companion).real.tolist():
-            det = (b00 + y) * (b11 + y) - b01 * b10
-            if det == 0 or not math.isfinite(det):
-                continue
-            x0 = -((b11 + y) * g0 - b01 * g1) / det
-            x1 = -(-b10 * g0 + (b00 + y) * g1) / det
-            n = math.hypot(x0, x1)
-            if not (n > 0 and math.isfinite(n)):
-                continue
-            x0, x1 = x0 * radius / n, x1 * radius / n  # project onto the boundary
-            value = 0.5 * (x0 * (b00 * x0 + b01 * x1) + x1 * (b10 * x0 + b11 * x1)) + g0 * x0 + g1 * x1
-            if value < best_value:
-                best, best_value = (x0, x1), value
-        return best
-
     def step(self, gs, radius):
         """The subspace step on the boundary, or None when the caller should take a traditional one."""
         if self.one_dimensional:  # move along the gradient to the boundary
             return -(radius / gs.norm().item()) * gs
-        x = self.boundary_minimum(radius)
-        if x is None:
-            return None
-        # First-order optimality on the boundary: B x + g must point against x (Ceres checks the angle).
-        (b00, b01), (b10, b11) = self.B
-        grad = (b00 * x[0] + b01 * x[1] + self.g[0], b10 * x[0] + b11 * x[1] + self.g[1])
-        denom = math.hypot(*x) * math.hypot(*grad)
-        if not denom > 0 or -(x[0] * grad[0] + x[1] * grad[1]) / denom < self.COSINE_THRESHOLD:
-            return None
-        return x[0] * self.basis[0] + x[1] * self.basis[1]
+        (x,) = _subspace_minima([self.B], [self.g], [radius])
+        return None if x is None else x[0] * self.basis[0] + x[1] * self.basis[1]
+
+
+def subspace_rows(
+    gs: torch.Tensor, gns: torch.Tensor, hess_scaled: Callable[[torch.Tensor], torch.Tensor], radius: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:class:`Subspace` for each problem of a batch: its steps to ``radius``, and where there is one.
+
+    ``gs`` and ``gns`` are the scaled gradients and Gauss-Newton steps, ``(k, n)``, and ``hess_scaled`` the products of
+    each row with its scaled curvature. The rules on numbers are those of a single run, one problem at a time.
+    """
+    g_norm = lane(torch.linalg.vector_norm(gs, dim=-1))
+    u1 = gs / per_row(g_norm, gs)
+    u2 = gns - dot(u1, gns)[:, None] * u1
+    n2 = lane(torch.linalg.vector_norm(u2, dim=-1))
+    plane = n2 > PARALLEL * lane(torch.linalg.vector_norm(gns, dim=-1))
+    u2 = u2 / per_row(n2, gs)
+    h1, h2 = hess_scaled(u1), hess_scaled(u2)
+    numbers = lane(torch.stack([dot(u1, gs), dot(u2, gs), dot(u1, h1), dot(u1, h2), dot(u2, h1), dot(u2, h2)], -1))
+    k = plane.nonzero()[:, 0].tolist()
+    models = [numbers[j].tolist() for j in k]
+    minima = _subspace_minima(
+        [[m[2:4], m[4:6]] for m in models], [m[:2] for m in models], [float(radius[j]) for j in k]
+    )
+    found = ~plane  # along the gradient to the boundary
+    x = torch.zeros(len(gs), 2, dtype=torch.float64, device="cpu")
+    for j, minimum in zip(k, minima, strict=True):
+        if minimum is not None:
+            found[j], x[j] = True, torch.tensor(minimum, dtype=torch.float64)
+    steps = per_row(x[:, 0], gs) * u1 + per_row(x[:, 1], gs) * u2
+    line = per_row(-(radius / g_norm), gs) * gs
+    return torch.where(plane.to(gs.device)[:, None], steps, line), found

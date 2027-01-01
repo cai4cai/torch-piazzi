@@ -235,7 +235,7 @@ def test_refuses_what_bounds_cannot_do(options, message):
         piazzi.least_squares(lambda x: x - 1.0, torch.zeros(2, dtype=D), **options)
 
 
-@pytest.mark.parametrize("vectorised", [None, False])
+@pytest.mark.parametrize("vectorised", [None, False, True])
 def test_no_free_coordinate_left_after_a_blocked_step_ends_the_search(vectorised):
     """A negative curvature at a bound: the gradient points into the box and the Gauss-Newton step out of it, so the
     coordinate is pinned and neither step moves. The cap of the zero gradient step divided by zero."""

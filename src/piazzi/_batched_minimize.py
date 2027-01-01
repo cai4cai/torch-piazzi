@@ -380,8 +380,8 @@ def _in_phases(
     if manifold is not None:  # as check_x0: onto the manifold
         x = torch.stack([manifold.project(row).reshape(-1) for row in x])
     program = _PHASES[method](driver, x, manifold=scaled_manifold(manifold, x_scale), settings=settings)
-    columns, handed = driver.run(program)
-    assert columns is not None and not handed  # every rule is in the phases: no problem leaves them
+    columns, _ = driver.run(program)
+    assert columns is not None  # a run with a program has its columns
     columns["x"] = columns["x"].reshape(batch, *shape)
     columns["recorded_best_x"] = columns["recorded_best_x"].reshape(batch, *shape)
-    return _from_columns(columns, handed, device)
+    return _from_columns(columns, {}, device)

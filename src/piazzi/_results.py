@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from ._logging import RunLog
+from ._logging import RunLog, iteration_record, print_iteration
 from ._tensors import detach_tree
 
 if TYPE_CHECKING:  # _progress imports this module
@@ -240,6 +240,74 @@ class EvaluationCounts:
         }
 
 
+def iteration_info(
+    iteration: int,
+    x: torch.Tensor,
+    f: torch.Tensor,
+    f_start: torch.Tensor,
+    aux: Any,
+    accepted: bool,
+    counts: EvaluationCounts,
+    best_fun: torch.Tensor | None,
+) -> IterationInfo:
+    """What a callback sees of an iteration: its own copy of every tensor."""
+    return IterationInfo(
+        iteration,
+        x.clone(),
+        f.clone(),
+        f_start.clone(),
+        detach_tree(aux, clone=True),
+        accepted,
+        n_fun_grad=counts.n_fun_grad,
+        n_fun=counts.n_fun,
+        n_system=counts.n_system,
+        n_linear_iter=counts.n_linear_iter,
+        best_fun=None if best_fun is None else best_fun.clone(),
+    )
+
+
+class BatchReport:
+    """What the vectorised phases report of each problem's iterations: the rows of ``verbose``, and the callback.
+
+    Each call reports one problem's iteration, as :meth:`RunReport.notify` does for a single run: first to ``progress``
+    (if any), with the fields of a problem's record in the batched run ``run_id`` of ``solver``, then to the problem's
+    callback, ``callback_of(i)`` (which sees the problem's row), if there is one. The iterations are not logged.
+    """
+
+    def __init__(
+        self,
+        solver: str,
+        run_id: int,
+        shape: torch.Size,
+        progress: ProgressHandler | None,
+        callback_of: Callable[[int], Callback | None],
+    ):
+        self.base = {"solver": solver, "run": run_id}
+        self.shape, self.progress, self.callback_of = shape, progress, callback_of
+
+    def __call__(
+        self,
+        i: int,
+        iteration: int,
+        x: torch.Tensor,
+        f: torch.Tensor,
+        f_start: torch.Tensor,
+        aux: Any,
+        accepted: bool,
+        counts: EvaluationCounts,
+        best_fun: torch.Tensor | None,
+    ) -> bool:
+        """Report an iteration of problem ``i``; whether its callback asks to stop its run."""
+        if self.progress is not None:
+            base = {**self.base, "problem": i}
+            print_iteration(self.progress, *iteration_record(base, iteration, f, f_start, accepted, counts.fields()))
+        callback = self.callback_of(i)
+        if callback is None:
+            return False
+        point = x.reshape(self.shape)
+        return bool(callback(iteration_info(iteration, point, f, f_start, aux, accepted, counts, best_fun)))
+
+
 class RunReport:
     """The reporting side of a run: the shape of ``x0``, the callback, the counts and the log.
 
@@ -307,21 +375,8 @@ class RunReport:
         self.log.iteration(iteration, f, f_start, accepted, self.counts.fields())
         if self.callback is None:
             return False
-        counts = self.counts
-        info = IterationInfo(
-            iteration,
-            x.reshape(self.shape).clone(),
-            f.clone(),
-            f_start.clone(),
-            detach_tree(aux, clone=True),
-            accepted,
-            n_fun_grad=counts.n_fun_grad,
-            n_fun=counts.n_fun,
-            n_system=counts.n_system,
-            n_linear_iter=counts.n_linear_iter,
-            best_fun=None if best_fun is None else best_fun.clone(),
-        )
-        return bool(self.callback(info))
+        point = x.reshape(self.shape)
+        return bool(self.callback(iteration_info(iteration, point, f, f_start, aux, accepted, self.counts, best_fun)))
 
     def result(
         self, x: torch.Tensor, f: torch.Tensor, aux: Any, n_iter: int, converged: bool, message: str

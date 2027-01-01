@@ -7,16 +7,14 @@ operations with one entry per problem, with the rules of a single run (the trust
 :class:`piazzi._trust_region_phases.TrustRegionPhases`, for Levenberg-Marquardt and dog-leg,
 :class:`piazzi._gauss_newton.GaussNewtonPhases`, :class:`piazzi._trf.TrustRegionReflectivePhases`,
 :class:`piazzi._lbfgs.QuasiNewtonPhases`, for L-BFGS and BFGS, and :class:`piazzi._hzcg.ConjugateGradientPhases`, for
-HZCG). What a program does not implement it hands to the problem's
-generator, resumed where the problem was: the generator answers for that problem from there to its end.
+HZCG). A program implements every rule of the runs that it covers, and the problems of any other run are in their
+generators.
 
-:class:`BatchDriver` runs both. Each round, it groups the pending requests of the generators and those of the program by
+:class:`BatchDriver` runs either. Each round, it groups the pending requests of the generators or of the program by
 kind, and answers each group with one call of the batched function (split into calls of at most ``max_batch``
 problems); a call of trials has a second phase, in which the generators that ask for their trial's gradient get it from
-one backward through the call's graph (deferred gradients), which the program's trials that ask for theirs share. It
-answers a handed-off generator from the evaluations its program made for it before the hand-off (so that nothing is
-evaluated twice), records how each problem ended, and gathers the results. A run without phases is a driver without a
-program, every problem in its generator from the start.
+one backward through the call's graph (deferred gradients), as do a program's trials that ask for theirs. It records
+how each problem ended, and gathers the results.
 :class:`Rows` (a subset of the problems) and :class:`Reply` or :class:`ScalarReply` (a call's output for them, of a
 least-squares system or of a scalar objective) keep the indexing in one place.
 """
@@ -32,12 +30,22 @@ import torch
 import torch.utils._pytree as pytree
 
 from ._batch import _slice_tree
-from ._logging import BATCHED, current_row, resumed
+from ._logging import BATCHED, current_row
 from ._requests import GRADIENT, SYSTEM, TRIAL, VALUE, Requests
 from ._results import OptimizeResult
 from ._tensors import loss_at
 
-__all__ = ["Answer", "BatchDriver", "Deferred", "PhaseProgram", "Reply", "Rows", "ScalarReply", "rows_of"]
+__all__ = [
+    "Answer",
+    "AuxRows",
+    "BatchDriver",
+    "Deferred",
+    "PhaseProgram",
+    "Reply",
+    "Rows",
+    "ScalarReply",
+    "rows_of",
+]
 
 
 def rows_of(args: tuple, rows: list[int]) -> tuple:
@@ -92,37 +100,60 @@ class Rows:
 
 
 @dataclass
+class AuxRows:
+    """The auxiliary output of a call for some of its rows: the user's tree of tensors, and the rows' numbers in it.
+
+    :meth:`row` takes a row's own copy. The tree is the user's, who may write into the same tensors at the next call:
+    take the rows before it.
+    """
+
+    tree: Any
+    size: int  # the rows of the call, the leading dimension of every tensor in the tree
+    index: torch.Tensor
+
+    def where(self, mask: torch.Tensor) -> AuxRows:
+        return AuxRows(self.tree, self.size, self.index[mask])
+
+    def part(self, start: int, stop: int) -> AuxRows:
+        return AuxRows(self.tree, self.size, self.index[start:stop])
+
+    def row(self, j: int) -> Any:
+        return _slice_tree(self.tree, int(self.index[j]), self.size)
+
+
+@dataclass
 class Reply:
     """The output of a least-squares call for some problems.
 
     Their losses (on the state device) and, from the system, ``g`` and ``H`` (on the solve side) and ``aux`` (with
-    ``has_aux``, a tree of tensors with a row per problem).
+    ``has_aux``).
     """
 
     kind: str
     loss: torch.Tensor
     g: torch.Tensor | None = None
     H: torch.Tensor | None = None
-    aux: Any = None
-    has_aux: bool = False
+    aux: AuxRows | None = None
 
     def where(self, mask: torch.Tensor) -> Reply:
         """The replies of the rows for which ``mask`` (on the CPU) holds."""
         if self.g is None or self.H is None:
             return Reply(self.kind, self.loss[mask])
-        return Reply(self.kind, self.loss[mask], self.g[mask.to(self.g.device)], self.H[mask.to(self.H.device)])
+        aux = None if self.aux is None else self.aux.where(mask)
+        return Reply(self.kind, self.loss[mask], self.g[mask.to(self.g.device)], self.H[mask.to(self.H.device)], aux)
 
     def part(self, start: int, stop: int) -> Reply:
         if self.g is None or self.H is None:
             return Reply(self.kind, self.loss[start:stop])
-        return Reply(self.kind, self.loss[start:stop], self.g[start:stop], self.H[start:stop])
+        aux = None if self.aux is None else self.aux.part(start, stop)
+        return Reply(self.kind, self.loss[start:stop], self.g[start:stop], self.H[start:stop], aux)
 
     def row(self, j: int) -> Any:
         """Row ``j`` as a generator's request expects it: ``(loss, g, H)`` from the system, else the loss."""
         if self.kind == SYSTEM:
             assert self.g is not None and self.H is not None  # a system reply has them
-            if self.has_aux:
-                return self.loss[j], self.g[j], self.H[j], _slice_tree(self.aux, j, self.loss.shape[0])
+            if self.aux is not None:
+                return self.loss[j], self.g[j], self.H[j], self.aux.row(j)
             return self.loss[j], self.g[j], self.H[j]
         return self.loss[j]
 
@@ -201,16 +232,15 @@ class PhaseProgram(Protocol):
         ...
 
     def columns(self) -> dict[str, Any]:
-        """The fields of each problem's result, stacked (the rows of handed-off problems are not read)."""
+        """The fields of each problem's result, stacked."""
         ...
 
 
 class BatchDriver:
-    """Drives the generators of a batch and, optionally, a :class:`PhaseProgram` on its other problems.
+    """Drives the generators of a batch's problems, or a :class:`PhaseProgram` on all of them.
 
     ``answer`` answers a group of requests (see :data:`Answer`) at points of shape ``(k, *shape)`` on ``device``, with
-    the rows of ``args`` of the problems in the call; ``make_row(i, state)`` creates problem ``i``'s generator, resumed
-    from ``state``, for the program's hand-offs; :meth:`adopt` gives a problem its generator from the start.
+    the rows of ``args`` of the problems in the call. Without a program, :meth:`adopt` gives each problem its generator.
     """
 
     def __init__(
@@ -224,21 +254,18 @@ class BatchDriver:
         max_batch: int | None,
         run_id: int,
         solve_device: str | torch.device = "cpu",
-        make_row: Callable[[int, Any], Requests[OptimizeResult]] | None = None,
     ):
         self.batch, self._answer, self._args, self._shape, self._device = batch, answer, args, shape, device
-        self.max_batch, self.solve_device, self._make_row = max_batch, solve_device, make_row
+        self.max_batch, self.solve_device = max_batch, solve_device
         self.run_id = run_id  # the ``run`` field of the batched run's log records
         self.done = torch.zeros(batch, dtype=torch.bool)
-        self.handed = torch.zeros(batch, dtype=torch.bool)  # in its generator
         self.converged = torch.zeros(batch, dtype=torch.bool)
         self.n_iter = torch.zeros(batch, dtype=torch.long)
         self.messages: list[str] = [""] * batch
         self.ended: list[int] = []  # the problems that ended since the last round's record
         self.results: dict[int, OptimizeResult] = {}
-        self._rows: dict[int, Requests[OptimizeResult]] = {}  # the generator of each problem in its generator
+        self._rows: dict[int, Requests[OptimizeResult]] = {}  # each problem's generator, without a program
         self._pending: dict[int, Any] = {}  # its pending request
-        self._kept: dict[int, list[tuple[str, torch.Tensor, Any]]] = {}  # replies it will ask for again
 
     def rows(self, idx: torch.Tensor) -> Rows:
         return Rows.of(idx, self.solve_device)
@@ -286,50 +313,24 @@ class BatchDriver:
             self.finish(rows.where(mask), True, message, count)
 
     def adopt(self, i: int, gen: Requests[OptimizeResult]) -> None:
-        """Run problem ``i`` in its generator ``gen`` from the start."""
-        self.handed[i] = True
-        self._rows[i], self._kept[i] = gen, []
+        """Run problem ``i`` in its generator ``gen``."""
+        self._rows[i] = gen
         self._advance(i, None, first=True)
 
-    def hand_off(self, i: int, state: Any, kept: list[tuple[str, torch.Tensor, Any]]) -> None:
-        """Hand problem ``i`` to its generator, resumed from ``state``.
-
-        ``kept`` are the ``(kind, point, reply)`` of the evaluations already made, which it will ask for again.
-        """
-        assert self._make_row is not None  # a driver with a program makes its hand-offs' generators
-        self.handed[i] = True
-        self._rows[i], self._kept[i] = self._make_row(i, state), kept
-        token = resumed.set(True)  # its solver's first record says that the run continues, not that it starts
-        try:
-            self._advance(i, None, first=True)
-        finally:
-            resumed.reset(token)
-
     def _advance(self, i: int, reply: Any, first: bool = False) -> None:
-        """Send ``reply`` to problem ``i``'s generator (or start it), answering from its kept replies while it can.
+        """Send ``reply`` to problem ``i``'s generator (or start it), and take its next request or its result.
 
         Its pending request keeps its place in the order of the problems' requests.
         """
-        gen, kept = self._rows[i], self._kept[i]
-        while True:
-            # The problem's solver takes them for its records when it starts; no other step makes a run of the batch.
-            token = current_row.set((self.run_id, i) if first else None)
-            try:
-                request = next(gen) if first else gen.send(reply)
-            except StopIteration as stop:
-                self.results[i] = stop.value
-                self._pending.pop(i, None)
-                return
-            finally:
-                current_row.reset(token)
-            first = False
-            hit = next(
-                (k for k, (kind, x, _) in enumerate(kept) if kind == request.kind and torch.equal(x, request.x)), -1
-            )
-            if hit < 0:
-                self._pending[i] = request
-                return
-            reply = kept.pop(hit)[2]
+        # The problem's solver takes them for its records when it starts; no other step makes a run of the batch.
+        token = current_row.set((self.run_id, i) if first else None)
+        try:
+            self._pending[i] = next(self._rows[i]) if first else self._rows[i].send(reply)
+        except StopIteration as stop:
+            self.results[i] = stop.value
+            self._pending.pop(i, None)
+        finally:
+            current_row.reset(token)
 
     def run(self, program: PhaseProgram | None = None) -> tuple[dict[str, Any] | None, dict[int, OptimizeResult]]:
         """Run every problem to its end: the program's stacked columns (or None), and the generators' results.
@@ -348,12 +349,12 @@ class BatchDriver:
                 raise RuntimeError("a gradient request must come right after its trial")  # pragma: no cover
             for kind in dict.fromkeys([r[0] for r in requests] + list(theirs)):
                 self._call(kind, [r for r in requests if r[0] == kind], theirs.get(kind, []), program)
-            requests = [] if program is None else program.requests(self.rows(everyone[~self.done & ~self.handed]))
+            requests = [] if program is None else program.requests(self.rows(everyone[~self.done]))
             rounds += 1
             if BATCHED.isEnabledFor(logging.DEBUG):
                 # One record per round, for the whole batch, from the host state: the rows that ended in it, not one
                 # record (or one read) per row of every iteration.
-                active = int((~self.done & ~self.handed).sum()) + len(self._pending)
+                active = len(self._pending) if program is None else int((~self.done).sum())
                 BATCHED.debug(
                     "round %d: %d problems running, %d ended",
                     rounds,
@@ -368,7 +369,6 @@ class BatchDriver:
                     },
                 )
             self.ended.clear()
-        assert set(self.results) == set(everyone[self.handed].tolist())
         return (None if program is None else program.columns()), self.results
 
     def _call(self, kind: str, requests: list[Request], theirs: list[int], program: PhaseProgram | None) -> None:

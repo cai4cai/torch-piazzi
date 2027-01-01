@@ -19,15 +19,18 @@ from ._bounds import Box, pinned_model
 from ._linear_solvers import LinearSolver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._results import EvaluationCounts
-from ._stopping import cut_by_cap, step_small, unmoved
-from ._tensors import LINALG_ERROR, retract, transfer
+from ._stopping import cut_by_cap, over, step_small, unmoved
+from ._tensors import LINALG_ERROR, lane, max_lane, per_row, retract, transfer
 
 __all__ = [
     "DISTANCE_RESIDUAL_TOLERANCE",
     "MAX_FORCING_TOLERANCE",
     "DampedSolver",
+    "capped_rows",
     "distance_ridge",
     "marquardt_diagonal",
+    "ridged_rows",
+    "step_sizes",
 ]
 
 # Allow coarse early steps without requiring a nearly exact linear solve far from a minimiser.
@@ -65,6 +68,42 @@ def marquardt_diagonal(diag: torch.Tensor, seen: torch.Tensor | None = None) -> 
     return remembered, torch.maximum(remembered, floor), top
 
 
+def step_sizes(d: torch.Tensor, units: torch.Tensor | None) -> torch.Tensor:
+    """The max-norm of each step of ``d``, in the units of its cap (:meth:`DampedSolver.step_size` of each row)."""
+    return max_lane(d if units is None else d * units)
+
+
+def capped_rows(d: torch.Tensor, max_step: float | torch.Tensor, units: torch.Tensor | None = None) -> torch.Tensor:
+    """Each step of ``d`` shortened to a max-norm of ``max_step``, as :meth:`DampedSolver.solve_damped` does.
+
+    ``max_step`` is one number, or one per row (float64, on the CPU), and the norms are those of ``d``, or of
+    ``d * units`` with the ``units`` that ``max_step`` is in, a factor per coordinate. An infinite step becomes NaN, a
+    failed solve. The factor is computed in float64 and then cast.
+    """
+    step_max = step_sizes(d, units)
+    size = step_max.clamp(min=1e-12)
+    factor = max_step / size if isinstance(max_step, torch.Tensor) else over(max_step, size)
+    factor = torch.where(step_max == math.inf, 0.0, torch.where(factor < 1.0, factor, 1.0))
+    return per_row(factor, d) * d
+
+
+def ridged_rows(
+    g: torch.Tensor, H: torch.Tensor, ridge: float, *, marquardt: bool, cap: tuple[Any, Any], mean: Any = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The Gauss-Newton step of relative ridge ``ridge`` of each model, capped, and whether its solve succeeded.
+
+    ``cap`` is the largest step and its units, as :func:`capped_rows` takes them. ``mean`` is the mean curvature that
+    identity damping takes the ridge relative to (default: of ``diag(H)``).
+    """
+    diag = H.diagonal(dim1=-2, dim2=-1)
+    if marquardt:
+        damp = ridge * marquardt_diagonal(diag)[1]
+    else:
+        damp = per_row(ridge * lane(diag.mean(-1) if mean is None else mean), g).expand_as(g)
+    d, info = torch.linalg.solve_ex(H + torch.diag_embed(damp), -g)
+    return capped_rows(d, *cap), (info == 0).cpu()
+
+
 class DampedSolver:
     """The damped solves of one run of Gauss-Newton or Levenberg-Marquardt, and their state.
 
@@ -87,7 +126,6 @@ class DampedSolver:
         inexact_linear: bool,
         counts: EvaluationCounts,
         solve_dtype: torch.dtype,
-        curvature_seen: torch.Tensor | None = None,
     ):
         self.damping, self.remember_curvature, self.manifold = damping, remember_curvature, manifold
         self.max_step, self.step_tol, self.xtol = max_step, step_tol, xtol
@@ -96,7 +134,9 @@ class DampedSolver:
         self.solve_info = torch.finfo(solve_dtype)
         self.check_ridge, light = distance_ridge(gn_ridge)
         self.gn_step_is_distance = light and not inexact_linear
-        self.curvature_seen = curvature_seen  # the largest diag(H) seen so far (Marquardt, Levenberg-Marquardt)
+        self.curvature_seen: torch.Tensor | None = (
+            None  # the largest diag(H) seen so far (Marquardt, Levenberg-Marquardt)
+        )
         # The scale of H for identity damping (tau * max diag(H), the ridge of Gauss-Newton). A matrix-free model
         # without a diagonal gets an estimate of the largest eigenvalue from a few products, made once, at the first
         # model.

@@ -322,19 +322,10 @@ def test_stops_and_failures():
     assert set(both(broken, torch.ones(4, 2, dtype=D)).message) == {"gradient or curvature is not finite"}
 
 
-@pytest.mark.parametrize(
-    ("options", "match"),
-    [
-        ({"tr_solver": "subspace"}, "tr_solver='subspace'"),
-        ({"tr_solver": "subspace", "bounds": (0.0, 5.0)}, "tr_solver='subspace'"),
-        ({"callback": lambda info: None, "bounds": (0.0, 5.0)}, "callback"),
-        ({"has_aux": True}, "has_aux"),
-    ],
-)
-def test_vectorised_true_refuses_a_run_that_the_phases_do_not_cover(options, match):
+def test_vectorised_true_refuses_a_run_that_the_phases_do_not_cover():
     x0, args = exponential_batch(8)
-    with pytest.raises(ValueError, match=match):
-        piazzi.least_squares_batched(exponential, x0, args=args, method="trf", vectorised=True, **options)
+    with pytest.raises(ValueError, match="linear solver"):
+        piazzi.least_squares_batched(exponential, x0, args=args, method="trf", vectorised=True, linear_solver="cg")
 
 
 @pytest.mark.parametrize("bounds", [None, (0.0, 5.0)], ids=["free", "bounded"])

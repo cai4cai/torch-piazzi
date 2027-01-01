@@ -4,21 +4,27 @@
 :class:`piazzi._batch_driver.PhaseProgram`): :class:`piazzi._trust_region_phases.TrustRegionPhases` (Levenberg-Marquardt
 and dog-leg), :class:`piazzi._gauss_newton.GaussNewtonPhases` and :class:`piazzi._trf.TrustRegionReflectivePhases`. It
 holds the state that every problem has (its point, loss, model, iteration, counts and the lowest loss evaluated), the
-first evaluation and its stops, the checks at a new point, the evaluations of a round and the columns of the results, as
+first evaluation and its stops, the bounds as each model sees them, the checks at a new point, the evaluations of a
+round, the reports of the iterations (``callback``, ``verbose``) and the columns of the results, as
 :class:`piazzi._scalar_phases.ScalarPhases` does for the scalar minimisers.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
+from ._bounds import BoxRows, feasible_bound_rows, pin_rows
+from ._damped_solve import step_sizes
+from ._manifolds import coordinate_scale
 from ._requests import SYSTEM, VALUE
-from ._stopping import over, relative_step_small
-from ._tensors import lane, max_lane, per_row, transfer
+from ._results import BatchReport, EvaluationCounts
+from ._stopping import cut_by_cap, relative_step_small
+from ._tensors import lane, max_lane, transfer
 
 __all__ = ["CONFIRM", "START", "STEP", "TRIAL", "SystemPhases"]
 
@@ -38,23 +44,17 @@ class _PhasePoint:
     H: torch.Tensor  # (B, n, n), on the solve side
     fresh: torch.Tensor  # a model not yet checked
     it: torch.Tensor
+    f_start: torch.Tensor  # the loss before the last accepted step, in the dtype of f
 
 
 @dataclass
 class _PhaseRecord:
-    """Each problem's counts and lowest loss evaluated (with its point, and whether the system gave it).
-
-    ``at_start`` holds what a program that hands problems off keeps of the start of the current iteration, from which
-    their generators continue: these values, and its own.
-    """
+    """Each problem's counts and lowest loss evaluated, with its point."""
 
     n_system: torch.Tensor
     n_fun: torch.Tensor
     best_val: torch.Tensor
-    best_loss: torch.Tensor
-    best_by_system: torch.Tensor
     best_x: torch.Tensor
-    at_start: dict[str, torch.Tensor]
 
 
 class SystemPhases:
@@ -65,11 +65,17 @@ class SystemPhases:
     subclass sets the first state of its problems (:meth:`_initial`), computes their steps (:meth:`_step`), which leave
     the points to evaluate in ``trial_x`` and whether by the system in ``trial_system``, and takes the replies
     (``receive``, from :meth:`_arrived` on).
+
+    ``bounds`` are the lower and upper bounds of problems that may lie on them, one flat row per problem (see
+    :class:`piazzi._bounds.BoxRows`). ``x_scale`` is each problem's own scale of its tangent coordinates, of shape
+    ``(B, n)``: a step is ``manifold.plus(x, x_scale * d)``, with ``manifold`` the unscaled one (a shared scale is part
+    of ``manifold``). ``report`` tells the callback and ``verbose`` of each iteration, if there is either.
     """
 
     # The options of the solver that the phases implement: any other runs the generators.
     OPTIONS: frozenset[str] = frozenset()
-    BOUNDS = False  # whether they cover bounds
+    # How the solver reads bounds: the bounds of each problem, its starting points and their shape -> (lb, ub) rows.
+    bound_rows: Callable[..., tuple[torch.Tensor, torch.Tensor]] = staticmethod(feasible_bound_rows)
 
     def __init__(
         self,
@@ -81,6 +87,10 @@ class SystemPhases:
         solve_device: str | torch.device,
         solve_dtype: torch.dtype,
         settings: dict[str, Any],
+        has_aux: bool = False,
+        bounds: tuple[torch.Tensor, torch.Tensor] | None = None,
+        x_scale: torch.Tensor | None = None,
+        report: BatchReport | None = None,
     ):
         self.driver, self.manifold, self.has_value_fun = driver, manifold, has_value_fun
         self.max_iter, self.step_tol, self.ftol = settings["max_iter"], settings["step_tol"], settings["ftol"]
@@ -103,17 +113,25 @@ class SystemPhases:
             H=H,
             fresh=torch.ones(batch, dtype=torch.bool),
             it=torch.zeros(batch, dtype=torch.long),
+            f_start=torch.empty(0),
         )
+        self.report = report
+        self.aux: list[Any] | None = [None] * batch if has_aux else None  # each problem's, at its point
+        # The steps are scaled in the dtype of x, as a single run's (piazzi._manifolds.Scaled).
+        self.x_scale = None if x_scale is None else transfer(x_scale, x.device, x.dtype)
+        self.box: BoxRows | None = None
+        if bounds is not None:
+            scale = self.x_scale
+            if scale is None and manifold is not None:
+                scale = coordinate_scale(manifold, x[0], x[0]).expand_as(x)
+            self.box = BoxRows(*bounds, scale, g)
         self.trial_x = x.clone()  # each problem's current trial point
         self.trial_system = torch.zeros(batch, dtype=torch.bool)  # whether its system evaluates it, or value_fun
         self.record = _PhaseRecord(
             n_system=torch.zeros(batch, dtype=torch.long),
             n_fun=torch.zeros(batch, dtype=torch.long),
             best_val=torch.full((batch,), math.inf, dtype=f64),
-            best_loss=torch.full((batch,), math.nan, dtype=f64),
-            best_by_system=torch.zeros(batch, dtype=torch.bool),
             best_x=x.clone(),
-            at_start={},
         )
 
     # The program, as the driver runs it.
@@ -140,7 +158,7 @@ class SystemPhases:
         return {
             "x": self.point.x.clone(),
             "fun": self.point.f.clone(),
-            "aux": [None] * batch,
+            "aux": [None] * batch if self.aux is None else self.aux,
             "n_iter": driver.n_iter,
             "n_fun_grad": torch.zeros(batch, dtype=torch.long),
             "n_fun": self.record.n_fun,
@@ -149,13 +167,8 @@ class SystemPhases:
             "message": driver.messages,
             "n_linear_iter": torch.zeros(batch, dtype=torch.long),
             "recorded_best_x": self.record.best_x.masked_fill(none[:, None], math.nan),
-            "recorded_best_fun": self.record.best_loss.masked_fill(none, math.nan).to(self.loss_dtype),
+            "recorded_best_fun": self.record.best_val.masked_fill(none, math.nan).to(self.loss_dtype),
         }
-
-    @staticmethod
-    def refuses(settings: dict[str, Any]) -> str | None:
-        """Why the phases do not cover a run with these ``settings`` (all among :attr:`OPTIONS`), or None if they do."""
-        return None
 
     # What a subclass implements.
 
@@ -168,8 +181,16 @@ class SystemPhases:
         raise NotImplementedError
 
     def _gradient_size(self, rows) -> torch.Tensor:
-        """The measure of optimality at each problem's new point, whose model is finite: the gradient's max-norm."""
-        return max_lane(rows.take(self.point.g))
+        """The measure of optimality at each problem's new point, whose model is finite.
+
+        The max-norm of the gradient; with bounds, of the projected one, and the active coordinates are pinned.
+        """
+        g = rows.take(self.point.g)
+        return max_lane(g) if self.box is None else self.box.linearise(rows, rows.take(self.point.x), g)
+
+    def _best_fun(self, i: int) -> torch.Tensor | None:
+        """The loss of the point that problem ``i`` would return, for a non-monotone search."""
+        return None
 
     # The phases that every loop has.
 
@@ -180,12 +201,13 @@ class SystemPhases:
         """
         if not self.point.f.numel():  # the first reply, of the system at x0: the dtype of its losses
             self.loss_dtype, self.point.f = reply.loss.dtype, torch.zeros(self.point.x.shape[0], dtype=reply.loss.dtype)
+            self.point.f_start = self.point.f.clone()
         if reply.kind == VALUE:
             self.value_dtype = reply.loss.dtype
         stage = self.stage[rows.idx]
         starting = stage == START
         points = torch.where(starting[:, None], rows.take(self.point.x), rows.take(self.trial_x))
-        self._record(rows, points, reply.loss, reply.kind == SYSTEM)
+        self._record(rows, points, reply.loss)
         (self.record.n_system if reply.kind == SYSTEM else self.record.n_fun)[rows.idx] += 1
         if bool(starting.any()):
             self._begin(rows.where(starting), reply.where(starting))
@@ -197,10 +219,14 @@ class SystemPhases:
         rows.put(self.point.f_val, lane(reply.loss))
         rows.put(self.point.g, reply.g)
         rows.put(self.point.H, reply.H)
+        self._take_aux(rows, reply)
         not_finite = ~torch.isfinite(rows.take(self.point.f_val))
         self.driver.finish(rows.where(not_finite), False, "objective is not finite at x0", 0)
+        fixed = torch.full_like(not_finite, self.n == 0)
+        if self.box is not None:
+            fixed |= (rows.take(self.box.lb) == rows.take(self.box.ub)).all(-1)
+        self.driver.finish(rows.where(~not_finite & fixed), True, "no free parameters", 0)
         if self.n == 0:
-            self.driver.finish(rows.where(~not_finite), True, "no free parameters", 0)
             return
         self._initial(rows)
         rows.put(self.stage, STEP)
@@ -228,7 +254,8 @@ class SystemPhases:
             fresh, it = fresh.keep(finite, it)
             g_max = self._gradient_size(fresh)
             zero = g_max == 0
-            self.driver.finish(fresh.where(zero), True, "gradient is zero", it[zero])
+            message = "gradient is zero" if self.box is None else "projected gradient is zero"
+            self.driver.finish(fresh.where(zero), True, message, it[zero])
             if self.gtol > 0:
                 small = ~zero & (g_max <= self.gtol)
                 self.driver.finish(fresh.where(small), True, "gradient below gtol", it[small])
@@ -242,48 +269,117 @@ class SystemPhases:
         Returns its iterations, this one included.
         """
         rows.put(self.point.x, rows.take(self.trial_x))
+        rows.put(self.point.f_start, rows.take(self.point.f))
         rows.put(self.point.f, reply.loss)
         rows.put(self.point.f_val, f_next)
         rows.put(self.point.g, reply.g)
         rows.put(self.point.H, reply.H)
         rows.put(self.point.fresh, True)
+        self._take_aux(rows, reply)
         self.point.it[rows.idx] += 1
         return rows.take(self.point.it)
 
+    def _take_aux(self, rows, reply) -> None:
+        """Keep each problem's own copy of its auxiliary output, now: the next call may overwrite the user's tensors."""
+        if self.aux is not None and reply.aux is not None:
+            for j, i in enumerate(rows.tolist()):
+                self.aux[i] = reply.aux.row(j)
+
+    def _notify(self, rows, accepted: bool, it: torch.Tensor) -> torch.Tensor:
+        """Report the iteration that each problem of ``rows`` just made, its ``it``-th, accepted or not.
+
+        To be called once the problem is at its new point, and before its run is ended. Returns which problems their
+        callback stops: :meth:`_stop` ends them, after the other stops of the iteration.
+        """
+        stop = torch.zeros(len(rows), dtype=torch.bool)
+        if self.report is None:
+            return stop
+        point, record = self.point, self.record
+        for j, i in enumerate(rows.tolist()):
+            counts = EvaluationCounts(n_fun=int(record.n_fun[i]), n_system=int(record.n_system[i]))
+            f = point.f[i]
+            stop[j] = self.report(
+                i,
+                int(it[j]) - 1,
+                point.x[i],
+                f,
+                point.f_start[i] if accepted else f,
+                None if self.aux is None else self.aux[i],
+                accepted,
+                counts,
+                self._best_fun(i),
+            )
+        return stop
+
+    def _stop(self, rows, stop: torch.Tensor, it: torch.Tensor) -> None:
+        """End the problems that their callback stopped (``stop``), unless another rule ended them."""
+        stop = stop & ~self.driver.done[rows.idx]
+        self.driver.finish(rows.where(stop), False, "stopped by callback", it[stop])
+
     # Helpers.
 
-    def _record(self, rows, points, losses, by_system: bool) -> None:
+    def _record(self, rows, points, losses) -> None:
         """Note each evaluation's loss: the lowest finite one per problem and its point, the earliest on ties."""
         values = lane(losses)
         better = torch.isfinite(values) & (values < rows.take(self.record.best_val))
         if bool(better.any()):
             b = rows.where(better)
             b.put(self.record.best_val, values[better])
-            b.put(self.record.best_loss, values[better])
-            b.put(self.record.best_by_system, by_system)
             b.put(self.record.best_x, points[better])
 
-    def _retract(self, points: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
-        d_x = transfer(d, points.device, points.dtype)
-        return points + d_x if self.manifold is None else self.manifold.plus(points, d_x).reshape(points.shape)
+    def _pinned(self, rows) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each problem's ``g`` and ``H`` as its solves use them: with bounds, the coordinates not free pinned."""
+        g, H = rows.take(self.point.g), rows.take(self.point.H)
+        if self.box is not None:
+            H, g = pin_rows(H, g, rows.take(self.box.free))
+        return g, H
 
-    @staticmethod
-    def _capped(
-        d: torch.Tensor, max_step: float | torch.Tensor, units: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Each step of ``d`` shortened to a max-norm of ``max_step``, and its max-norm before (float64, on the CPU).
+    def _pinned_solve(self, rows, solve: Callable) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each problem's step, and whether its solve succeeded, as :meth:`DampedSolver.pinned_solve`.
 
-        ``max_step`` is one number, or one per row (float64, on the CPU), and the norms are those of ``d``, or of
-        ``d * units`` with the ``units`` that ``max_step`` is in, a factor per coordinate. An infinite step
-        becomes NaN, a failed solve.
-
-        A single run's (``DampedSolver.solve_damped``), whose factor is computed in float64 and then cast.
+        ``solve(rows, g, H)`` gives both for the pinned models. A coordinate on a bound that the step points out of is
+        pinned too, for the rest of the linearisation, and the step solved again.
         """
-        step_max = max_lane(d if units is None else d * units)
-        size = step_max.clamp(min=1e-12)
-        factor = max_step / size if isinstance(max_step, torch.Tensor) else over(max_step, size)
-        factor = torch.where(step_max == math.inf, 0.0, torch.where(factor < 1.0, factor, 1.0))
-        return per_row(factor, d) * d, step_max
+        d, solved = solve(rows, *self._pinned(rows))
+        if self.box is None:
+            return d, solved
+        d = torch.where(rows.take(self.box.free), d, 0.0)  # exactly zero
+        blocked = self.box.blocked(rows, d)
+        again = solved & blocked.any(-1).cpu()
+        if bool(again.any()):
+            on, at = again.to(d.device), rows.where(again)
+            at.put(self.box.free, at.take(self.box.free) & ~blocked[on])
+            d_again, solved_again = solve(at, *self._pinned(at))
+            d[on] = torch.where(at.take(self.box.free), d_again, 0.0)
+            solved = solved.masked_scatter(again, solved_again)
+        return d, solved
+
+    def _feasible(self, rows, d: torch.Tensor) -> torch.Tensor:
+        """Each step ``d`` cut to the problem's bounds: the feasible part of a distance estimate."""
+        return d if self.box is None else self.box.cut(rows, d)
+
+    def _short(self, rows, d: torch.Tensor) -> torch.Tensor:
+        """Whether each problem's step ``d`` from its current point is below ``step_tol`` or ``xtol``, and uncut."""
+        x = rows.take(self.point.x)
+        small = self._step_small(x, max_lane(d), self._retract(rows, x, d) if self.xtol > 0 else x)
+        if bool(small.any()):  # the length of a step cut to the cap is no estimate of the distance
+            cap, units = self._cap(rows, d)
+            small &= ~cut_by_cap(step_sizes(d, units), cap)
+        return small
+
+    def _cap(self, rows, like: torch.Tensor) -> tuple[Any, torch.Tensor | None]:
+        """The cap of each problem's step from its current point, and its units (see :func:`capped_rows`): none here.
+
+        ``like`` is a tensor of the steps' dtype, device and shape.
+        """
+        return math.inf, None
+
+    def _retract(self, rows, points: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
+        """``plus(points, d)`` for a step ``d`` of each problem of ``rows``."""
+        d_x = transfer(d, points.device, points.dtype)
+        if self.x_scale is not None:
+            d_x = rows.take(self.x_scale) * d_x
+        return points + d_x if self.manifold is None else self.manifold.plus(points, d_x).reshape(points.shape)
 
     @staticmethod
     def _dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
