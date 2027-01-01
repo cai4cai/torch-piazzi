@@ -232,9 +232,9 @@ def test_a_slightly_non_orthogonal_x0_is_projected(method):
         res = piazzi.least_squares(residual, A, method=method, manifold=M)
     else:
         # The retraction rounds each trial, so the loss has a noise of about 1e-22 here, above the bound of
-        # 8 * eps * loss, and x0 is so close to the minimiser that the loss (5e-13) hardly falls: the gradient cannot
-        # be small relative to it, as your xtol would need to report convergence (#221), so ask for a small gradient.
-        extra = {"options": {"gtol": 1e-9}} if method == "lbfgs" else {}
+        # 8 * eps * loss: L-BFGS ends on a step that does not change x, which counts as below your xtol when the
+        # full step (2e-12 here) is below it too (#130).
+        extra = {"options": {"xtol": 1e-10}} if method == "lbfgs" else {}
         res = piazzi.minimize(lambda R: 0.5 * residual(R).square().sum(), A, method=method, manifold=M, **extra)
     assert res.converged, res.message
     assert (res.x.T @ res.x - torch.eye(3, dtype=D)).abs().max().item() < 1e-14
