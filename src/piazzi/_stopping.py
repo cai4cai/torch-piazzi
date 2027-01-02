@@ -179,7 +179,7 @@ def relative_step_small(xtol: float, x: torch.Tensor, x_new: torch.Tensor, *, ba
     """
     if batch:
         if not xtol > 0:
-            return torch.zeros(x.shape[0], dtype=torch.bool)
+            return torch.zeros(x.shape[0], dtype=torch.bool, device="cpu")
         change, size = lane(torch.linalg.vector_norm(x_new - x, dim=-1)), lane(torch.linalg.vector_norm(x, dim=-1))
         return change <= xtol * (xtol + size)
     if not xtol > 0:

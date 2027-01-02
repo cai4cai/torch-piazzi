@@ -17,9 +17,9 @@ import torch
 
 from ._arguments import check_choice, check_integer, check_tolerances
 from ._bounds import Box, check_bounds_manifold, feasible_bounds
-from ._damped_solve import DampedSolver, distance_ridge, marquardt_diagonal
+from ._damped_solve import DampedSolver, capped_rows, distance_ridge, ridged_rows
 from ._evaluation import SystemEvaluator
-from ._levenberg_marquardt import LevenbergMarquardt, LevenbergMarquardtPhases, LevenbergMarquardtResume
+from ._levenberg_marquardt import LevenbergMarquardt, LevenbergMarquardtPhases
 from ._line_search import (
     NONMONOTONE_SEARCHES,
     NonmonotoneRows,
@@ -29,14 +29,13 @@ from ._line_search import (
     check_nonmonotone,
 )
 from ._linear_solvers import LinearSolver, resolve_linear_solver
-from ._manifolds import Manifold, point_size, step_units
+from ._manifolds import Manifold, point_size, rescales_vectors, step_units
 from ._progress import progress_handler
 from ._requests import Requests, relay, solver
 from ._results import Callback, OptimizeResult, RunReport
 from ._stopping import (
     NO_MEASURE,
     below_noise,
-    cut_by_cap,
     function_change_small,
     gradient_verdict,
     noise_after_rejection,
@@ -205,7 +204,6 @@ def gauss_newton(
     inexact_linear: bool = False,
     callback: Callback | None = None,
     verbose: bool | int = False,
-    _resume: LevenbergMarquardtResume | None = None,
 ) -> Requests[OptimizeResult]:
     """Gauss-Newton or Levenberg-Marquardt on user-supplied normal equations.
 
@@ -537,8 +535,6 @@ def gauss_newton(
     x, shape = check_x0(x0, manifold)
     limits = feasible_bounds(bounds, x, shape) if bounded else None
     run = RunReport(shape, callback, method, progress)
-    # Private: the hand-off of a batched run's vectorised phases, which cover Levenberg-Marquardt without bounds.
-    assert _resume is None or (method == "lm" and not bounded and not inexact_linear)
     evaluator = SystemEvaluator(
         system,
         value_fun,
@@ -561,13 +557,12 @@ def gauss_newton(
         inexact_linear=inexact_linear,
         counts=run.counts,
         solve_dtype=solve_dtype,
-        curvature_seen=None if _resume is None else _resume.curvature_seen,
     )
 
     if method == "lm":
         return (
             yield from trust_region(
-                LevenbergMarquardt(solves, tau=tau, bounded=bounded, resume=_resume),
+                LevenbergMarquardt(solves, tau=tau, bounded=bounded),
                 run,
                 evaluator,
                 x,
@@ -585,7 +580,6 @@ def gauss_newton(
                 monotone=inexact_linear,
                 solve_device=solve_device,
                 solve_dtype=solve_dtype,
-                resume=None if _resume is None else _resume.loop,
             )
         )
 
@@ -653,7 +647,7 @@ def gauss_newton(
                 iteration=it,
             )
             gp = solves.pinned.g  # with bounds, zero along the pinned coordinates
-            d = -gp * min(1.0, solves.max_step / solves.step_size(gp))
+            d = -gp * min(1.0, solves.max_step / max(solves.step_size(gp), 1e-12))  # zero if all are pinned
             gtd = torch.dot(gc, d).item()
         t = 1.0
         dx = transfer(d, x.device, x.dtype)
@@ -792,7 +786,8 @@ class _PhaseSearch:
     The step ``d`` from the current point (the Gauss-Newton one, or a gradient step), on the solve side and as the
     points take it, its slope and max-norm; the length ``t`` of the current trial and the backtracks made; whether the
     first trial left ``x`` unmoved, and what the trials measured (:func:`measure_trial`); and the gradient steps below
-    ``step_tol`` in a row.
+    ``step_tol`` in a row. With bounds, ``step_max`` is that of the full step as projected, ``to_bound`` the length at
+    which ``d`` meets its first bound (``inf`` without) and ``faces`` the coordinates that it reaches there.
     """
 
     d: torch.Tensor  # (B, n), on the solve side
@@ -805,14 +800,17 @@ class _PhaseSearch:
     first_unmoved: torch.Tensor
     measure: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     short_fallbacks: torch.Tensor
+    to_bound: torch.Tensor
+    faces: torch.Tensor  # (B, n), on the CPU
 
 
 class GaussNewtonPhases(SystemPhases):
-    """Gauss-Newton without bounds as vectorised phases (:class:`piazzi._batch_driver.PhaseProgram`).
+    """Gauss-Newton as vectorised phases (:class:`piazzi._batch_driver.PhaseProgram`), bounds included.
 
     The loop of :func:`piazzi.gauss_newton` with ``method="gn"``, for the problems at the same stage together: the
-    ridged Gauss-Newton step (one batched LU) or, where it fails or does not descend, the gradient step; the full step,
-    evaluated by the system, then the backtracked ones, by ``value_fun`` when there is one; the Armijo test against the
+    ridged Gauss-Newton step (one batched LU, and another where a bound blocks a coordinate of the step) or, where it
+    fails or does not descend, the gradient step; the full step, evaluated by the system, then the backtracked ones
+    (with bounds, along the projected path), by ``value_fun`` when there is one; the Armijo test against the
     current loss or a non-monotone reference (:class:`piazzi._line_search.NonmonotoneRows`); the verdicts after a
     failed search; and the stops after an accepted step. Every rule of the runs it covers is here, so no problem is
     handed to its generator: the rules are those of a single run (:func:`armijo_bound`, :func:`at_noise_floor`,
@@ -833,16 +831,24 @@ class GaussNewtonPhases(SystemPhases):
         batch, g, f64 = x.shape[0], self.point.g, torch.float64
         self.search = _PhaseSearch(
             d=torch.zeros_like(g),
-            dx=torch.zeros(batch, self.n, dtype=x.dtype),
-            newton=torch.zeros(batch, dtype=torch.bool),
-            gtd=torch.zeros(batch, dtype=f64),
-            step_max=torch.zeros(batch, dtype=f64),
-            t=torch.ones(batch, dtype=f64),
-            backtracks=torch.zeros(batch, dtype=torch.long),
-            first_unmoved=torch.zeros(batch, dtype=torch.bool),
-            measure=(torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64), torch.zeros(batch, dtype=f64)),
-            short_fallbacks=torch.zeros(batch, dtype=torch.long),
+            dx=torch.zeros(batch, self.n, dtype=x.dtype, device="cpu"),
+            newton=torch.zeros(batch, dtype=torch.bool, device="cpu"),
+            gtd=torch.zeros(batch, dtype=f64, device="cpu"),
+            step_max=torch.zeros(batch, dtype=f64, device="cpu"),
+            t=torch.ones(batch, dtype=f64, device="cpu"),
+            backtracks=torch.zeros(batch, dtype=torch.long, device="cpu"),
+            first_unmoved=torch.zeros(batch, dtype=torch.bool, device="cpu"),
+            measure=(
+                torch.zeros(batch, dtype=f64, device="cpu"),
+                torch.zeros(batch, dtype=f64, device="cpu"),
+                torch.zeros(batch, dtype=f64, device="cpu"),
+            ),
+            short_fallbacks=torch.zeros(batch, dtype=torch.long, device="cpu"),
+            to_bound=torch.full((batch,), math.inf, dtype=f64, device="cpu"),
+            faces=torch.zeros(batch, self.n, dtype=torch.bool, device="cpu"),
         )
+        # The auxiliary output of the point that a non-monotone search returns.
+        self.best_aux: list[Any] | None = None if self.tracker is None or self.aux is None else [None] * batch
 
     def receive(self, rows, reply):
         stage = self._arrived(rows, reply)
@@ -856,27 +862,44 @@ class GaussNewtonPhases(SystemPhases):
         columns = super().columns()
         if self.tracker is not None:
             self.tracker.finish(columns, self.point.x, self.driver.converged, self.driver.messages)
+            if self.best_aux is not None and self.aux is not None:
+                # A problem that ended at its first evaluation, before any search, returns that point's.
+                pairs = zip(self.tracker.started.tolist(), self.best_aux, self.aux, strict=True)
+                columns["aux"] = [best if started else aux for started, best, aux in pairs]
         return columns
+
+    def _best_fun(self, i):
+        return None if self.tracker is None else self.tracker.point_f[i].to(self.loss_dtype)
+
+    def _take_best_aux(self, rows) -> None:
+        if self.best_aux is not None and self.aux is not None:
+            for i in rows.tolist():
+                self.best_aux[i] = self.aux[i]
 
     def _initial(self, rows):
         if self.tracker is not None:
             self.tracker.begin(rows, rows.take(self.point.x), rows.take(self.point.f_val))
+            self._take_best_aux(rows)
 
-    def _newton_step(
-        self, g: torch.Tensor, H: torch.Tensor, ridge: float, cap: tuple[Any, torch.Tensor | None]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The Gauss-Newton step of relative ridge ``ridge``, capped at ``cap`` (see :func:`step_cap`).
+    def _cap(self, rows, like):
+        """See :func:`step_cap`, whose ``manifold`` is each problem's, with its own ``x_scale``."""
+        x = rows.take(self.point.x)
+        if self.max_step is not None or self.x_scale is None:
+            return step_cap(self.max_step, self.manifold, x, like, batch=True)
+        scale = rows.take(self.x_scale)
+        if self.manifold is None or rescales_vectors(self.manifold):  # the size of x / x_scale, as the steps are
+            return step_cap(None, None, x / scale, like, batch=True)
+        return step_cap(None, self.manifold, x, like, batch=True)[0], transfer(scale, like.device, like.dtype)
 
-        And where it is one: solved, and a descent direction.
-        """
-        diag = H.diagonal(dim1=-2, dim2=-1)
-        if self.marquardt:
-            damp = ridge * marquardt_diagonal(diag)[1]
-        else:
-            damp = per_row(ridge * lane(diag.mean(-1)), g).expand_as(g)
-        d, info = torch.linalg.solve_ex(H + torch.diag_embed(damp), -g)
-        d = self._capped(d, *cap)[0]
-        return d, (info == 0).cpu() & (self._dot(g, d) < 0)
+    def _newton_step(self, rows, g: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each problem's Gauss-Newton step, and where it is one: solved, and a descent direction for ``g``."""
+
+        def solve(at, g, H):  # the ridge is relative to the curvature of the model with no coordinate pinned
+            mean = at.take(self.point.H).diagonal(dim1=-2, dim2=-1).mean(-1)
+            return ridged_rows(g, H, self.gn_ridge, marquardt=self.marquardt, cap=self._cap(at, g), mean=mean)
+
+        d, solved = self._pinned_solve(rows, solve)
+        return d, solved & (self._dot(g, d) < 0)
 
     def _step(self, rows):
         """Check the new models, then compute each problem's step and its first trial point, the full step."""
@@ -884,18 +907,24 @@ class GaussNewtonPhases(SystemPhases):
         if not len(rows):
             return
         s, g, x = self.search, rows.take(self.point.g), rows.take(self.point.x)
-        cap = step_cap(self.max_step, self.manifold, x, g, batch=True)
-        d, newton = self._newton_step(g, rows.take(self.point.H), self.gn_ridge, cap)
-        if not bool(newton.all()):
-            d = torch.where(newton.to(d.device)[:, None], d, self._capped(-g, *cap)[0])
+        d, newton = self._newton_step(rows, g)
+        if not bool(newton.all()):  # with bounds, zero along the pinned coordinates
+            steepest = capped_rows(-self._pinned(rows)[0], *self._cap(rows, g))
+            d = torch.where(newton.to(d.device)[:, None], d, steepest)
         dx = transfer(d, x.device, x.dtype)
-        x_new = self._retract(x, dx)
+        if self.box is None:
+            x_new, full = self._retract(rows, x, dx), d
+        else:
+            to_bound, faces = self.box.first_bound(rows, d)
+            rows.put(s.to_bound, to_bound)
+            rows.put(s.faces, faces)
+            x_new, full, _ = self.box.trial(rows, x, torch.ones_like(to_bound), dx)
         for kept, value in (
             (s.d, d),
             (s.dx, dx),
             (s.newton, newton),
             (s.gtd, self._dot(g, d)),
-            (s.step_max, max_lane(d)),
+            (s.step_max, max_lane(full)),
             (s.t, 1.0),
             (s.backtracks, 0),
             *zip(s.measure, NO_MEASURE, strict=True),
@@ -905,6 +934,7 @@ class GaussNewtonPhases(SystemPhases):
             rows.put(kept, value)
         still, it = (x_new == x).all(-1), rows.take(self.point.it) + 1
         rows.where(~still).put(self.stage, TRIAL)  # where the step does not change x, there is nothing to evaluate
+        self._notify(rows.where(still), False, it[still])
         at_minimiser = still & newton & self.is_distance
         self.driver.finish(rows.where(at_minimiser), True, "step below the resolution of x", it[at_minimiser])
         failed = still & ~at_minimiser
@@ -929,7 +959,7 @@ class GaussNewtonPhases(SystemPhases):
             at.put(s.first_unmoved, still & at.take(s.newton) & self.is_distance)
         measure = measure_trial(
             tuple(rows.take(kept) for kept in s.measure),
-            rows.take(s.newton),
+            rows.take(s.newton) & (self.box is None),  # with bounds, the trials are not on one ray
             t,
             fn,
             self.step_tol,
@@ -948,9 +978,13 @@ class GaussNewtonPhases(SystemPhases):
         if not bool(failed.any()):
             return
         rows, fn, x, t, backtracks = rows.keep(failed, fn, x, t, backtracks)
-        t = 0.5 * t
-        dx = rows.take(s.dx)
-        x_next = self._retract(x, per_row(t, dx) * dx)
+        dx, to_bound = rows.take(s.dx), rows.take(s.to_bound)
+        # Halving; after a trial that a bound cut, first the step to the first bound along d.
+        t = torch.where((to_bound > 0) & (to_bound < t), to_bound, 0.5 * t)
+        if self.box is None:
+            x_next = self._retract(rows, x, per_row(t, dx) * dx)
+        else:
+            x_next = self.box.trial(rows, x, t, dx, rows.take(s.faces) & (t == to_bound)[:, None])[0]
         # A step backtracked until it does not change x ends the search, as max_backtracks does.
         again = (backtracks < self.max_backtracks) & (x_next != x).any(-1)
         more = rows.where(again)
@@ -967,11 +1001,14 @@ class GaussNewtonPhases(SystemPhases):
         s, it = self.search, rows.take(self.point.it) + 1
         still = rows.take(s.first_unmoved)
         pred, seen = rows.take(s.gtd).abs(), rows.take(s.measure[0])
+        if self.box is not None:  # of the feasible step: the step's own prediction may be out of the box's reach
+            pred = self._dot(rows.take(self.point.g), self._feasible(rows, rows.take(s.d))).abs()
         at_noise = rows.take(s.newton) & predicts_no_change(
             pred, fn, rows.take(self.point.f_val), seen, self.loss_dtype
         )
         at_noise &= ~still
         failed = ~still & ~at_noise
+        self._notify(rows, False, it)
         self.driver.finish(rows.where(still), True, "step below the resolution of x", it[still])
         self.driver.finish(rows.where(at_noise), True, "predicted decrease below rounding noise", it[at_noise])
         self.driver.finish(rows.where(failed), False, "line search failed", it[failed])
@@ -983,6 +1020,7 @@ class GaussNewtonPhases(SystemPhases):
         if not bool(ok.all()):
             it = rows.take(self.point.it)[~ok] + 1
             message = "value_fun disagrees with objective at accepted trial"
+            self._notify(rows.where(~ok), False, it)
             self.driver.finish(rows.where(~ok), False, message, it)
             rows, reply = rows.where(ok), reply.where(ok)
         self._accept(rows, reply)
@@ -992,34 +1030,29 @@ class GaussNewtonPhases(SystemPhases):
         if not len(rows):
             return
         s, fn = self.search, lane(reply.loss)
-        newton, short = rows.take(s.newton), self._short(rows, rows.take(s.d))
-        small, fallback_short = newton & short, ~newton & short
+        newton, d = rows.take(s.newton), rows.take(s.d)
+        small = newton & self._short(rows, self._feasible(rows, d))
+        fallback_short = ~newton & self._short(rows, d)
         if not self.is_distance and bool(small.any()):  # a damped step: the lightly ridged one is judged instead
             check = rows.where(small)
-            g = check.take(self.point.g)
-            cap = step_cap(self.max_step, self.manifold, check.take(self.point.x), g, batch=True)
-            d, solved = self._newton_step(g, check.take(self.point.H), self.check_ridge, cap)
-            small[small.clone()] = solved & self._short(check, d)
+            g, H = self._pinned(check)
+            d, solved = ridged_rows(g, H, self.check_ridge, marquardt=self.marquardt, cap=self._cap(check, g))
+            descends = solved & (self._dot(g, d) < 0)
+            small = small.masked_scatter(small, descends & self._short(check, self._feasible(check, d)))
         ftol_hit = newton & function_change_small(self.ftol, rows.take(self.point.f_val), fn) & ~small
         it = self._move(rows, fn, reply)
         if self.tracker is not None:
-            self.tracker.accept(rows, rows.take(self.point.x), fn, self.loss_dtype)
+            better = self.tracker.accept(rows, rows.take(self.point.x), fn, self.loss_dtype)
+            self._take_best_aux(rows.where(better))
         fallbacks = torch.where(fallback_short, rows.take(s.short_fallbacks) + 1, 0)
         rows.put(s.short_fallbacks, fallbacks)
         rows.put(self.stage, STEP)
-        stuck = (fallbacks >= self.max_rejections) & ~small & ~ftol_hit
+        stop = self._notify(rows, True, it)
+        stuck = (fallbacks >= self.max_rejections) & ~small & ~ftol_hit & ~stop
         self.driver.finish(rows.where(small), True, "step below step_tol", it[small])
         self.driver.finish(rows.where(ftol_hit), True, "function change below ftol", it[ftol_hit])
+        self._stop(rows, stop, it)
         self.driver.finish(rows.where(stuck), False, "no descent direction from the curvature model", it[stuck])
-
-    def _short(self, rows, d: torch.Tensor) -> torch.Tensor:
-        """Whether each problem's step ``d`` from its current point is below ``step_tol`` or ``xtol``, and uncut."""
-        x = rows.take(self.point.x)
-        small = self._step_small(x, max_lane(d), self._retract(x, d.to("cpu")) if self.xtol > 0 else x)
-        if bool(small.any()):  # the length of a step cut to the cap is no estimate of the distance
-            cap, units = step_cap(self.max_step, self.manifold, x, d, batch=True)
-            small &= ~cut_by_cap(max_lane(d if units is None else d * units), cap)
-        return small
 
 
 def levenberg_marquardt(system: Callable, x0: torch.Tensor, **kwargs) -> OptimizeResult:

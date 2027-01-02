@@ -35,12 +35,13 @@ __all__ = [
     "LazyScalar",
     "RunLog",
     "current_row",
+    "iteration_record",
     "log_batch_path",
     "log_batch_result",
     "logged_backend",
     "new_run",
+    "print_iteration",
     "quiet",
-    "resumed",
     "run_logger",
     "silence",
 ]
@@ -54,7 +55,6 @@ BATCHED = logging.getLogger("piazzi.batched")  # the batched runs as a whole, an
 # batched run's number and the problem's row: the problem's own RunLog takes it, so that a solver that the user's code
 # (a callback, a linear solver) runs inside the generator is a run of its own.
 current_row: contextvars.ContextVar[tuple[int, int] | None] = contextvars.ContextVar("piazzi_row", default=None)
-resumed: contextvars.ContextVar[bool] = contextvars.ContextVar("piazzi_resumed", default=False)  # handed off to it
 quiet: contextvars.ContextVar[bool] = contextvars.ContextVar("piazzi_quiet", default=False)  # not a run: no records
 
 _runs = itertools.count(1)
@@ -108,6 +108,25 @@ class LazyScalar:
     __repr__ = __str__
 
 
+def iteration_record(
+    base: dict[str, Any], iteration: int, f: Any, f_start: Any, accepted: bool, counts: dict[str, int]
+) -> tuple[str, tuple[Any, ...], dict[str, Any]]:
+    """The text, arguments and fields of an iteration's record, in a run whose records all carry ``base``.
+
+    The two losses (tensors) are private copies, read when formatted.
+    """
+    fun, fun_start = LazyScalar(f.detach().clone()), LazyScalar(f_start.detach().clone())
+    args = (base["solver"], iteration, fun, "accepted" if accepted else "rejected")
+    fields = {"iteration": iteration, "accepted": accepted, "fun": fun, "fun_start": fun_start, **counts}
+    return "%s: iteration %d, fun=%s, %s", args, {**base, **fields}
+
+
+def print_iteration(progress: ProgressHandler, text: str, args: tuple[Any, ...], fields: dict[str, Any]) -> None:
+    """Give an iteration's record (:func:`iteration_record`) to the run's own handler (``verbose``)."""
+    record = {"name": run_logger(fields["solver"]).name, "levelno": logging.DEBUG, "levelname": "DEBUG"}
+    progress.handle(logging.makeLogRecord({**record, "msg": text, "args": args, **fields}))
+
+
 class RunLog:
     """The records of one run, to ``piazzi.<solver>``: the start, the iterations, the decisions and the end.
 
@@ -149,13 +168,10 @@ class RunLog:
         self.emit(level, text, *args, event=name, **extra)
 
     def start(self, size: int) -> None:
-        """The first record of a run of ``size`` variables (a problem handed over by the phases ``resumes``)."""
+        """The first record of a run of ``size`` variables."""
         if quiet.get():
             return
-        if resumed.get():
-            self.event("resumed", "resumed, %d variables", size, level=logging.INFO)
-        else:
-            self.event("start", "start, %d variables", size, level=logging.INFO)
+        self.event("start", "start, %d variables", size, level=logging.INFO)
 
     def iteration(self, iteration: int, f: Any, f_start: Any, accepted: bool, counts: dict[str, int]) -> None:
         """The record of an iteration, with the two losses (tensors) as private copies that are read when formatted.
@@ -164,14 +180,11 @@ class RunLog:
         """
         if self.progress is None and not self.enabled(logging.DEBUG):
             return
-        fun, fun_start = LazyScalar(f.detach().clone()), LazyScalar(f_start.detach().clone())
-        text, args = "iteration %d, fun=%s, %s", (iteration, fun, "accepted" if accepted else "rejected")
-        fields = {"iteration": iteration, "accepted": accepted, "fun": fun, "fun_start": fun_start, **counts}
-        self.emit(logging.DEBUG, text, *args, **fields)
+        text, args, fields = iteration_record(self.base, iteration, f, f_start, accepted, counts)
+        if self.enabled(logging.DEBUG):
+            self.logger.log(logging.DEBUG, text, *args, extra=fields)
         if self.progress is not None:
-            record = {"name": self.logger.name, "levelno": logging.DEBUG, "levelname": "DEBUG"}
-            message = {"msg": "%s: " + text, "args": (self.solver, *args)}
-            self.progress.handle(logging.makeLogRecord({**record, **message, **self.base, **fields}))
+            print_iteration(self.progress, text, args, fields)
 
     def end(self, f: Any, n_iter: int, converged: bool, message: str, counts: dict[str, int]) -> None:
         """The last record of a run: the verdict (``message``), the iterations, the final loss and the counts."""

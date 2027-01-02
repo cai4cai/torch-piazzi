@@ -67,7 +67,7 @@ Every record carries its data as attributes, so that a JSON formatter or a log c
 | `fun_start` | `DEBUG` (iterations) | the objective at the start of the iteration |
 | `n_fun_grad`, `n_fun`, `n_system`, `n_linear_iter` | `DEBUG`, `INFO` (end) | the evaluations so far, by kind |
 | `converged`, `verdict`, `n_iter` | `INFO` (end) | the result's `converged`, `message` and `n_iter` |
-| `event` | all but iterations | `start`, `limited` (a third-party solver's `WARNING`), `resumed` (a problem handed to its generator by the vectorised phases), `end`, `problem_ended`, `round`, or the name of a decision (above); an iteration record has none |
+| `event` | all but iterations | `start`, `limited` (a third-party solver's `WARNING`), `end`, `problem_ended`, `round`, or the name of a decision (above); an iteration record has none |
 | `problem` | all, in a batched run | the row of `x0` of the problem the record belongs to |
 | `batch_size`, `vectorised`, `reason`, `n_converged` | `piazzi.batched` | the batch, whether it ran in vectorised phases, why not, and the problems that converged |
 | `round`, `active`, `ended` | `piazzi.batched`, `DEBUG` | a round of the batched driver: the problems still running, and the rows that the vectorised phases ended in it (a problem in its own generator has its own end record) |
@@ -82,7 +82,7 @@ handler.addFilter(lambda record: getattr(record, "run", None) == 17)  # other li
 
 The number is a field and not part of the logger's name (`piazzi.lbfgs.17`) because `logging` keeps every named logger until the process ends, and nobody could configure a logger whose name is not known before the run. Processes count separately: use it with the record's `process` when several write to one log.
 
-In a batched run, the records of a problem that runs in its own generator carry its `problem`. The vectorised phases (`vectorised="auto"`, with no callback) advance the whole batch at once, so they log per problem only when it ends (`piazzi.batched`, `INFO`, `event="problem_ended"`, with `problem`, `converged`, `verdict` and `n_iter`), and once per round for the batch (`DEBUG`, `event="round"`: the problems still running and the rows that ended in it), not an iteration record per problem: that would be a Python loop over the rows at every step, which the phases exist to avoid. A problem that they hand to its generator logs from there on as a single run does, starting with a `resumed` record in place of `start`. For every problem's iterations, pass a `callback` (it moves the run to the generators, and the `piazzi.batched` record says so).
+In a batched run, the records of a problem that runs in its own generator carry its `problem`. The vectorised phases (`vectorised="auto"` from 16 problems) advance the whole batch at once, so they log per problem only when it ends (`piazzi.batched`, `INFO`, `event="problem_ended"`, with `problem`, `converged`, `verdict` and `n_iter`), and once per round for the batch (`DEBUG`, `event="round"`: the problems still running and the rows that ended in it), not an iteration record per problem: that would be a Python loop over the rows at every step, which the phases exist to avoid. For the iteration records of every problem, run the generators (`vectorised=False`); a `callback` or `verbose=True` also sees every problem's iterations, and in {func}`piazzi.minimize_batched` moves the run to the generators.
 
 ## Printing the table from the log
 
@@ -93,7 +93,7 @@ logging.getLogger("piazzi").addHandler(piazzi.ProgressHandler(every=5))
 logging.getLogger("piazzi").setLevel(logging.DEBUG)
 ```
 
-`verbose=True` uses the same handler and the same records, but privately: the run gives its iteration records to a `ProgressHandler` of its own, not through the logger. So `verbose` changes no logger's level or handlers, prints only the run it was passed to (not one that its objective makes, nor another thread's), and prints even if the application silenced the loggers. With both `verbose=True` and a `ProgressHandler` on the logger, the run is printed twice. In a batched run, `verbose` needs every problem's iterations and so keeps the run off the vectorised phases, as a `callback` does.
+`verbose=True` uses the same handler and the same records, but privately: the run gives its iteration records to a `ProgressHandler` of its own, not through the logger. So `verbose` changes no logger's level or handlers, prints only the run it was passed to (not one that its objective makes, nor another thread's), and prints even if the application silenced the loggers. With both `verbose=True` and a `ProgressHandler` on the logger, the run is printed twice. In a batched run, `verbose` prints every problem's iterations, in the vectorised phases of the least-squares methods too; {func}`piazzi.minimize_batched` runs the generators for it, as for a `callback`.
 
 {func}`piazzi.print_progress` is a `callback` that prints the same table, for a `file` of your choice.
 

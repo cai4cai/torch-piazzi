@@ -230,16 +230,12 @@ def test_batched_generator_runs_carry_their_problem(collect):
 
 def test_batched_phases_log_one_record_at_each_end_of_the_batch(collect):
     phases_run()
-    # One record at each end of the batch. A problem that the phases hand to its generator (what they do not cover)
-    # logs as a single run does, with its row, and its run resumes, not starts.
+    # One record at each end of the batch, and none of a single run: every problem stays in the phases.
     batched = [r for r in collect.records if r.name == "piazzi.batched" and not hasattr(r, "event")]
     assert collect.records[0] is batched[0] and len(batched) == 2
     assert batched[0].vectorised is True
     assert float(batched[1].n_converged) == 40
-    solver_records = [r for r in collect.records if r.name == "piazzi.lm"]
-    assert all(hasattr(r, "problem") for r in solver_records)
-    assert not events(collect, "lm", "start")
-    assert all(r.event in ("resumed", "end", "evaluation") or not hasattr(r, "event") for r in solver_records)
+    assert not [r for r in collect.records if r.name == "piazzi.lm"]
 
 
 def test_the_fallback_to_generators_gives_its_reason(collect):
@@ -248,11 +244,11 @@ def test_the_fallback_to_generators_gives_its_reason(collect):
         batched_residuals,
         x0,
         args=(y.expand(40, -1),),
-        callback=lambda info: None,
+        linear_solver=piazzi.dense_solver,  # a callable: no optional dependency
         method="lm",
     )
     first = collect.records[0]
-    assert first.vectorised is False and first.reason == "a callback or verbose"
+    assert first.vectorised is False and first.reason == "a linear solver other than the dense one"
 
 
 # --- the run's number --------------------------------------------------------------------------------------------

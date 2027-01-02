@@ -145,7 +145,6 @@ def solver(requests: Callable[P, Requests[R]]) -> Callable[P, R]:
     The generator function is written once, with the solver's signature, defaults and docstring; the solver keeps them
     (``functools.wraps``, and a signature whose return annotation is the result's), and :func:`requests_of` gives the
     generator function back, so that a batched run creates one generator per problem with the solver's arguments.
-    A keyword-only parameter whose name starts with ``_`` is private to the batched runs and left out of the signature.
     """
 
     @functools.wraps(requests)
@@ -155,9 +154,7 @@ def solver(requests: Callable[P, Requests[R]]) -> Callable[P, R]:
     signature = inspect.signature(requests)
     annotation = signature.return_annotation
     result = annotation.removeprefix("Requests[").removesuffix("]") if isinstance(annotation, str) else annotation
-    # A parameter whose name starts with "_" is private to piazzi's batched runs (a hand-off's state): not shown.
-    public = [p for p in signature.parameters.values() if not p.name.startswith("_")]
-    setattr(solve, "__signature__", signature.replace(parameters=public, return_annotation=result))  # noqa: B010
+    setattr(solve, "__signature__", signature.replace(return_annotation=result))  # noqa: B010
     return solve
 
 

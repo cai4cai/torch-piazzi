@@ -18,15 +18,18 @@ import torch
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, coordinate_scale, rescales_vectors
 from ._sparse import entries, is_sparse
-from ._tensors import transfer
+from ._tensors import lane, max_lane, per_row, transfer
 
 __all__ = [
     "Box",
+    "BoxRows",
+    "feasible_bound_rows",
     "in_box",
     "make_strictly_feasible",
     "parse_bounds",
     "parse_strict_bounds",
     "pin_coordinates",
+    "pin_rows",
     "pinned_model",
     "projected_gradient_norm",
     "step_in_box",
@@ -121,11 +124,18 @@ def step_in_box(
 
 def projected_gradient_norm(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> float:
     """Max-norm of the projected gradient ``P(x - g) - x`` (the optimality measure of L-BFGS-B)."""
-    pg = g.clone()
-    neg, pos = g < 0, g > 0
-    pg[neg] = torch.maximum(x - ub, g)[neg]  # a step down the gradient stops at the upper bound
-    pg[pos] = torch.minimum(x - lb, g)[pos]
-    return pg.abs().max().item() if pg.numel() else 0.0
+    return projected_gradient(x, g, lb, ub).abs().max().item() if g.numel() else 0.0
+
+
+def projected_gradient(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> torch.Tensor:
+    """The projected gradient ``x - P(x - g)``, entry by entry: of one point, or of one per row."""
+    # A step down the gradient stops at the upper bound where g < 0, and at the lower one where g > 0.
+    return torch.where(g < 0, torch.maximum(x - ub, g), torch.where(g > 0, torch.minimum(x - lb, g), g))
+
+
+def active_coordinates(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> torch.Tensor:
+    """The coordinates that are fixed, or on a bound with the gradient ``g`` pointing out of the box."""
+    return (lb == ub) | ((x == lb) & (g > 0)) | ((x == ub) & (g < 0))
 
 
 def parse_strict_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tensor, torch.Tensor]:
@@ -236,6 +246,15 @@ def pin_coordinates(
     return torch.sparse_coo_tensor(indices, values, H.shape, check_invariants=False).coalesce(), g, pinned_diag
 
 
+def pin_rows(H: torch.Tensor, g: torch.Tensor, free: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`pin_coordinates` for the dense model ``H``, ``(k, n, n)``, and ``g``, ``(k, n)``, of each problem."""
+    diag = H.diagonal(dim1=-2, dim2=-1)
+    pin = torch.where(free, diag.abs(), 0.0).amax(-1, keepdim=True)
+    pin = torch.where(pin > 0, pin, 1.0)
+    keep = (free[:, :, None] & free[:, None, :]).to(H.dtype)
+    return H * keep + torch.diag_embed((~free).to(H.dtype) * pin), torch.where(free, g, 0.0)
+
+
 def pinned_model(mc: LocalQuadraticModel, free: torch.Tensor) -> LocalQuadraticModel:
     """``mc`` with the coordinates that are not ``free`` pinned: a zero step along them in every solve.
 
@@ -277,12 +296,35 @@ def trial_in_box(
     bound it moves towards (from :func:`step_to_bound`), are put on that bound, so that rounding does not leave them a
     hair inside, where they would not count as active at the next point.
     """
+    x_new, clipped = trials_in_box(x, step, lb, ub, scale, faces)
+    return x_new, bool(clipped)
+
+
+def trials_in_box(
+    x: torch.Tensor,
+    step: torch.Tensor,
+    lb: torch.Tensor,
+    ub: torch.Tensor,
+    scale: torch.Tensor | None = None,
+    faces: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`trial_in_box` over the last dimension, for one point or one per row: ``clipped`` is a tensor."""
     unclamped = x + (step if scale is None else scale * step)
     x_new = step_in_box(x, step, lb, ub, scale)
-    clipped = not torch.equal(x_new, unclamped)
+    clipped = (x_new != unclamped).any(-1)
     if faces is not None:
         x_new = torch.where(faces, torch.where(step > 0, ub, lb), x_new)
     return x_new, clipped
+
+
+def cut_to_gaps(step: torch.Tensor, lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+    """``step`` cut, coordinate by coordinate, to the gaps ``lower <= 0 <= upper`` to the bounds."""
+    return torch.minimum(torch.maximum(step, lower), upper)
+
+
+def blocked_by_gaps(step: torch.Tensor, lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+    """The coordinates on a bound (a gap of zero) that ``step`` points out of."""
+    return ((lower == 0) & (step < 0)) | ((upper == 0) & (step > 0))
 
 
 class Box:
@@ -323,7 +365,7 @@ class Box:
         self._scale_x = None if self.scale is None else transfer(self.scale, x.device, x.dtype)
         self.point = point
         self.lower, self.upper = self.to_tangent(lower - point), self.to_tangent(upper - point)
-        active = (lower == upper) | ((point == lower) & (g > 0)) | ((point == upper) & (g < 0))
+        active = active_coordinates(point, g, lower, upper)
         self.free = ~active if bool(active.any()) else None
 
     def host(self, v: torch.Tensor) -> torch.Tensor:
@@ -340,11 +382,11 @@ class Box:
 
     def cut(self, step: torch.Tensor) -> torch.Tensor:
         """``step`` cut to the box, coordinate by coordinate: the feasible part of a distance estimate."""
-        return torch.minimum(torch.maximum(step, self.lower), self.upper)
+        return cut_to_gaps(step, self.lower, self.upper)
 
     def blocked(self, step: torch.Tensor) -> torch.Tensor:
         """The coordinates on a bound that ``step`` points out of: the projection clips them at every step."""
-        return ((self.lower == 0) & (step < 0)) | ((self.upper == 0) & (step > 0))
+        return blocked_by_gaps(step, self.lower, self.upper)
 
     def first_bound(self, step: torch.Tensor) -> tuple[float, torch.Tensor]:
         """The step along ``step`` to the first bound it meets, not counting one it is already on, and its faces.
@@ -364,6 +406,78 @@ class Box:
         """
         x_a, clipped = trial_in_box(self.x, a * step_x, self.lb, self.ub, self._scale_x, faces)
         return x_a, self.to_tangent(self.host(x_a) - self.point), clipped
+
+
+class BoxRows:
+    """:class:`Box` for the problems of a batch, as columns: the bounds as each problem's current model sees them.
+
+    The state of the vectorised phases, with the rules of a single run. ``lb`` and ``ub`` are the bounds and ``scale``
+    the scale of each coordinate (``None`` without ``x_scale``), one flat row per problem, on the side of ``x``;
+    ``like`` is a tensor of the shape, device and dtype of the gradients. :meth:`linearise` takes the point and gradient
+    of some problems, and the other methods read them; ``rows`` are :class:`piazzi._batch_driver.Rows`.
+
+    Attributes:
+        point (Tensor): each problem's point on the solve side, shaped ``(B, n)``, as are the others.
+        lower (Tensor): the step to each lower bound, in the coordinates of ``g``. upper (Tensor): likewise.
+        free (Tensor): the coordinates that are not pinned. The solves of a linearisation may pin more of them.
+    """
+
+    def __init__(self, lb: torch.Tensor, ub: torch.Tensor, scale: torch.Tensor | None, like: torch.Tensor):
+        def host(t):
+            return transfer(t, like.device, like.dtype)
+
+        self.lb, self.ub, self.scale_x = lb, ub, scale
+        self.lb_h, self.ub_h = host(lb), host(ub)
+        self.scale = None if scale is None else host(scale)
+        self.point, self.lower, self.upper = (torch.zeros_like(like) for _ in range(3))
+        self.free = torch.ones_like(like, dtype=torch.bool)
+
+    def _tangent(self, rows, v: torch.Tensor) -> torch.Tensor:
+        return v if self.scale is None else v / rows.take(self.scale)
+
+    def linearise(self, rows, x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+        """Take each problem's point ``x`` and gradient ``g``; the max-norm of its projected gradient."""
+        point, lb, ub = transfer(x, g.device, g.dtype), rows.take(self.lb_h), rows.take(self.ub_h)
+        rows.put(self.point, point)
+        rows.put(self.lower, self._tangent(rows, lb - point))
+        rows.put(self.upper, self._tangent(rows, ub - point))
+        rows.put(self.free, ~active_coordinates(point, g, lb, ub))
+        y, lower, upper = (self._tangent(rows, v) for v in (point, lb, ub))
+        return max_lane(projected_gradient(y, g, lower, upper))
+
+    def cut(self, rows, step: torch.Tensor) -> torch.Tensor:
+        """Each problem's ``step`` cut to its box: the feasible part of a distance estimate."""
+        return cut_to_gaps(step, rows.take(self.lower), rows.take(self.upper))
+
+    def blocked(self, rows, step: torch.Tensor) -> torch.Tensor:
+        """The coordinates on a bound that each problem's ``step`` points out of."""
+        return blocked_by_gaps(step, rows.take(self.lower), rows.take(self.upper))
+
+    def first_bound(self, rows, step: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """:meth:`Box.first_bound`: the strides in float64 on the CPU, and the faces on the side of ``x``."""
+        lower, upper = rows.take(self.lower), rows.take(self.upper)
+        stride, faces = first_bound(torch.zeros_like(step), step, lower, upper, skip_zero_gaps=True)
+        return lane(stride), faces.to(self.lb.device)
+
+    def trial(
+        self, rows, x: torch.Tensor, a: torch.Tensor, step_x: torch.Tensor, faces: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """:meth:`Box.trial`: the points ``P(x + a s)``, their steps and whether a bound cut them, one per problem."""
+        scale = None if self.scale_x is None else rows.take(self.scale_x)
+        limits = rows.take(self.lb), rows.take(self.ub)
+        x_a, clipped = trials_in_box(x, per_row(a, step_x) * step_x, *limits, scale, faces)
+        return x_a, self.step_to(rows, x_a), clipped
+
+    def step_to(self, rows, x_new: torch.Tensor) -> torch.Tensor:
+        """The step from each problem's point to ``x_new``, in the coordinates of ``g``, on the solve side."""
+        point = rows.take(self.point)
+        return self._tangent(rows, transfer(x_new, point.device, point.dtype) - point)
+
+    def clamped(self, rows, x: torch.Tensor, step: torch.Tensor) -> torch.Tensor:
+        """``x + step`` clamped to the bounds, for ``step`` in the coordinates of ``g`` on the solve side."""
+        ambient = step if self.scale is None else step * rows.take(self.scale)
+        moved = x + transfer(ambient, x.device, x.dtype)
+        return torch.minimum(torch.maximum(moved, rows.take(self.lb)), rows.take(self.ub))
 
 
 def check_bounds_manifold(manifold: Manifold | None) -> None:
@@ -386,3 +500,22 @@ def feasible_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[torch.T
     if bool(((x < limits[0]) | (x > limits[1])).any()):
         raise ValueError("x0 is outside bounds")
     return limits
+
+
+def feasible_bound_rows(bounds: list, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`feasible_bounds` for the problems of a batch: flat ``(lb, ub)`` like ``x``, one row per problem.
+
+    ``bounds`` has the bounds of each problem, in any form of :func:`parse_bounds`; the problems that share one (the
+    same objects) share its parsing.
+    """
+    parsed: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+    pairs = []
+    for b, point in zip(bounds, x, strict=True):
+        key = tuple(id(side) for side in b) if isinstance(b, (tuple, list)) else (id(b),)
+        if key not in parsed:
+            parsed[key] = parse_bounds(b, point, shape)
+        pairs.append(parsed[key])
+    lb, ub = (torch.stack(side) for side in zip(*pairs, strict=True))
+    if bool(((x < lb) | (x > ub)).any()):
+        raise ValueError("x0 is outside bounds")
+    return lb, ub
