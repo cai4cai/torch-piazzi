@@ -48,7 +48,7 @@ res.x, res.converged, res.n_fun_grad  # 13, 11 and 13 evaluations: each problem'
 - **Armijo searches defer their gradients.** With `line_search="armijo"`, `"gll"` or `"zh_average"` (the default of `lbfgs` and `bfgs`), each trial is evaluated with its autograd graph kept, as in a single run. After a call of trials, the problems that accept theirs get their gradients from one backward through that call's graph, which is then let go, before the next call. A backward for some rows of a call costs about as much as one for all of them, so when the problems of a call are out of step (some accept, others reject and backtrack), the batch pays for backward passes that a loop would skip; the counts are those of single runs (a rejected trial is one `n_fun`, an accepted one `n_fun_grad`). The strong Wolfe and Hager-Zhang searches need the gradient of every trial, and have no such cost.
 - `value_fun` goes in `options`, batched like `fun`. `bounds` (L-BFGS-B, `method="lbfgs"`) and `x_scale` are shared or given one row per problem, as for least squares. `callback`, `verbose` and `max_batch` work as above.
 - `state_device` works as for least squares (below): each problem's solver state (its point, gradient and curvature history) stays on the CPU by default (see the timings below).
-- `vectorised` works as for least squares: from 16 problems, `lbfgs`, `bfgs` and `hzcg` with any line search run in vectorised phases (below). On a manifold, a problem may then differ from its single run in the last bits.
+- `vectorised` works as for least squares: from 16 problems, `lbfgs`, `bfgs` and `hzcg` with any line search run in vectorised phases (below); with `bounds`, only problems of at most 4,000 variables do. On a manifold, a problem may then differ from its single run in the last bits.
 
 ## How it works, and what it costs
 
@@ -68,11 +68,11 @@ The phases cover `lm`, `gn` and traditional `dogleg` in the ellipsoid (not `dogl
 
 ### Vectorised phases of L-BFGS, BFGS and HZCG
 
-For `method="lbfgs"` and `method="bfgs"` of {func}`piazzi.minimize_batched` the problems at the same stage advance together too: each problem's direction from its own curvature pairs (the two-loop recursion over a stack of each problem's pairs, newest last) or its own dense inverse Hessian, the first trial step, the Armijo test (against the reference loss of `"gll"` and `"zh_average"`), the backtracking by quadratic interpolation, the curvature update with its noise checks, and the stopping tests after a failed search or an accepted step. The rules are those of a single run, written once for numbers and tensors (in `piazzi._lbfgs` and `piazzi._line_search`). The trials of a round are one call of `fun` with its graph kept, and the problems that accept theirs get their gradients from one backward through it, as with the generators. The strong Wolfe and Hager-Zhang searches (`line_search="strong_wolfe"` and `"hager_zhang"`) branch too much to run as tensor masks, so each problem's search runs the rules of a single run's on numbers, as for `hzcg` below, and every trial is a value-and-gradient evaluation. Every rule of these runs is in the phases, so no problem leaves them. They cover runs without `bounds`, `callback`, `verbose`, `has_aux` or `value_fun`, with a manifold and an `x_scale` shared by all problems and the state on the CPU.
+For `method="lbfgs"` and `method="bfgs"` of {func}`piazzi.minimize_batched` the problems at the same stage advance together too: each problem's direction from its own curvature pairs (the two-loop recursion over a stack of each problem's pairs, newest last) or its own dense inverse Hessian, the first trial step, the Armijo test (against the reference loss of `"gll"` and `"zh_average"`), the backtracking by quadratic interpolation, the curvature update with its noise checks, and the stopping tests after a failed search or an accepted step. The rules are those of a single run, written once for numbers and tensors (in `piazzi._lbfgs` and `piazzi._line_search`). The trials of a round are one call of `fun` with its graph kept, and the problems that accept theirs get their gradients from one backward through it, as with the generators. The strong Wolfe and Hager-Zhang searches (`line_search="strong_wolfe"` and `"hager_zhang"`) branch too much to run as tensor masks, so each problem's search runs the rules of a single run's on numbers, as for `hzcg` below, and every trial is a value-and-gradient evaluation. Every rule of these runs is in the phases, so no problem leaves them. With `bounds` (L-BFGS-B), shared or one row per problem, the generalised Cauchy points and the subspace steps of a round are computed together for the problems that store as many curvature pairs, and each trial stays in its problem's box. The phases cover runs with or without `bounds`, without `callback`, `verbose`, `has_aux` or `value_fun`, with a manifold and an `x_scale` shared by all problems and the state on the CPU.
 
 For `method="hzcg"` (with the Hager-Zhang search, `line_search="hager_zhang"`, the default, or the strong Wolfe search), the phases start each iteration of every problem together (its slope, step cap and first length), evaluate the trials of all the searches that wait for one in one call (every trial needs its gradient), reuse the evaluations of points already evaluated since the last accepted one, and apply the stopping tests, the cycle test and the conjugate update together. The search itself branches too much to run as tensor masks: each problem's search runs the rules of a single run's on numbers (a generator of the step lengths to try), and the phases answer the questions of all the searches at once (the loss and slope at a step, and whether two steps' points are told apart). The same conditions as for L-BFGS apply.
 
-The generic minimisers compute their dot products as a product and a sum over the last dimension, and the products of BFGS's inverse Hessian with one batched matrix product (a batch of one in a single run), in single runs and in the phases alike (`torch.dot` and a plain `H @ v`, which no batched operator reproduces, round differently; L-BFGS-B's Cauchy point and subspace step, which the phases do not run, keep `torch.dot`), so on the tests' batches of 64 Rosenbrock problems, in float32 and float64, every problem in the phases takes its generator's path bit for bit, as it does on NIST's BoxBOD, whose searches go round cycles at the rounding floor. On a manifold, the phases retract with one batched `plus`, which can round differently, so a problem can differ from its generator in the last bits, and its path can diverge near a tolerance. All 4,000 float32 registrations on SE(3) of the slow sweep test (1,000 for each of four orders of computing the residual) still converge at their minimisers with `lbfgs` in the phases, with `step_tol=1e-6` and with the default options.
+The generic minimisers compute their dot products as a product and a sum over the last dimension, and the products of BFGS's inverse Hessian with one batched matrix product (a batch of one in a single run), in single runs and in the phases alike (`torch.dot` and a plain `H @ v`, which no batched operator reproduces, round differently; L-BFGS-B's Cauchy point and subspace step take sums of elementwise products for the small matrix products too, up to about 160 variables with 10 pairs, and leave the larger ones to the BLAS, so larger bounded problems can differ from their generators in the last bits), so on the tests' batches of 64 Rosenbrock problems, in float32 and float64, every problem in the phases takes its generator's path bit for bit, as it does on NIST's BoxBOD, whose searches go round cycles at the rounding floor. On a manifold, the phases retract with one batched `plus`, which can round differently, so a problem can differ from its generator in the last bits, and its path can diverge near a tolerance. All 4,000 float32 registrations on SE(3) of the slow sweep test (1,000 for each of four orders of computing the residual) still converge at their minimisers with `lbfgs` in the phases, with `step_tol=1e-6` and with the default options.
 
 Batched products and reductions can round differently from one problem at a time, and the result of a batched kernel can depend on how many rows share the call. A problem solved in a batch can then differ from its single-problem run in the last bits, and its path can diverge near a tolerance (an extra iteration, a different verdict). Compare batched results with single-problem ones to a tolerance, and rate-based tests by their failure rates, not by seeds.
 
@@ -210,6 +210,34 @@ A registration takes about 200 L-BFGS iterations, and the per-problem work of it
 These were measured while single runs still took their dot products from `torch.dot`, which rounds differently (the generators now pass the sweep on the CPU, and the phases still miss one problem per order).
 
 On the Rosenbrock problems of the tests (4 variables, `max_iter=300`, float64, one CPU thread, the best of two or three runs), the phases are 12 and 48 times faster than the generators for `lbfgs` on 512 and 2,048 problems (154 and 169 ms against 1,862 and 8,021 ms), 18 and 37 times for `bfgs` (82 and 164 ms against 1,452 and 6,122 ms), and as fast on 16. For `hzcg` (`max_iter=2000`, about 230 evaluations per problem), they are 7.5 and 6.7 times faster on 512 and 2,048 problems (1,468 and 6,444 ms against 10,967 and 43,328 ms) and 1.2 times on 16: the rules of each problem's Hager-Zhang search still run in Python, and are most of the remaining time.
+
+With bounds (L-BFGS-B), on the same Rosenbrock problems in the box `(0, 0.8)`, which is active at every solution, on another machine (one thread of a cloud Intel Xeon at 2.1 GHz, medians of three to seven runs, one run of the generators from 512 problems):
+
+| Dtype (CPU) | Problems | Generators (ms) | Phases (ms) | Speed-up |
+|---|---:|---:|---:|---:|
+| float64 | 1 | 22.7 | 35.7 | 0.6 |
+| float64 | 8 | 131 | 64.3 | 2.0 |
+| float64 | 16 | 257 | 69.2 | 3.7 |
+| float64 | 32 | 516 | 79.5 | 6.5 |
+| float64 | 512 | 8,307 | 342 | 24.3 |
+| float64 | 2,048 | 34,274 | 1,337 | 25.6 |
+| float32 | 1 | 20.6 | 32.8 | 0.6 |
+| float32 | 8 | 115 | 59.5 | 1.9 |
+| float32 | 16 | 223 | 67.4 | 3.3 |
+| float32 | 32 | 442 | 78.6 | 5.6 |
+| float32 | 512 | 7,006 | 302 | 23.2 |
+
+The gain shrinks as the problems grow, because the tensor work of each problem outweighs its Python work. On a separable quartic in a box, 25 iterations in float64 on the same machine, the phases and the generators break even between 3,000 and 5,000 variables, so `"auto"` uses the generators above 4,000:
+
+| Problems | Variables | Generators (ms) | Phases (ms) | Speed-up |
+|---:|---:|---:|---:|---:|
+| 16 | 1,000 | 663 | 236 | 2.8 |
+| 16 | 3,000 | 925 | 735 | 1.3 |
+| 16 | 5,000 | 1,266 | 1,312 | 0.96 |
+| 16 | 20,000 | 3,904 | 6,721 | 0.58 |
+| 64 | 1,000 | 3,155 | 996 | 3.2 |
+| 64 | 3,000 | 3,713 | 3,214 | 1.2 |
+| 64 | 10,000 | 9,342 | 12,724 | 0.73 |
 
 A problem with many variables: TV-regularised denoising of 8 images (`0.5 |x - y|^2 + 0.1 sum(sqrt(0.01 + |grad x|^2))`), 100 L-BFGS iterations with Armijo, float32, medians of three runs after a warm-up.
 

@@ -131,8 +131,7 @@ def dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     A product and a sum rather than ``torch.dot``, which takes vectors only and whose kernel no batched operator
     reproduces (not even ``torch.vmap(torch.dot)``): the generic minimisers use this one form in single runs and in
     their vectorised phases, so a problem rounds the same in both (on vectors of up to some tens of thousands of
-    entries, beyond which the sum of one vector is split over threads). The Cauchy point and subspace step of
-    L-BFGS-B (``_lbfgsb.py``, which the phases do not run) keep ``torch.dot``.
+    entries, beyond which the sum of one vector is split over threads).
     """
     return (a * b).sum(-1)
 

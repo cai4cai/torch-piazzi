@@ -18,10 +18,11 @@ import torch
 from ._local_quadratic_model import LocalQuadraticModel
 from ._manifolds import Manifold, coordinate_scale, rescales_vectors
 from ._sparse import entries, is_sparse
-from ._tensors import transfer
+from ._tensors import max_lane, transfer
 
 __all__ = [
     "Box",
+    "bound_rows",
     "in_box",
     "make_strictly_feasible",
     "parse_bounds",
@@ -29,6 +30,7 @@ __all__ = [
     "pin_coordinates",
     "pinned_model",
     "projected_gradient_norm",
+    "projected_gradient_size",
     "step_in_box",
     "step_to_bound",
     "trial_in_box",
@@ -121,11 +123,14 @@ def step_in_box(
 
 def projected_gradient_norm(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> float:
     """Max-norm of the projected gradient ``P(x - g) - x`` (the optimality measure of L-BFGS-B)."""
-    pg = g.clone()
-    neg, pos = g < 0, g > 0
-    pg[neg] = torch.maximum(x - ub, g)[neg]  # a step down the gradient stops at the upper bound
-    pg[pos] = torch.minimum(x - lb, g)[pos]
-    return pg.abs().max().item() if pg.numel() else 0.0
+    return projected_gradient_size(x, g, lb, ub).item()
+
+
+def projected_gradient_size(x: torch.Tensor, g: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> torch.Tensor:
+    """:func:`projected_gradient_norm` over the last dimension, for one point or one per row (:func:`max_lane`)."""
+    # a step down the gradient stops at the upper bound, or at the lower one
+    down, up = torch.maximum(x - ub, g), torch.minimum(x - lb, g)
+    return max_lane(torch.where(g < 0, down, torch.where(g > 0, up, g)))
 
 
 def parse_strict_bounds(bounds, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tensor, torch.Tensor]:
@@ -158,18 +163,39 @@ def strict_bound_rows(bounds: list, x: torch.Tensor, shape: torch.Size) -> tuple
     ``bounds`` has a ``(lb, ub)`` pair per problem, all of the same form (a shared bound is one object in every pair),
     whose first the caller has parsed: that checked the form. Also checks that ``x`` lies within them, as ``trf`` does.
     """
-
-    def rows(values):
-        if all(v is values[0] for v in values):
-            return torch.as_tensor(values[0], dtype=x.dtype, device=x.device).expand(shape).reshape(-1).expand_as(x)
-        return torch.stack(values).to(x).reshape(x.shape)
-
-    lb, ub = (rows(list(side)) for side in zip(*bounds, strict=True))
+    lb, ub = (_side_rows(list(side), x, shape) for side in zip(*bounds, strict=True))
     if not bool((lb < ub).all()):
         raise ValueError("each lower bound must be strictly less than the upper bound")
     if not bool(rows_in_box(x, lb, ub).all()):
         raise ValueError("x0 is infeasible: it lies outside the bounds")
     return lb, ub
+
+
+def bound_rows(bounds: list, x: torch.Tensor, shape: torch.Size) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`parse_bounds` for the problems of a batch: flat ``(lb, ub)`` like ``x``, one row per problem.
+
+    ``bounds`` has each problem's bounds, all of the same form (a ``(lb, ub)`` pair, whose shared sides are one object
+    in every pair, or a tensor of ``(min, max)`` rows, one object if shared), whose first the caller has parsed: that
+    checked the form.
+    """
+    if isinstance(bounds[0], torch.Tensor):
+        rows = _side_rows(bounds, x, bounds[0].shape)
+        lb, ub = rows.reshape(*x.shape, 2).unbind(-1)
+    else:
+        sides = zip(zip(*bounds, strict=True), (-math.inf, math.inf), strict=True)
+        # None: no bound
+        lb, ub = (_side_rows([none if b is None else b for b in side], x, shape) for side, none in sides)
+    if not bool((lb <= ub).all()):
+        raise ValueError("infeasible bound: a lower bound exceeds the upper bound")
+    return lb, ub
+
+
+def _side_rows(values: list, x: torch.Tensor, shape: torch.Size) -> torch.Tensor:
+    """A bound of each problem of a batch (a scalar or of ``shape``) as flat rows like ``x``, ``(B, n)``."""
+    if all(v is values[0] for v in values):  # shared
+        row = torch.as_tensor(values[0], dtype=x.dtype, device=x.device).expand(shape).reshape(-1)
+        return row.expand(x.shape[0], -1)
+    return torch.stack(values).to(x).reshape(x.shape[0], shape.numel())
 
 
 def in_box(x: torch.Tensor, lb: torch.Tensor, ub: torch.Tensor) -> bool:

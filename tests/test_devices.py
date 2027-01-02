@@ -728,10 +728,13 @@ def test_minimize_batched_with_a_non_finite_start(device, dtype, state):
 
 
 @device_dtype
-@pytest.mark.parametrize("method", ["lbfgs", "bfgs", "hzcg"])
-def test_minimize_batched_in_vectorised_phases(device, dtype, method):
+@pytest.mark.parametrize(
+    ("method", "bounded"), [("lbfgs", None), ("bfgs", None), ("hzcg", None), ("lbfgs", "cpu"), ("lbfgs", "device")]
+)
+def test_minimize_batched_in_vectorised_phases(device, dtype, method, bounded):
     """The vectorised phases of lbfgs, bfgs and hzcg: the calls run on the device of x0, the state on the CPU, and the
-    results come back to the device of x0, with a shared float64 scale and a problem that starts at NaN."""
+    results come back to the device of x0, with a shared float64 scale and a problem that starts at NaN. The bounds of
+    L-BFGS-B are in float64 on the CPU, one row per problem, or on the device of x0, one of them shared."""
     target = tensor([[1.0, -2.0, 0.5], [0.3, 0.2, -0.1], [2.0, 1.0, -1.0]] * 6, device, dtype)
     seen = []
 
@@ -743,8 +746,13 @@ def test_minimize_batched_in_vectorised_phases(device, dtype, method):
     x0[18, 0] = float("nan")
     target = torch.cat([target, target[:1]])
     scale = torch.tensor([1.0, 2.0, 0.5], dtype=torch.float64)
+    bounds = None
+    if bounded == "cpu":
+        bounds = (torch.full((19, 3), -1.5, dtype=torch.float64), torch.full((19, 3), 0.25, dtype=torch.float64))
+    elif bounded == "device":
+        bounds = (torch.full((19, 3), -1.5, dtype=dtype, device=device), 0.25)
     res = piazzi.minimize_batched(
-        fun, x0, method, args=(target,), x_scale=scale, vectorised=True, options={"max_iter": 500}
+        fun, x0, method, args=(target,), x_scale=scale, bounds=bounds, vectorised=True, options={"max_iter": 500}
     )
     if method == "hzcg":  # at the rounding floor its searches may go round a cycle, and it ends at the lowest point
         assert set(res.message[:18]) <= {"gradient below rounding tolerance", "iterates cycle"}, res.message
@@ -759,6 +767,7 @@ def test_minimize_batched_in_vectorised_phases(device, dtype, method):
             lambda x, t=targets[i]: ((x - t) ** 2).sum() + 0.1 * (x**4).sum(),
             torch.zeros(3, dtype=torch.float64),
             method,
+            bounds=None if bounds is None else (-1.5, 0.25),
             options={"max_iter": 500},
         ).x
         for i in range(3)

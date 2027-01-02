@@ -11,7 +11,8 @@ equations: a few runs that depend abruptly on rounding (``PLATFORM_SENSITIVE``, 
 elsewhere, and are an ``xfail`` when they do, as are the runs of ``known_failures.py``. The objective of a scalar batch
 is the benchmark's, row by row, and its gradients come from one backward of their sum, which gives each row its own
 backward: those rows take their single paths. Each unbounded batch of the least-squares methods, and each bounded one of
-``trf``, runs twice: in the generators and in the vectorised phases (``vectorised=True``), which hold to the same rules.
+``trf`` and ``lbfgs``, runs twice: in the generators and in the vectorised phases (``vectorised=True``), which hold
+to the same rules.
 A few lm and lbfgs batches (``DEFAULT_BATCHES``), whose three runs are all in the fast MGH test, are in the default run
 too; the others are marked slow.
 """
@@ -31,6 +32,7 @@ import piazzi
 
 METHODS = ("lm", "gn", "dogleg", "trf")
 PHASES = ("lm", "gn", "dogleg", "trf")  # the methods that also run in vectorised phases
+BOUNDED_PHASES = ("trf", "lbfgs")  # those whose phases cover the bounded problems
 SCALAR_METHODS = ("lbfgs", "bfgs", "hzcg")
 BUDGET = 1000  # MGH_RESIDUAL_BUDGET, the iterations of the residual solvers in the MGH benchmark
 
@@ -62,7 +64,7 @@ DEFAULT_BATCHES = (
     "lm|mgh.pb5:bounded",
     "lm|mgh.pb12:bounded",
     "lbfgs|mgh.pb28",
-    "lbfgs|mgh.pb9:bounded",
+    "lbfgs|mgh.pb12:bounded",
 )
 
 
@@ -85,7 +87,7 @@ def cases():
             fast = f"{method}|{problem}" in DEFAULT_BATCHES
             marks = [] if fast else [pytest.mark.slow]
             yield pytest.param(method, problem, False, id=f"{method}|{problem}", marks=marks)
-            if method in PHASES and (problem in bench.PROBLEMS or method == "trf"):  # and in the vectorised phases
+            if method in (PHASES if problem in bench.PROBLEMS else BOUNDED_PHASES):  # and in the vectorised phases
                 yield pytest.param(method, problem, True, id=f"{method}+phases|{problem}", marks=marks)
 
 
@@ -110,6 +112,7 @@ def test_batched_runs_keep_the_single_problem_baseline(method, problem, vectoris
                     torch.stack(starts),
                     method,
                     bounds=pb.bounds,
+                    vectorised=vectorised,
                     options={"max_iter": budget, **adapter.options},
                 )
             else:

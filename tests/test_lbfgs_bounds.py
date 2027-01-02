@@ -18,8 +18,9 @@ import torch
 from problems import rosen
 
 import piazzi
+from piazzi import _lbfgsb
 from piazzi._bounds import projected_gradient_norm, step_to_bound
-from piazzi._lbfgsb import _cauchy_point, _compact, bounded_direction
+from piazzi._lbfgsb import _cauchy_point, _compact, _matmul, bounded_direction, bounded_directions
 from piazzi.benchmark import get_problem
 
 INF = math.inf
@@ -106,11 +107,21 @@ def memory(n=6, k=3, seed=0):
     return S, [H @ s for s in S], H
 
 
+def compact(S, Y):
+    """``theta``, ``W`` and ``M`` of one problem."""
+    return (v[0] for v in _compact(torch.stack(S)[None], torch.stack(Y)[None]))
+
+
+def cauchy_point(x, g, lb, ub, S, Y):
+    """The generalised Cauchy point of one problem."""
+    theta, W, M = _compact(torch.stack(S)[None], torch.stack(Y)[None])
+    return _cauchy_point(x[None], g[None], lb[None], ub[None], theta, W, M)[0][0]
+
+
 def test_compact_representation_is_the_bfgs_matrix():
     """B = theta I - W M W^T is the matrix of the explicit BFGS updates (Byrd et al. 1995, eq. 3.5)."""
     S, Y, _ = memory()
-    theta = torch.dot(Y[-1], Y[-1]).item() / torch.dot(S[-1], Y[-1]).item()
-    W, M = _compact(S, Y, theta)
+    theta, W, M = compact(S, Y)
     B = theta * torch.eye(6, dtype=torch.float64) - W @ M @ W.T
     assert torch.allclose(B, explicit_bfgs(S, Y, theta), atol=1e-9)
 
@@ -129,15 +140,150 @@ def test_cauchy_point_minimises_the_model_along_the_projected_path(seed):
         x - 0.05 - 0.2 * torch.rand(6, generator=g_gen, dtype=torch.float64),
         x + 0.05 + 0.2 * torch.rand(6, generator=g_gen, dtype=torch.float64),
     )
-    theta = torch.dot(Y[-1], Y[-1]).item() / torch.dot(S[-1], Y[-1]).item()
-    W, M = _compact(S, Y, theta)
+    theta, _, _ = compact(S, Y)
     B = explicit_bfgs(S, Y, theta)
-    xc, _ = _cauchy_point(x, g, lb, ub, theta, W, M)
+    xc = cauchy_point(x, g, lb, ub, S, Y)
     assert ((xc >= lb - 1e-12) & (xc <= ub + 1e-12)).all()
     # Brute force: the projected path P(x - t g), on a fine grid of t.
     ts = torch.logspace(-6, 2, 20000, dtype=torch.float64)
     best = min(model_value(B, g, torch.minimum(torch.maximum(x - t_ * g, lb), ub) - x) for t_ in ts)
     assert model_value(B, g, xc - x) <= best + 1e-7 * max(1.0, abs(best))
+
+
+def cauchy_point_by_the_papers_loop(x, g, lb, ub, B):
+    """Algorithm CP with the explicit matrix ``B``: one breakpoint at a time, with the slope and curvature of the model
+    along each piece computed afresh."""
+    t_hit = torch.where(g < 0, (x - ub) / g, torch.where(g > 0, (x - lb) / g, INF))
+    d = torch.where(t_hit > 0, -g, 0.0)
+    xc, t_old = x.clone(), 0.0
+    for i in [*torch.argsort(t_hit).tolist(), None]:
+        slope, curvature = (g @ d + (xc - x) @ B @ d).item(), (d @ B @ d).item()
+        stride = max(-slope / curvature, 0.0) if curvature > 0 else 0.0
+        if i is not None and 0 < t_hit[i] < INF and stride >= t_hit[i] - t_old:
+            xc = xc + (t_hit[i].item() - t_old) * d
+            xc[i], d[i], t_old = ub[i] if g[i] < 0 else lb[i], 0.0, t_hit[i].item()
+        elif i is None or t_hit[i] > 0:
+            return xc + stride * d
+
+
+def many_boxes(b, n, k, seed):
+    """``b`` problems with ``k`` pairs each: points inside their box and on its faces, bounds of every kind."""
+    gen = torch.Generator().manual_seed(seed)
+
+    def rand(*shape):
+        return torch.rand(*shape, generator=gen, dtype=torch.float64)
+
+    x, g, kind = rand(b, n), 6 * rand(b, n) - 3, rand(b, n)
+    lb = torch.where(kind < 0.2, -INF, torch.where(kind > 0.9, x, x - 0.5 * rand(b, n)))
+    ub = torch.where(
+        (kind > 0.1) & (kind < 0.3), INF, torch.where((kind > 0.8) & (kind < 0.92), x, x + 0.5 * rand(b, n))
+    )
+    A = rand(b, n, n) - 0.5
+    S = rand(b, k, n) - 0.5
+    return x, g, lb, ub, S, S @ (A @ A.mT + torch.eye(n, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("k", [0, 1, 3])
+@pytest.mark.parametrize("n", [1, 5, 12])
+def test_cauchy_points_are_those_of_the_papers_loop(n, k):
+    """The cumulative sums over the sorted breakpoints stop in the piece where the loop over them stops."""
+    x, g, lb, ub, S, Y = many_boxes(40, n, k, seed=n + k)
+    theta, W, M = _compact(S, Y)
+    xc, c = _cauchy_point(x, g, lb, ub, theta, W, M)
+    assert torch.allclose(c, (W.mT @ (xc - x)[..., None])[..., 0], atol=1e-9)
+    hits = 0
+    for i in range(len(x)):
+        B = theta[i] * torch.eye(n, dtype=torch.float64) - W[i] @ M[i] @ W[i].T
+        expected = cauchy_point_by_the_papers_loop(x[i], g[i], lb[i], ub[i], B)
+        assert torch.allclose(xc[i], expected, rtol=0, atol=1e-8), i
+        hits += int((((xc[i] == lb[i]) | (xc[i] == ub[i])) & (xc[i] != x[i])).sum())
+    assert hits > 0  # some coordinates reach a bound on the way
+
+
+def count_rows(monkeypatch):
+    """The list that receives the rows of ``W`` that each product with ``M`` takes."""
+    seen, original = [], _lbfgsb._matmul
+
+    def counted(A, B, rows=None):
+        if rows is not None:
+            seen.append(A.shape[1])
+        return original(A, B, rows)
+
+    monkeypatch.setattr(_lbfgsb, "_matmul", counted)
+    return seen
+
+
+def test_cauchy_point_only_looks_at_the_breakpoints_it_needs(monkeypatch):
+    """A direction that passes a few of 5,000 bounds does not compute the state of the model at all the others."""
+    n = 5000
+    gen = torch.Generator().manual_seed(0)
+    x = 0.25 + 0.5 * torch.rand(n, generator=gen, dtype=torch.float64)
+    g = 1e-3 * torch.randn(n, generator=gen, dtype=torch.float64)
+    x[:3], g[:3] = 1e-9, 1e-3
+    S = [1e-3 * torch.randn(n, generator=gen, dtype=torch.float64) for _ in range(3)]
+    seen = count_rows(monkeypatch)
+    d = bounded_direction(x, g, torch.zeros_like(x), torch.ones_like(x), S, [s * (1 + x) for s in S])
+    assert torch.equal(d[:3], -x[:3])  # they are on their bounds
+    assert 0 < sum(seen) <= 64
+
+
+@pytest.mark.parametrize("first", [1, 3, 64])
+def test_directions_do_not_depend_on_the_blocks_of_breakpoints(first, monkeypatch):
+    """The sums over the breakpoints go on from one block to the next with the same rounding."""
+    problems = many_boxes(30, 100, 4, seed=1)
+    expected = bounded_directions(*problems)
+    seen = count_rows(monkeypatch)
+    monkeypatch.setattr(_lbfgsb, "_FIRST_BLOCK", 1000)  # all of them in one block
+    assert torch.equal(bounded_directions(*problems), expected)
+    assert len(seen) == 1
+    seen.clear()
+    monkeypatch.setattr(_lbfgsb, "_FIRST_BLOCK", first)
+    assert torch.equal(bounded_directions(*problems), expected)
+    assert len(seen) > 1 or first == 64
+
+
+@pytest.mark.parametrize("k", [0, 1, 4, 10])
+def test_directions_of_a_batch_are_those_of_each_problem(k):
+    """Each problem's direction rounds the same alone, in the batch, and among other problems."""
+    problems = many_boxes(23, 6, k, seed=k)
+    x, g, lb, ub, S, Y = problems
+    d = bounded_directions(*problems)
+    for i in range(len(x)):
+        assert torch.equal(bounded_direction(x[i], g[i], lb[i], ub[i], list(S[i]), list(Y[i])), d[i]), i
+    some = torch.arange(20, 3, -3)
+    assert torch.equal(bounded_directions(*(v[some] for v in problems)), d[some])
+
+
+@pytest.mark.parametrize("n", [3, 4, 6])
+def test_each_operation_of_a_direction_rounds_the_same_in_a_batch(n):
+    """For every number of pairs, each matrix operation of a direction gives a problem the same bits alone and in a
+    batch. Which BLAS and LAPACK kernels run depends on the processor (products by the BLAS of 18 entries by 18 did not,
+    on some of GitHub's runners): a failure names the operations that differ."""
+    operations = {
+        "S Y^T": lambda S, Y, W, M, A, r: _matmul(S, Y.mT),
+        "S S^T": lambda S, Y, W, M, A, r: _matmul(S, S.mT),
+        "W M": lambda S, Y, W, M, A, r: _matmul(W, M),
+        "W^T W": lambda S, Y, W, M, A, r: _matmul(W.mT, W),
+        "M A": lambda S, Y, W, M, A, r: _matmul(M, A),
+        "inv": lambda S, Y, W, M, A, r: torch.linalg.inv(A),
+        "solve": lambda S, Y, W, M, A, r: torch.linalg.solve(A, r),
+    }
+    differ = set()
+    for k in range(1, 11):
+        problems = many_boxes(16, n, k, seed=k)
+        S, Y = problems[4:]
+        _, W, M = _compact(S, Y)
+        gen = torch.Generator().manual_seed(k)
+        A, r = (torch.randn(16, 2 * k, m, generator=gen, dtype=torch.float64) for m in (2 * k, 1))
+        inputs = (S, Y, W, M, A, r)
+        whole = {name: f(*inputs) for name, f in operations.items()}
+        d = bounded_directions(*problems)
+        for i in range(16):
+            one = [v[i : i + 1].clone() for v in inputs]
+            differ |= {(name, k) for name, f in operations.items() if not torch.equal(f(*one)[0], whole[name][i])}
+            if not torch.equal(bounded_directions(*(v[i : i + 1].clone() for v in problems))[0], d[i]):
+                differ.add(("direction", k))
+    assert not differ, sorted(differ)
 
 
 def test_direction_is_feasible_descent_and_beats_the_cauchy_point():
@@ -146,11 +292,10 @@ def test_direction_is_feasible_descent_and_beats_the_cauchy_point():
     x = torch.rand(6, generator=g_gen, dtype=torch.float64)
     g = torch.randn(6, generator=g_gen, dtype=torch.float64)
     lb, ub = x - 0.1, x + 0.3
-    theta = torch.dot(Y[-1], Y[-1]).item() / torch.dot(S[-1], Y[-1]).item()
-    W, M = _compact(S, Y, theta)
+    theta, _, _ = compact(S, Y)
     B = explicit_bfgs(S, Y, theta)
     d = bounded_direction(x, g, lb, ub, S, Y)
-    xc, _ = _cauchy_point(x, g, lb, ub, theta, W, M)
+    xc = cauchy_point(x, g, lb, ub, S, Y)
     assert ((x + d >= lb - 1e-12) & (x + d <= ub + 1e-12)).all()
     assert torch.dot(g, d) < 0
     assert (

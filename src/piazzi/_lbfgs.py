@@ -9,9 +9,16 @@ from typing import Any, Literal
 import torch
 
 from ._arguments import check_tolerances
-from ._bounds import parse_bounds, projected_gradient_norm, step_in_box, step_to_bound
+from ._bounds import (
+    first_bound,
+    parse_bounds,
+    projected_gradient_norm,
+    projected_gradient_size,
+    step_in_box,
+    step_to_bound,
+)
 from ._evaluation import ScalarEvaluator
-from ._lbfgsb import bounded_direction
+from ._lbfgsb import bounded_direction, bounded_directions
 from ._line_search import (
     NonmonotoneRows,
     NonmonotoneTracker,
@@ -1196,6 +1203,11 @@ class _BatchedPairs:
         self.scale[idx] = dot(s, y) / dot(y, y)
         self.count[idx] = (self.count[idx] + 1).clamp(max=self.size)
 
+    def pairs(self, rows, count: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """The pairs of ``rows``, which store ``count`` each: ``(S, Y)``, ``(k, count, n)``, in float64 (L-BFGS-B)."""
+        newest = slice(self.size - count, None)
+        return self.S[rows.idx, newest].to(torch.float64), self.Y[rows.idx, newest].to(torch.float64)
+
     def direction(self, rows, g: torch.Tensor) -> torch.Tensor:
         """``-H g`` for each row, by the two-loop recursion over its pairs (``-g`` without any)."""
         idx = rows.idx
@@ -1262,9 +1274,29 @@ class QuasiNewtonPhases(CurvatureSearches):
     much for that, so each problem's search is a generator of rules on numbers that :class:`CurvatureSearches` answers
     for all problems at once. Every rule of these runs is implemented, so no problem is handed to its generator. The
     state is on the CPU, points and gradients in the dtype of ``x0``, decisions in float64.
+
+    With ``bounds``, ``(lb, ub)`` of one flat row per problem (L-BFGS-B), the directions come from
+    :func:`piazzi._lbfgsb.bounded_directions`, for the problems that store as many pairs together, and every trial point
+    is kept in its problem's box.
     """
 
-    def __init__(self, driver, x: torch.Tensor, *, manifold, settings: dict[str, Any]):
+    def __init__(
+        self,
+        driver,
+        x: torch.Tensor,
+        *,
+        manifold,
+        settings: dict[str, Any],
+        bounds: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ):
+        self.bounded = bounds is not None
+        self.scale: torch.Tensor | None = None
+        if bounds is not None:
+            self.lb, self.ub = bounds
+            x = torch.minimum(torch.maximum(x, self.lb), self.ub)  # an x0 outside the box is projected onto it
+            if manifold is not None:
+                assert rescales_vectors(manifold)  # a single run's check, made before the phases, refuses any other
+                self.scale = coordinate_scale(manifold, x[0], x[0])
         super().__init__(driver, x, manifold=manifold)
         self.max_iter, self.lr = settings["max_iter"], settings["lr"]
         self.max_backtracks, self.max_step = settings["max_backtracks"], settings["max_step"]
@@ -1347,6 +1379,46 @@ class QuasiNewtonPhases(CurvatureSearches):
             self.nonmonotone.finish(columns, self.x, self.driver.converged, self.driver.messages)
         return columns
 
+    def _trial_point(self, rows, t: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
+        if not self.bounded:
+            return super()._trial_point(rows, t, d)
+        step = per_row(t, d) * d
+        return step_in_box(rows.take(self.x), step, rows.take(self.lb), rows.take(self.ub), self.scale)
+
+    def _initial(self, rows) -> torch.Tensor:
+        """The rows at their start, without bounds: where a tiny loss scale gets its own first step or stop."""
+        at_start = rows.take(self.it) == 0
+        return torch.zeros_like(at_start) if self.bounded else at_start
+
+    def _optimality(self, rows, x: torch.Tensor, g: torch.Tensor, units_of_x: bool = False) -> torch.Tensor:
+        """The max-norm of each row's gradient, projected with bounds: ``optimality`` in :func:`quasi_newton`."""
+        if not self.bounded:
+            return max_lane(unscaled_gradient(self.manifold, x[0], g) if units_of_x else g)
+        lb, ub = rows.take(self.lb), rows.take(self.ub)
+        if self.scale is None:
+            return projected_gradient_size(x, g, lb, ub)
+        if units_of_x:
+            return projected_gradient_size(x, g / self.scale, lb, ub)
+        return projected_gradient_size(x / self.scale, g, lb / self.scale, ub / self.scale)
+
+    def _direction(self, rows, g: torch.Tensor) -> torch.Tensor:
+        """Each row's direction from its memory; in a box, L-BFGS-B's, for the rows with as many pairs together."""
+        if not self.bounded:
+            return self.memory.direction(rows, g)
+        assert isinstance(self.memory, _BatchedPairs)  # bounds need the stored pairs; bfgs has no bounds
+        d = torch.empty_like(g)
+        counts = rows.take(self.memory.count)
+        for count in counts.unique().tolist():
+            mask = counts == count
+            some = rows.where(mask)
+            vectors = (some.take(self.x), g[mask], some.take(self.lb), some.take(self.ub))
+            x_h, g_h, lb_h, ub_h = (v.to(torch.float64) for v in vectors)
+            if self.scale is not None:
+                scale = self.scale.to(torch.float64)
+                x_h, lb_h, ub_h = x_h / scale, lb_h / scale, ub_h / scale
+            d[mask] = bounded_directions(x_h, g_h, lb_h, ub_h, *self.memory.pairs(some, count)).to(d.dtype)
+        return d
+
     def _step(self, rows) -> None:
         """Start an iteration: the stops at its point, the direction, the first trial step and its point."""
         if not len(rows):
@@ -1355,7 +1427,7 @@ class QuasiNewtonPhases(CurvatureSearches):
         self.driver.finish(rows.where(exhausted), False, "max_iter reached", self.max_iter)
         rows = rows.where(~exhausted)
         g = rows.take(self.g)
-        g_max = max_lane(g)
+        g_max = self._optimality(rows, rows.take(self.x), g)
         zero = g_max == 0
         small = ~zero & (g_max <= self.gtol) if self.gtol > 0 else torch.zeros_like(zero)
         self.driver.finish(rows.where(zero), True, "gradient is zero", rows.where(zero).take(self.it))
@@ -1364,15 +1436,16 @@ class QuasiNewtonPhases(CurvatureSearches):
         rows, g = rows.keep(keep, g)
         if not len(rows):
             return
-        d = self.memory.direction(rows, g)
+        d = self._direction(rows, g)
         gtd = lane(dot(g, d))
         norms = lane(torch.linalg.vector_norm(g, dim=-1) * torch.linalg.vector_norm(d, dim=-1))
         bad = not_descent(gtd, norms, self.eps)
         if bool(bad.any()):  # not a descent direction: restart from steepest descent
-            self.memory.clear(rows.where(bad))
-            d = torch.where(bad[:, None], -g, d)
+            again = rows.where(bad)
+            self.memory.clear(again)
+            d[bad] = self._direction(again, g[bad])  # without pairs: -g, or the projected step to the Cauchy point
             gtd = torch.where(bad, lane(dot(g, d)), gtd)
-            stuck = (gtd == 0) & (rows.take(self.it) == 0)  # as in a single run: only at the start
+            stuck = (gtd == 0) & self._initial(rows)  # as in a single run: only at the start
             underflow = rows.where(stuck)
             if len(underflow):
                 self.driver.finish(underflow, False, UNDERFLOW, underflow.take(self.it))
@@ -1389,7 +1462,7 @@ class QuasiNewtonPhases(CurvatureSearches):
             self.max_step,
             gtd,
             rounding_noise(rows.take(self.f_val), self.loss_dtype),
-            rows.take(self.it) == 0,
+            self._initial(rows),
         )
         zero_step = t == 0  # as in a single run: every trial would be x itself
         if bool(zero_step.any()):
@@ -1399,11 +1472,13 @@ class QuasiNewtonPhases(CurvatureSearches):
             if not len(rows):
                 return
         x = rows.take(self.x)
-        x_trial = self._retract(x, t, d)
+        x_trial = self._trial_point(rows, t, d)
+        # The evidence of the full step is that of the step itself, which a bound does not cut (as in a single run).
+        x_full = self._retract(x, t, d) if self.bounded else x_trial
         step0_small = t * d_max < self.step_tol
         if self.xtol > 0:
-            step0_small |= relative_step_small(self.xtol, x, x_trial, batch=True)
-        step0_stalled = relative_step_small(self.built_in, x, x_trial, batch=True)
+            step0_small |= relative_step_small(self.xtol, x, x_full, batch=True)
+        step0_stalled = relative_step_small(self.built_in, x, x_full, batch=True)
         for name, value in (
             ("d", d),
             ("t", t),
@@ -1421,7 +1496,12 @@ class QuasiNewtonPhases(CurvatureSearches):
             rows.put(self.n_back, 0)
             rows.put(self.stage, _TRIAL)
             return
-        # The search may not step past max_step (Armijo only backtracks from t).
+        # The search may not step past max_step, or (after the first iteration) past the box along d, which cuts each
+        # trial; Armijo only backtracks from t.
+        if self.bounded:
+            along = d if self.scale is None else self.scale * d
+            room = lane(first_bound(x, along, rows.take(self.lb), rows.take(self.ub))[0]).clamp(min=0.0)
+            cap = torch.where(rows.take(self.it) > 0, torch.minimum(cap, room), cap)
         self.cache.store(rows, x, rows.take(self.f_val), g, reset=True)
         self._start_searches(rows, rows.take(self.f_val), gtd, t, cap)
 
@@ -1460,7 +1540,7 @@ class QuasiNewtonPhases(CurvatureSearches):
             t_next = quadratic_step(t[again], f_t[again], f_val[again], gtd[again])
             more.put(self.t, t_next)
             self.n_back[more.idx] += 1
-            more.put(self.x_trial, self._retract(more.take(self.x), t_next, more.take(self.d)))
+            more.put(self.x_trial, self._trial_point(more, t_next, more.take(self.d)))
         self._fail(rows.where(~ok & ~again))
         return ok
 
@@ -1553,11 +1633,14 @@ class QuasiNewtonPhases(CurvatureSearches):
             if not len(rows):
                 return
         t, t0, gtd = rows.take(self.t), rows.take(self.t0), rows.take(self.gtd)
-        s = per_row(t, g_new) * rows.take(self.d)
+        if self.bounded:  # the step taken, after keeping x inside the box
+            s = x_new - x if self.scale is None else (x_new - x) / self.scale
+        else:
+            s = per_row(t, g_new) * rows.take(self.d)
         y = g_new - rows.take(self.g)
         sy = lane(dot(s, y))
         has_first = rows.take(self.has_first)
-        noisy = self.backtracking & has_first & noisy_curvature(t, t0, sy, gtd, self.c1)
+        noisy = (self.backtracking and not self.bounded) & has_first & noisy_curvature(t, t0, sy, gtd, self.c1)
         norms = lane(torch.linalg.vector_norm(s, dim=-1) * torch.linalg.vector_norm(y, dim=-1))
         keep = ~noisy & (sy > self.eps * norms)
         if bool(keep.any()):
@@ -1569,7 +1652,7 @@ class QuasiNewtonPhases(CurvatureSearches):
         noise = rounding_noise(f_start, self.loss_dtype)
         decrease = f_start - f if self.nonmonotone is None else (f_start - f).abs()  # a non-monotone search may rise
         stalled_here = relative_step_small(stall_step(self.eps), x, x_new, batch=True) & relative_gradient_small(
-            max_lane(unscaled_gradient(self.manifold, x_new[0], g_new)),
+            self._optimality(rows, x_new, g_new, units_of_x=True),
             max_lane(x_new),
             rows.take(self.x0_max),
             f,
