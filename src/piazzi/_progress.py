@@ -54,8 +54,8 @@ def print_progress(every: int = 1, file: TextIO | None = None) -> Callable[[Iter
         ...     callback=piazzi.print_progress(every=2),
         ... )  # doctest: +ELLIPSIS
          iter            fun  rel_decrease      step  n_fun_grad   n_fun  n_system
-            0   3.876612e-01     7.208e-01  accepted           0       0         2
-            2   4.938297e-10     1.000e+00  accepted           0       0         4...
+            0   5.911655e-02     9.574e-01  accepted           0       0         2
+            2   1.755789e-10     1.000e+00  accepted           0       0         4...
     """
     return _Printer(_check_every(every), file)
 

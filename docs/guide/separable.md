@@ -43,7 +43,7 @@ A parameter of $\theta$ that only rescales or mixes the columns of $\Phi$, or th
 
 ## Example
 
-The {doc}`variable projection notebook <../examples/variable_projection>` fits a sum of two exponentials from 120 starts: with Levenberg-Marquardt, VarPro converges from 106 and the joint fit from 73, in about half the iterations, and the elimination helps L-BFGS on the scalar cost ({func}`piazzi.minimize`) as much (119 starts against 79), at about twice the evaluations of Levenberg-Marquardt. It also compares the full and Kaufman Jacobians, and aligns two signals with an unknown gain and offset, including an inverted contrast, comparing these residuals with L-BFGS on the correlation coefficient itself.
+The {doc}`variable projection notebook <../examples/variable_projection>` fits a sum of two exponentials from 120 starts: with Levenberg-Marquardt, VarPro converges from all 120 and the joint fit from 87, in about half the iterations, and the elimination helps L-BFGS on the scalar cost ({func}`piazzi.minimize`) as much (119 starts against 88), at more than twice the evaluations of Levenberg-Marquardt. It also compares the full and Kaufman Jacobians, and aligns two signals with an unknown gain and offset, including an inverted contrast, comparing these residuals with L-BFGS on the correlation coefficient itself.
 
 ## Avoiding a dense Jacobian
 

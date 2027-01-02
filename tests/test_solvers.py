@@ -454,14 +454,15 @@ def test_lbfgs_failed_search_at_a_flat_loss_converges():
     """Once the loss is flat (exactly 1e-9 within about 250 ulps of the minimiser), every trial of
     the search from the memory leaves it unchanged and fails Armijo by less than an ulp of the loss.
     The full step (the distance to the minimiser) is within NEAR_ULPS, the last trial below step_tol:
-    had the trial passed, the step would have counted as converged, so the failure must too (#131)."""
+    had the trial passed, the step would have counted as converged, so the failure must too (#131). (From other
+    starts the run can land where the gradient is zero or x cannot move, and end by another rule.)"""
     a, m = torch.tensor([1.0, 100.0]), torch.tensor([1.0, 2.0])
     floor = torch.tensor(1e-9)
 
     def fun(x):
         return _Floored.apply(0.5 * (a * (x - m) ** 2).sum(), floor)
 
-    res = piazzi.lbfgs(fun, torch.zeros(2), max_iter=500, step_tol=1e-6)
+    res = piazzi.lbfgs(fun, torch.tensor([0.5, 1.0]), max_iter=500, step_tol=1e-6)
     assert res.converged and res.message == "step below step_tol", res.message
     assert res.fun.item() == floor.item()
     torch.testing.assert_close(res.x, m, atol=1e-4, rtol=0)
@@ -478,7 +479,7 @@ def test_lbfgs_failed_search_needs_a_finite_full_step():
         loss = _Floored.apply(0.5 * (a * (x - m) ** 2).sum(), floor)
         return torch.where((x[0] - m[0]).abs() < 1e-6, torch.nan, loss)
 
-    res = piazzi.lbfgs(fun, torch.zeros(2), max_iter=500, step_tol=1e-6)
+    res = piazzi.lbfgs(fun, torch.tensor([0.5, 1.0]), max_iter=500, step_tol=1e-6)
     assert not res.converged and res.message == "line search failed twice in a row", res.message
 
 
@@ -534,7 +535,9 @@ def test_lbfgs_keeps_curvature_pairs_after_a_non_finite_trial():
     g = torch.Generator().manual_seed(n)
     w = 100 * (1 + torch.rand(n, generator=g, dtype=torch.float64))
     x0 = -3 * torch.rand(n, generator=g, dtype=torch.float64)
-    res = piazzi.lbfgs(lambda x: -(w * x).sum() - torch.log(1 - x).sum(), x0, max_iter=500)
+    # With a step cap of 1, the size of the variables: without one the steps land beyond the barrier so often that
+    # the run takes about 300 evaluations with or without the pair.
+    res = piazzi.lbfgs(lambda x: -(w * x).sum() - torch.log(1 - x).sum(), x0, max_iter=500, max_step=1.0)
     assert res.converged, res.message
     torch.testing.assert_close(res.x, 1 - 1 / w, atol=1e-5, rtol=0)
     assert res.n_fun_grad + res.n_fun <= 200, (res.n_fun_grad, res.n_fun)

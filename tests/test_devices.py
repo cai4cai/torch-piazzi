@@ -73,7 +73,8 @@ def test_hzcg(device, dtype, line_search):
         tensor([-1.2, 1.0], device, dtype),
         line_search=line_search,
         max_iter=500,
-        gtol=1e-5 if dtype == torch.float32 else 1e-9,
+        # The Hessian's entries are about 1e3 here: in float32, x next to (1, 1) resolves the gradient to about 1e-4.
+        gtol=1e-4 if dtype == torch.float32 else 1e-9,
     )
     assert result.converged, result.message
     assert_result(result, device, dtype, torch.ones(2))
@@ -164,6 +165,34 @@ def test_projected_bounds_stay_exact(device, dtype, placement, solver, x_scale):
     assert result.converged, result.message
     assert result.x[0].item() == 1.0
     assert_result(result, device, dtype, torch.ones(2))
+
+
+@device_dtype
+@placement
+@pytest.mark.parametrize("batched", [False, True])
+def test_gauss_newton_cap_with_a_scale_on_a_manifold(device, dtype, placement, batched):
+    """Gauss-Newton's default step cap reads a scale on the device of x on the solve side: no float64 tensor on MPS."""
+    points = tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]], device, dtype)
+    truth = piazzi.se3_exp(tensor([0.3, -0.2, 0.1, 0.2, 0.1, -0.3], device, dtype))
+    target = points @ truth[:3, :3].mT + truth[:3, 3]
+    x0 = torch.eye(4, device=device, dtype=dtype)
+    options = {
+        "method": "gn",
+        "manifold": piazzi.SE3(),
+        "x_scale": tensor([2.0, 2.0, 2.0, 0.5, 0.5, 0.5], device, dtype),
+        **solve_options(placement, device, dtype),
+    }
+
+    def residuals(T):  # of one pose, or of a batch of them
+        return (points @ T[..., :3, :3].mT + T[..., None, :3, 3] - target).flatten(-2)
+
+    if batched:
+        result = piazzi.least_squares_batched(residuals, x0.expand(2, 4, 4).clone(), **options)
+    else:
+        result = piazzi.least_squares(residuals, x0, **options)
+    assert result.converged.all() if batched else result.converged, result.message
+    assert result.x.device.type == x0.device.type and result.x.dtype == dtype
+    torch.testing.assert_close(result.x, truth.expand_as(result.x), atol=1e-5, rtol=0)
 
 
 @device_dtype

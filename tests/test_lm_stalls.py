@@ -3,7 +3,7 @@ step changes nothing measurable.
 
 Both ended a run with ``"too many rejected steps in a row"`` (``converged=False``), at a minimiser or far from one:
 
-- A damping below the rounding of ``H + lam D`` (accepted steps lower it by up to 3 each) gave the same trial point at
+- A damping below the rounding of ``H + lam D`` (accepted steps lower it by up to 333 each) gave the same trial point at
   every rejection, which was evaluated again each time, and doubling did not bring the damping to a level that changes
   the step within ``max_rejections``. A trial point equal to the last rejected one now reuses its loss (with bounds,
   without a new line search), and does not count as a rejection while the damping can still grow.
@@ -16,9 +16,11 @@ Both ended a run with ``"too many rejected steps in a row"`` (``converged=False`
 
 import math
 
+import pytest
 import torch
 
 import piazzi
+from piazzi.benchmark import get_problem
 
 D = torch.float64
 
@@ -123,3 +125,22 @@ def test_an_uphill_step_within_the_noise_is_no_evidence():
         max_rejections=60,
     )
     assert not res.converged, res.message
+
+
+@pytest.mark.parametrize("nudge", [0.0, 1e-12, -1e-12])
+@pytest.mark.parametrize("batched", [False, True])
+def test_a_nearly_flat_valley_is_crossed_before_rounding_takes_the_run_out_of_it(batched, nudge):
+    """MGH 9 (the Gaussian) from 100 x0: the first step fits the height of a spike of width 0.1 on one sample. From
+    there the loss falls along the width only, and so slowly that the steps grow as fast as the damping falls. With a
+    damping that fell by 3 at most, they stayed below 0.1 for six iterations, while the centre of the spike, a
+    saddle, left 0 from a rounding error of 1e-17. The run ended at a spike that fits two samples (cost 0.1406), a
+    point with a gradient of zero to working precision, as converged."""
+    problem = get_problem("mgh.pb9", dtype=torch.float64)
+    x0 = problem.starts[2] * (1 + nudge)
+    if batched:
+        fun = torch.func.vmap(problem.fun)
+        res = piazzi.least_squares_batched(fun, x0.expand(16, 3), max_iter=1000, vectorised=True)
+    else:
+        res = piazzi.least_squares(problem.fun, x0, max_iter=1000)
+    assert bool(torch.as_tensor(res.converged).all()), res.message
+    assert float(res.fun.max()) < 1e-7  # the minimum is 5.6e-9

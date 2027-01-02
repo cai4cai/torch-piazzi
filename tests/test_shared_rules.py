@@ -6,6 +6,7 @@ import random
 import re
 from pathlib import Path
 
+import pytest
 import torch
 
 from piazzi._levenberg_marquardt import damping_after_accept
@@ -43,12 +44,26 @@ def test_over_divides_as_python_does():
 
 
 def test_damping_after_accept_cubes_as_python_does():
-    """``tensor ** 3`` is ``x * x * x``, which rounds differently from Python's ``x ** 3`` in a quarter of the cases."""
+    """``tensor ** 3`` is ``x * x * x``, which rounds differently from Python's ``x ** 3`` in a quarter of the cases.
+
+    And the damping falls by 333 where the model predicted the decrease to within 1 %.
+    """
     rng = random.Random(1)
     for _ in range(2000):
         lam, rho = rng.uniform(1e-3, 9), rng.uniform(-1, 3)
-        want = max(min(lam, 0.0), lam * max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3))
+        factor = 0.003 if abs(rho - 1.0) <= 0.01 else max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3)
+        want = max(min(lam, 0.0), lam * factor)
         assert float(damping_after_accept(num(lam), num(rho), num(0.0))) == want
+
+
+@pytest.mark.parametrize(
+    ("rho", "factor"),
+    [(1.0, 0.003), (0.991, 0.003), (1.009, 0.003), (0.989, 1 / 3), (1.011, 1 / 3), (0.5, 1.0), (3.0, 1 / 3)],
+)
+def test_damping_falls_faster_after_a_step_that_the_model_predicted(rho, factor):
+    assert float(damping_after_accept(num(2.0), num(rho), num(0.0))) == pytest.approx(2.0 * factor, rel=1e-12)
+    # Never below the floor.
+    assert float(damping_after_accept(num(2.0), num(rho), num(1.5))) == pytest.approx(max(1.5, 2.0 * factor))
 
 
 def test_scalars_are_cpu_tensors_even_under_a_default_device():

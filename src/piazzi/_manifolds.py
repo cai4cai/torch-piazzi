@@ -64,7 +64,7 @@ from typing import cast
 import torch
 
 from ._arguments import check_choice
-from ._tensors import transfer
+from ._tensors import max_lane, transfer
 
 __all__ = [
     "SE3",
@@ -841,6 +841,33 @@ def coordinate_scale(manifold: Manifold, x: torch.Tensor, like: torch.Tensor) ->
     return transfer(scale, like.device, like.dtype).clone()
 
 
+def point_size(manifold: Manifold | None, x: torch.Tensor, *, batch: bool = False) -> torch.Tensor:
+    """The largest entry of ``x`` in magnitude, on the CPU in float64: the size that Gauss-Newton's step cap follows.
+
+    With the numbers of an ``x_scale`` on plain vectors, of ``x / x_scale``, the coordinates that the steps are in.
+    Otherwise, of the stored point: the tangent coordinates of a manifold are those of a step and give the point no
+    size, and ``x_scale="jac"`` measures the coordinates in the units of the residuals. ``x`` is one point, or with
+    ``batch`` one per row (``(B, N)``).
+    """
+    flat = x if batch else x.reshape(-1)
+    if isinstance(manifold, Scaled) and rescales_vectors(manifold):
+        flat = flat / manifold.scale_for(x, flat)
+    return max_lane(flat)
+
+
+def step_units(manifold: Manifold | None, x: torch.Tensor, step: torch.Tensor) -> torch.Tensor | None:
+    """What a unit of each coordinate of ``step`` is, in the units that :func:`point_size` measures ``x`` in.
+
+    The scale of the tangent coordinates for ``x_scale="jac"``, and for the numbers of an ``x_scale`` on a manifold;
+    None where the step is in those units already. Shaped to multiply ``step``, a tangent vector (or one per row).
+    """
+    if isinstance(manifold, JacobianScaled):
+        return manifold._scale_at(x, step, moving=False)
+    if isinstance(manifold, Scaled) and not rescales_vectors(manifold):
+        return manifold.scale_for(x, step)
+    return None
+
+
 def vector_scale(x_scale: XScale, like: torch.Tensor) -> torch.Tensor:
     """``x_scale`` for the plain vector ``like`` (``(n,)``), validated (positive and finite) and sized.
 
@@ -911,7 +938,7 @@ class Scaled(Manifold):
         For the solvers that work in the scaled coordinates (``x_scale``); :func:`vector_scale` validates and sizes an
         ``x_scale`` for plain vectors.
         """
-        scale = self.scale.to(dtype=like.dtype, device=like.device)
+        scale = transfer(self.scale, like.device, like.dtype)  # not one .to(): MPS has no float64
         if scale.ndim == 1 and scale.numel() != like.shape[-1]:
             raise ValueError(f"scale has {scale.numel()} entries, the tangent space has {like.shape[-1]}")
         return scale
@@ -999,7 +1026,7 @@ class JacobianScaled(Manifold):
         if moving:
             self._current = entry
             self._base = entry[1]
-        return 1 / entry[1].to(dtype=like.dtype, device=like.device)
+        return 1 / transfer(entry[1], like.device, like.dtype)  # not one .to(): MPS has no float64
 
     def tangent_size(self, x):
         return self.manifold.tangent_size(x)

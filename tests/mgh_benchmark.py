@@ -61,11 +61,25 @@ PLATFORM_SENSITIVE = {
     # them the accepted and rejected steps from iteration 16, differ between PyTorch versions: 78 to 116 evaluations for
     # a 1e-12 change of x0, on 2.15 and 2.16 alike. macOS: 81; PyTorch 2.16 on Linux: 111.
     "trf|mgh.pb18|1",
-    # The helical valley with bounds from x0 = (-1, 0, 0): on Linux the step capped at max_step lands on x1 = 0 exactly,
-    # where the benchmark's theta is its constant limit, so the gradient in x1 is 0 and, with x3 on its bound, the
-    # projected gradient is too: "projected gradient is zero" at 0 digits (as unbounded lm|mgh.pb7|1 on macOS). macOS
-    # misses the axis by rounding and solves it, 9 digits. Found by PR 186's CI, reproduced in an x86-64 container.
+    # Brown and Dennis from x0, without the max_step of 1 that was the default until #241: the same 7.7 digits
+    # everywhere, but a change of x0 by 1e-15 on macOS gives 34 or 50 evaluations. macOS: 34; CI's Linux runners: 50.
+    "lbfgs|mgh.pb16|1",
+    # The helical valley with bounds from x0 = (-1, 0, 0): with the max_step of 1 that was the default until #241,
+    # on Linux the capped step lands on x1 = 0 exactly, where the benchmark's theta is its constant limit, so the
+    # gradient in x1 is 0 and, with x3 on its bound, the projected gradient is too: "projected gradient is zero" at 0
+    # digits (as unbounded lm|mgh.pb7|1 on macOS). macOS misses the axis by rounding and solves it, 9 digits.
+    # Found by PR 186's CI, reproduced in an x86-64 container.
     "lm|mgh.pb7:bounded|1",
+    # The Gaussian from 100 x0: 5.6 digits every time, but 33 to 89 evaluations for a change of x0 by 1e-15 to 1e-13
+    # (its third unknown grows from a rounding error). tests/test_lm_stalls.py checks that it is solved.
+    "lm|mgh.pb9|3",
+    # Freudenstein and Roth from 100 x0 ends at its other minimum every time, but whether it reports so depends on
+    # rounding: "too many rejected steps in a row" on macOS, converged=True on Linux, and there one or the other from
+    # starts one ulp apart.
+    "lm|mgh.pb2|3",
+    # Biggs EXP6 from 10 x0: unsolved on both, unconverged on macOS and converged=True on Linux, where starts one ulp
+    # apart take 3,546 to 8,267 evaluations and end with 2.2 to 7.8 digits.
+    "hzcg|mgh.pb18|2",
 }
 
 

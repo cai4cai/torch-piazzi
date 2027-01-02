@@ -50,6 +50,15 @@ def accept_trial(moved: Any, fn: Any, f_val: Any, pred: Any, rho: Any, small: An
     return moved & torch.isfinite(fn) & ((rho > min_gain) | ((pred <= 0) & (fn <= f_val)) | small)
 
 
+def cut_by_cap(size: Any, max_step: Any) -> Any:
+    """Whether a step of max-norm ``size`` is as long as ``max_step`` allows (to rounding), so probably cut to it.
+
+    Its length is then that of the cap, not an estimate of the distance to the minimiser: with a cap below ``step_tol``
+    it must not end the run.
+    """
+    return size >= 0.999 * max_step
+
+
 def trial_small(step_max: Any, fn: Any, f_val: Any, noise: Any, step_tol: float) -> Any:
     """Whether a step of max-norm ``step_max`` is below ``step_tol`` and its loss rose by no more than ``noise``."""
     return (step_max < step_tol) & (fn <= f_val + noise)

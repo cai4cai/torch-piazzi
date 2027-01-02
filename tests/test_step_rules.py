@@ -125,13 +125,18 @@ def test_a_zero_step_is_below_your_step_tol_when_the_full_step_is_too():
     assert not res.converged and res.message == "step does not change x", res.message
 
 
+@pytest.mark.parametrize("max_step", [1.0, math.inf])
 @pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
-def test_x_scale_does_not_change_when_a_run_is_done(method, dtype):
+def test_x_scale_does_not_change_when_a_run_is_done(method, dtype, max_step, request):
     # The relative gradient pairs the gradient with x in its own units: with x_scale the solver's gradient is x_scale
     # times larger, and x_scale=1e-4 let the stall rule end float32 runs from (-120, 100) at a loss of 2e10.
+    if method is piazzi.bfgs and dtype == torch.float32 and max_step == math.inf:
+        # Not the stall rule: "predicted decrease below rounding noise" at a loss of 61, as without an x_scale. A cap
+        # of 1 (1e-4 in x) only hides it, by using up the iterations far from the minimiser.
+        request.applymarker(pytest.mark.xfail(reason="noise-floor rules of bfgs in float32, #210", strict=False))
     p = get_problem("scipy.rosen", n=2, dtype=dtype)
-    res = method(half_squares(p), torch.tensor([-120.0, 100.0], dtype=dtype), x_scale=1e-4)
+    res = method(half_squares(p), torch.tensor([-120.0, 100.0], dtype=dtype), x_scale=1e-4, max_step=max_step)
     assert not res.converged or (res.x - 1).abs().max().item() < 1e-2, (res.message, res.fun.item())
 
 

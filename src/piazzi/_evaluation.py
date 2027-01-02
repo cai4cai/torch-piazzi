@@ -10,7 +10,7 @@ import torch
 from ._local_quadratic_model import LocalQuadraticModel
 from ._requests import FUN_GRAD, GRADIENT, SYSTEM, TRIAL, VALUE, Evaluation, Requests
 from ._results import RunReport
-from ._tensors import detach_tree, split_aux
+from ._tensors import detach_tree, loss_at, split_aux
 
 Evaluated = tuple[torch.Tensor, Any, LocalQuadraticModel]
 Trial = tuple[torch.Tensor, Any, LocalQuadraticModel | None]
@@ -27,7 +27,8 @@ class SystemEvaluator:
     with a ``value_fun``, the loss alone (an ``n_fun`` evaluation, no model); without one, the full system, whose
     model the solver keeps if it accepts the trial, rather than evaluating the system a second time at the same point.
     Every user function gets its own copy of the point, and every evaluation is recorded in the report
-    (:meth:`RunReport.record`).
+    (:meth:`RunReport.record`). The loss at a point that is not finite is ``inf``, whatever the function returns
+    (:func:`~piazzi._tensors.loss_at`).
 
     :meth:`request_system` and :meth:`request_trial` are the same evaluations for a solver written as a generator of
     requests (:mod:`piazzi._requests`): they yield an :class:`~piazzi._requests.Evaluation`, and turn the raw output
@@ -80,16 +81,18 @@ class SystemEvaluator:
         if self._normal:
             m = m._as_normal()  # H is formed in the objective's dtype, as the system used to; J is let go
         model = m._to(self._solve_device, self._solve_dtype, copy=not isinstance(out, LocalQuadraticModel))
-        self._report.record(xv, m.loss)
-        return m.loss, m.aux, model
+        loss = loss_at(xv, m.loss)
+        self._report.record(xv, loss)
+        return loss, m.aux, model
 
     def finish_value(self, xv: torch.Tensor, loss: Any) -> Trial:
         """``(loss, None, None)`` from ``value_fun``'s output at ``xv``, counted and recorded."""
         if isinstance(loss, tuple):  # a value_fun that also returns aux
             loss = loss[0]
         self._counts.n_fun += 1
+        loss = loss_at(xv, loss.detach())
         self._report.record(xv, loss)
-        return loss.detach(), None, None
+        return loss, None, None
 
     def system(self, xv: torch.Tensor) -> Evaluated:
         """Evaluate the system at ``xv``: its loss, aux and model on the solve side (one ``n_system``)."""
@@ -139,7 +142,8 @@ class ScalarEvaluator:
 
     The evaluations of :func:`piazzi.lbfgs`, :func:`piazzi.bfgs` and :func:`piazzi.hzcg`, as requests
     (:mod:`piazzi._requests`), each a generator that yields an :class:`~piazzi._requests.Evaluation` and turns the raw
-    output sent back into what the solver keeps, counted and recorded in the report (:meth:`RunReport.record`):
+    output sent back into what the solver keeps, counted and recorded in the report (:meth:`RunReport.record`), with a
+    loss of ``inf`` at a point that is not finite (:func:`~piazzi._tensors.loss_at`):
 
     - :meth:`request_fun_grad`: ``(loss, aux, g)``, one ``n_fun_grad``.
     - :meth:`request_trial`: ``(loss, aux, pending)``, the loss with its autograd graph kept (``pending``), so that the
@@ -195,14 +199,16 @@ class ScalarEvaluator:
         """``(loss, aux, g)`` from the raw output ``out`` at ``xv``, counted and recorded."""
         loss, aux, grad = out
         self._counts.n_fun_grad += 1
+        loss = loss_at(xv, loss.detach())
         self._report.record(xv, loss)
-        return loss.detach().clone(), detach_tree(aux, clone=True), grad.detach().reshape(-1).clone()
+        return loss, detach_tree(aux, clone=True), grad.detach().reshape(-1).clone()
 
     def finish_trial(self, xv: torch.Tensor, out: Any) -> tuple[torch.Tensor, Any, Any]:
         """``(loss, aux, pending)`` from the raw output ``out`` at ``xv``, recorded; counted once the solver decides."""
         loss, aux, pending = out
+        loss = loss_at(xv, loss.detach())
         self._report.record(xv, loss)
-        return loss.detach().clone(), detach_tree(aux, clone=True), pending
+        return loss, detach_tree(aux, clone=True), pending
 
     def finish_gradient(self, grad: torch.Tensor) -> torch.Tensor:
         """The gradient of an accepted trial, flat, counted as the ``n_fun_grad`` of the trial."""
@@ -214,8 +220,9 @@ class ScalarEvaluator:
         if isinstance(loss, tuple):  # value_fun=fun with has_aux: drop the aux
             loss = loss[0]
         self._counts.n_fun += 1
+        loss = loss_at(xv, loss.detach())
         self._report.record(xv, loss)
-        return loss.detach()
+        return loss
 
     def request_fun_grad(self, xv: torch.Tensor) -> Requests[tuple[torch.Tensor, Any, torch.Tensor]]:
         """The value, aux and gradient at ``xv`` (one ``n_fun_grad``), as a request."""

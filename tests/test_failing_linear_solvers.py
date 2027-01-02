@@ -6,6 +6,7 @@ carry on from the point it has, as it does for a step that raises the loss.
 """
 
 import importlib.util
+import math
 from itertools import pairwise
 
 import pytest
@@ -80,6 +81,27 @@ def test_levenberg_marquardt_gives_up_on_a_solver_that_always_fails(kind):
     torch.testing.assert_close(res.fun, f0, rtol=1e-12, atol=0)  # it never left the start
 
 
+@pytest.mark.parametrize("max_step", [1.0, math.inf])
+@pytest.mark.parametrize("batched", [False, True])
+def test_gauss_newton_takes_an_infinite_step_for_a_failed_solve(max_step, batched):
+    # Without a cap, inf / inf made the cap's factor NaN and the infinite step was tried: the line search ran to its
+    # end and failed at the start, where a failed solve falls back to the gradient.
+    x0 = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    options = {"method": "gn", "max_step": max_step, "max_iter": 5}
+    if batched:  # the phases solve with torch: H is subnormal, so H^-1 g overflows
+
+        def system(x):
+            H = 1e-320 * torch.eye(2, dtype=x.dtype).expand(len(x), 2, 2)
+            return torch.exp(-x).sum(-1), -torch.exp(-x), H
+
+        res = piazzi.least_squares_system_batched(system, x0.repeat(3, 1), gn_ridge=0.0, **options)
+        assert list(res.message) == ["max_iter reached"] * 3
+    else:
+        res = piazzi.least_squares(lambda x: torch.exp(-x), x0, linear_solver=failing("inf"), **options)
+        assert res.message == "max_iter reached"
+    assert torch.isfinite(res.x).all() and (res.x > x0).all()
+
+
 def rank_deficient_problem():
     t = torch.linspace(0, 4, 30, dtype=torch.float64)
     y = 2.5 * torch.exp(-1.3 * t)
@@ -105,8 +127,13 @@ def test_a_rank_deficient_jacobian_with_the_dogleg():
     assert torch.isfinite(res.x).all() and res.converged and res.fun < 1e-12
 
 
-@pytest.mark.parametrize(("name", "start"), [("mgh.pb33", 2), ("mgh.pb34", 2), ("mgh.pb13", 1), ("mgh.pb22", 1)])
-def test_lm_returns_a_checked_point_on_numerically_singular_problems(name, start):
+# J is singular at the minimiser of MGH 13 and 22: the steps shrink by a constant factor, and at a loss of 1e-22 the
+# damping keeps them above 1e-14.
+@pytest.mark.parametrize(
+    ("name", "start", "step_tol"),
+    [("mgh.pb33", 2, 1e-14), ("mgh.pb34", 2, 1e-14), ("mgh.pb13", 1, 1e-10), ("mgh.pb22", 1, 1e-10)],
+)
+def test_lm_returns_a_checked_point_on_numerically_singular_problems(name, start, step_tol):
     problem = get_problem(name, dtype=torch.float64)
     x0 = problem.starts[start]
     assert problem.fun is not None
@@ -118,7 +145,7 @@ def test_lm_returns_a_checked_point_on_numerically_singular_problems(name, start
         calls += 1
         return residual(x)
 
-    result = piazzi.least_squares(fun, x0, method="lm", max_iter=2000, step_tol=1e-14)
+    result = piazzi.least_squares(fun, x0, method="lm", max_iter=2000, step_tol=step_tol)
     assert torch.isfinite(result.x).all() and torch.isfinite(result.fun)
     torch.testing.assert_close(result.fun, 0.5 * residual(result.x).square().sum())
     assert result.fun <= 0.5 * residual(x0).square().sum()
@@ -197,7 +224,7 @@ def test_lm_damping_has_no_floor_until_a_solve_fails(damping):
         step_tol=0,
         max_iter=6,
     )
-    assert strengths == pytest.approx([1e-3 / 3**k for k in range(6)], rel=1e-9)
+    assert strengths == pytest.approx([1e-3 * 0.003**k for k in range(6)], rel=1e-9)  # the model is exact
 
 
 @pytest.mark.parametrize("damping", ["identity", "marquardt"])

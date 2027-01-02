@@ -320,8 +320,10 @@ def test_registration_on_se3_with_autodiff():
         return P @ T[:, :3, :3].mT + T[:, None, :3, 3] - Q
 
     x0 = torch.eye(4, dtype=D).repeat(B, 1, 1)
-    res = piazzi.least_squares_batched(residual, x0, args=(P, Q), manifold=piazzi.SE3())
-    singles = alone(residual, x0, (P, Q), manifold=piazzi.SE3())
+    # The default step_tol, 1e-5, leaves an error of about its square times the curvature: 1.4e-9 in one problem.
+    options = {"manifold": piazzi.SE3(), "step_tol": 1e-8}
+    res = piazzi.least_squares_batched(residual, x0, args=(P, Q), **options)
+    singles = alone(residual, x0, (P, Q), **options)
     assert res.converged.all(), res.message
     torch.testing.assert_close(res.x, T_true, rtol=0, atol=1e-9)
     assert [path(res.row(i))[:3] for i in range(B)] == [path(s)[:3] for s in singles]

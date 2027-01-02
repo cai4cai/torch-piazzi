@@ -19,7 +19,7 @@ from ._bounds import Box, pinned_model
 from ._linear_solvers import LinearSolver
 from ._local_quadratic_model import LocalQuadraticModel
 from ._results import EvaluationCounts
-from ._stopping import step_small, unmoved
+from ._stopping import cut_by_cap, step_small, unmoved
 from ._tensors import LINALG_ERROR, retract, transfer
 
 __all__ = [
@@ -91,6 +91,7 @@ class DampedSolver:
     ):
         self.damping, self.remember_curvature, self.manifold = damping, remember_curvature, manifold
         self.max_step, self.step_tol, self.xtol = max_step, step_tol, xtol
+        self.units: torch.Tensor | None = None  # the units that max_step is in, a factor per coordinate (None: 1)
         self.linear_solver, self.inexact_linear, self.counts = linear_solver, inexact_linear, counts
         self.solve_info = torch.finfo(solve_dtype)
         self.check_ridge, light = distance_ridge(gn_ridge)
@@ -125,8 +126,12 @@ class DampedSolver:
         return self.ms
 
     def short(self, step: torch.Tensor, x: torch.Tensor) -> bool:
-        """Whether a step is below ``step_tol`` (max-norm) or ``xtol`` (relative, 2-norm) from ``x``."""
-        return step_small(step, x, self.manifold, self.step_tol, self.xtol)
+        """Whether a step is below ``step_tol`` (max-norm) or ``xtol`` (relative, 2-norm) from ``x``, and uncut.
+
+        A step cut to ``max_step`` is no estimate of the distance to the minimiser (:func:`cut_by_cap`).
+        """
+        small = step_small(step, x, self.manifold, self.step_tol, self.xtol)
+        return small and not cut_by_cap(self.step_size(step), self.max_step)
 
     def curvature_scale(self, mc: LocalQuadraticModel, kind: str) -> float:
         """``max(diag(H))`` or ``mean(diag(H))``, estimated once from products for a model without the diagonal."""
@@ -168,7 +173,15 @@ class DampedSolver:
 
     def solve_damped(self, mc, damp, tolerance=None, *, cap_step=True) -> torch.Tensor:
         d = mc._solve(damp, self.linear_solver, report_iterations=self.counts.count_linear, tolerance=tolerance)
-        return d * min(1.0, self.max_step / max(d.abs().max().item(), 1e-12)) if cap_step else d
+        if not cap_step:
+            return d
+        size = self.step_size(d)
+        # An infinite step is a failed solve, whatever the cap: inf * 0 is NaN, which no solver takes for a direction.
+        return d * (0.0 if size == math.inf else min(1.0, self.max_step / max(size, 1e-12)))
+
+    def step_size(self, d: torch.Tensor) -> float:
+        """The largest entry of the step ``d`` in magnitude, in the units of ``max_step``."""
+        return (d if self.units is None else d * self.units).abs().max().item()
 
     def feasible(self, step: torch.Tensor) -> torch.Tensor:
         """``step`` cut to the box, coordinate by coordinate: the feasible part of a distance estimate."""

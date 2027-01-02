@@ -17,7 +17,7 @@ import torch
 
 from ._damped_solve import DampedSolver, marquardt_diagonal
 from ._local_quadratic_model import LocalQuadraticModel
-from ._stopping import below_noise, over, rounding_noise, unmoved
+from ._stopping import below_noise, cut_by_cap, over, rounding_noise, unmoved
 from ._tensors import LINALG_ERROR, lane, num, per_row
 from ._trust_region import Resume, Step, Trial, predicted_decrease
 from ._trust_region_phases import TrustRegionPhases
@@ -31,15 +31,28 @@ __all__ = [
 ]
 
 
-def damping_after_accept(lam: Any, rho: Any, floor: Any) -> Any:
-    """Nielsen's update of Levenberg-Marquardt's damping after a trial accepted with gain ratio ``rho``.
+# A model that predicted the decrease to within this fraction is exact at the scale of the step: only the damping
+# keeps the step short, and it then falls by EXACT_MODEL_FACTOR rather than by Nielsen's 1/3. In a nearly flat valley
+# the steps grow as fast as the damping falls, and at 1/3 a run creeps, until rounding takes it out of the valley
+# (MGH 9 from 100 x0 ended at another stationary point). At 1/100 the run still leaves that valley, and finds its way
+# back after some 300 evaluations; 1e-3 loses MGH 10 from some starts, and takes 30 % more evaluations with a band of
+# 5 %.
+EXACT_MODEL = 0.01
+EXACT_MODEL_FACTOR = 0.003
 
-    ``lam * max(1/3, 1 - (2 rho - 1)^3)``, but never below ``min(lam, floor)``. Tensors of shape ``(B,)``,
-    as the rules of :mod:`piazzi._stopping`.
+
+def damping_after_accept(lam: Any, rho: Any, floor: Any) -> Any:
+    """The update of Levenberg-Marquardt's damping after a trial accepted with gain ratio ``rho``.
+
+    Nielsen's ``lam * max(1/3, 1 - (2 rho - 1)^3)``, or ``0.003 lam`` where the model predicted the decrease to within
+    1 % (``EXACT_MODEL``), but never below ``min(lam, floor)``. Tensors of shape ``(B,)``, as the rules of
+    :mod:`piazzi._stopping`.
     """
     # pow with a tensor exponent, as Python's float ** 3: ``tensor ** 3`` is x * x * x, which rounds differently
     cube = torch.pow(2.0 * rho - 1.0, torch.full_like(rho, 3.0))
-    return torch.maximum(torch.minimum(lam, floor), lam * (1.0 - cube).clamp(min=1.0 / 3.0))
+    factor = (1.0 - cube).clamp(min=1.0 / 3.0)
+    factor = torch.where((rho - 1.0).abs() <= EXACT_MODEL, EXACT_MODEL_FACTOR, factor)
+    return torch.maximum(torch.minimum(lam, floor), lam * factor)
 
 
 def damping_after_reject(lam: Any, increased: Any, cap: Any) -> Any:
@@ -233,7 +246,7 @@ class LevenbergMarquardt:
             self.pred_first, self.first_x = trial.pred_first, trial.x_first
         # A repeated trial point costs a solve but no evaluation, and does not count as a rejection while the
         # damping can still grow: from a damping far below the rounding of H + lam D (an accepted step lowers lam
-        # by up to 3) the run spent max_rejections on the same point and ended "too many rejected steps in a
+        # by up to 333) the run spent max_rejections on the same point and ended "too many rejected steps in a
         # row". Jumping to the rounding level instead would skip dampings that the old scan tried, on which the
         # path of a far start can depend abruptly (MGH10 with tau=1e-20 in notebooks/nist_strd.ipynb).
         lam_before = self.lam
@@ -338,7 +351,8 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
         super().__init__(
             driver, x, solve_device=solve_device, solve_dtype=solve_dtype, settings=settings, min_gain=0.0, **kwargs
         )
-        self.max_step, self.tau = settings["max_step"], settings["tau"]
+        self.max_step = math.inf if settings["max_step"] is None else settings["max_step"]
+        self.tau = settings["tau"]
         self.marquardt = settings["damping"] == "marquardt"
         self.solve_max = torch.finfo(solve_dtype).max
         self.ridge_cap = self.solve_max / 8.0
@@ -385,6 +399,7 @@ class LevenbergMarquardtPhases(TrustRegionPhases):
         lightly = (rows.take(lm.damp) <= 1e-3 * rows.take(self.point.H).diagonal(dim1=-2, dim2=-1).abs()).all(-1).cpu()
         x_new = rows.take(self.trial_x)
         short = self._step_small(rows.take(self.point.x), rows.take(self.trial.step_max), x_new)
+        short &= ~cut_by_cap(rows.take(self.trial.step_max), self.max_step)
         gn_check = short & ~lightly  # the Gauss-Newton step must judge the distance: the generator's rule
         self._hand_off(rows.where(gn_check), step_known=True)
         stay = ~gn_check

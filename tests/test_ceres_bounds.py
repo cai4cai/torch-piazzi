@@ -20,8 +20,8 @@ Differences from Ceres:
   bounds, which ``lm`` and ``lm-marquardt`` follow (identity and Jacobi damping); ``gn`` runs piazzi's Gauss-Newton
   with its halving search along the projected path (Ceres has no Gauss-Newton strategy); the ``dogleg-*`` solvers
   run Ceres's dog-leg strategy in the ellipsoid, with the same line search (traditional and subspace, identity and
-  Jacobi scaling). Ceres's steps have no cap: ``lm`` and ``gn`` run with ``max_step=1e7`` rather than piazzi's
-  default of 1, which Brown badly scaled (steps of ``1e6``) cannot be solved with.
+  Jacobi scaling). Ceres's steps have no cap: ``lm`` and ``gn`` run with piazzi's default
+  ``max_step``: none for ``lm``, and one that follows the size of ``x`` for ``gn``.
 - Ceres's line-search minimiser (its L-BFGS) rejects bounds (``line_search_preprocessor_test.cc``,
   ``ParameterBlockHasBounds``); piazzi's bounded L-BFGS is L-BFGS-B, so that test is not ported.
 - The residual of the objective in :func:`piazzi.lbfgs` is ``0.5 * |r|^2``, as in Ceres (the problems' optima
@@ -75,8 +75,7 @@ def solve(solver, fun, x0, bounds):
             max_step=1e7,
         )
     if solver in GAUSS_NEWTON:
-        # max_step: the badly scaled problems need steps of 1e6 (Brown badly scaled), as for L-BFGS-B below.
-        options = {"max_iter": 1000, "step_tol": 1e-10, "max_step": 1e7}
+        options = {"max_iter": 1000, "step_tol": 1e-10}
         return piazzi.least_squares(fun, x0, bounds=bounds, **options, **GAUSS_NEWTON[solver])
     if solver in DOGLEG:
         return piazzi.least_squares(

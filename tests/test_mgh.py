@@ -72,7 +72,7 @@ def test_the_known_minimiser_gives_the_minimum_of_the_paper(k):
 # starts 10 x0 and 100 x0, "lm" raises a LinAlgError (singular normal equations) on Powell singular and the rank-1
 # linear problems, and stops in a local minimum on several others: the benchmark is what shows it.
 REACHED = [(k, {}, 0) for k in NUMBERS if k not in (2, 26)] + [
-    (26, {}, 2),  # from x0 = 1/n the trigonometric function stops in a local minimum above 0
+    (26, {}, 2),  # the trigonometric function: lm and trf stop in a local minimum above 0, dogleg does not
     (20, {"n": 9}, 0),
     (20, {"n": 12}, 0),
     (23, {"n": 10}, 0),
@@ -86,7 +86,7 @@ REACHED = [(k, {}, 0) for k in NUMBERS if k not in (2, 26)] + [
 
 @pytest.mark.parametrize(("k", "parameters", "start"), REACHED, ids=[f"pb{k}-{p}-start{s}" for k, p, s in REACHED])
 def test_the_minimum_of_the_paper_is_reached(k, parameters, start):
-    """Levenberg-Marquardt or trust-region gets to the minimum that the paper lists (to 4 digits, or 1e-10 when it is
+    """One of the trust-region methods gets to the minimum that the paper lists (to 4 digits, or 1e-10 when it is
     0): a typo in the data of a problem, or in the minimum, would show. Problem 2 is left out: from these starts,
     solvers stop at its other minimum."""
     pb = get_problem(f"mgh.pb{k}", **parameters)
@@ -95,7 +95,7 @@ def test_the_minimum_of_the_paper_is_reached(k, parameters, start):
     best = float("inf")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        for method in ("lm", "trf"):  # some problems are hard for one of them
+        for method in ("lm", "trf", "dogleg"):  # some problems are hard for one or two of them
             res = piazzi.least_squares(pb.fun, pb.starts[start].clone(), method=method, max_iter=2000, step_tol=1e-14)
             if torch.isfinite(res.fun):
                 best = min(best, res.fun.item())

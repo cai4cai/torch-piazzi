@@ -69,9 +69,7 @@ The manifolds also provide `minus(y, x)`, which inverts `plus`. The solvers don'
 
 ```python
 P, Q = ...  # matching 3D points, Q ~ R @ p + t
-res = piazzi.least_squares(
-    lambda T: P @ T[:3, :3].T + T[:3, 3] - Q, torch.eye(4), manifold=piazzi.SE3(pivot=P.mean(0)), max_step=1e3
-)
+res = piazzi.least_squares(lambda T: P @ T[:3, :3].T + T[:3, 3] - Q, torch.eye(4), manifold=piazzi.SE3(pivot=P.mean(0)))
 res.x  # a 4 x 4 rigid transform
 ```
 
@@ -86,7 +84,7 @@ res = piazzi.minimize(cost, torch.eye(4), "lbfgs", manifold=piazzi.SE3(pivot=P.m
 
 `x_scale` is accepted by {func}`~piazzi.least_squares`, {func}`~piazzi.lbfgs`, {func}`~piazzi.bfgs`, {func}`~piazzi.hzcg`, {func}`~piazzi.minimize` (with `method="lbfgs"`, `"bfgs"` or `"hzcg"`, and the `torch.optim` and pytorch-minimize methods) and {func}`~piazzi.finite_difference` (give it the same value as the solver), and by the SciPy and PyPose wrappers (see [Third-party backends](#third-party-backends)), with or without a manifold: on a plain vector it scales the variables. The objective, the callbacks and the result see `x` itself; the solution is the same, only the path to it changes. For a {class}`~piazzi.Product`, give one entry per tangent coordinate of all the blocks, in order (for example 7 for an `SE3` pose and one `Euclidean(1)` factor). In the tests (60 points about 100 units from the pivot, L-BFGS with an Armijo line search) the scale reduces the value-and-gradient evaluations from 78 to 17 in float64 and from 41 to 12 in float32. `max_step`, `step_tol` and `gtol` are then measured in the scaled coordinates (a scale of 100 on a translation of 100 units is a step of 1, and the gradient with respect to `y` is 100 times larger), so values chosen for unscaled coordinates may need adjusting. This is also how to give rotation and translation separate limits: a scalar cap or tolerance `t` limits coordinate `i` to `t * x_scale[i]` in `x`, so with the scale above `max_step=0.1` caps a step at 10 units of translation and 0.1 rad of rotation, and `step_tol` stops on the same proportions. The ratio between the limits is the ratio of the scales, so it follows from the conditioning of the problem rather than being set separately. For SciPy's `x_scale="jac"`, which takes the scale from the Jacobian as the run goes (per tangent coordinate on a manifold), pass `x_scale="jac"` to {func}`~piazzi.least_squares` or {func}`~piazzi.least_squares_system` with `method="lm"`, `"gn"` or `"dogleg"`; it is not `damping="marquardt"`, which leaves the coordinates alone (see the [solvers guide](solvers.md)). A good scale is the ratio of the sensitivities of the cost to a unit of each coordinate (here, the distance of the data from the pivot), which you can estimate from the columns of the Jacobian at the start.
 
-**Set `max_step` for the problem's units.** It caps every tangent component, so it applies to radians and translation units alike. Its default of 1 can slow down a large translation.
+**Limit the step with `max_step` only if you need to.** There is no cap by default, except for Gauss-Newton, which moves no tangent coordinate by more than the largest entry of the stored point, or 1 if that is larger (for a pose, the size of its translation). A cap applies to every tangent component, radians and translation units alike, so a small one, chosen for the rotation, slows down a large translation; give an `x_scale` too in that case.
 
 ## Design choices
 

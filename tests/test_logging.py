@@ -3,6 +3,7 @@
 import concurrent.futures
 import contextlib
 import importlib
+import importlib.util
 import io
 import json
 import logging
@@ -571,8 +572,10 @@ def test_progress_handler_checks_every():
 
 def backend(name):
     """``piazzi.<name>``, or a skip when its third-party package is missing (the import of ``piazzi.<name>`` raises
-    ImportError, which ``importorskip`` does not skip on)."""
-    pytest.importorskip(name)
+    ImportError, which ``importorskip`` does not skip on). The package is looked up, not imported: PyPose needs
+    piazzi's stand-in for ``torch.jit.script``, which PyTorch 2.16 removed, so ``piazzi.pypose`` must import it."""
+    if importlib.util.find_spec(name) is None:
+        pytest.skip(f"{name} is not installed")
     return importlib.import_module(f"piazzi.{name}")
 
 

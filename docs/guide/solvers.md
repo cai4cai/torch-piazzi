@@ -21,7 +21,7 @@ Both accept `manifold=` (see {doc}`manifolds`), `has_aux=` and `callback=`, and 
 
 | Function | Needs | Method |
 |---|---|---|
-| {func}`~piazzi.gauss_newton` with `method="lm"`, or {func}`~piazzi.levenberg_marquardt` | a `system(x)` (model or `(loss, g, H)`) | Levenberg-Marquardt with Nielsen's damping update. |
+| {func}`~piazzi.gauss_newton` with `method="lm"`, or {func}`~piazzi.levenberg_marquardt` | a `system(x)` (model or `(loss, g, H)`) | Levenberg-Marquardt with Nielsen's damping update, and a faster decrease of the damping (by 333 instead of 3) after a step whose decrease the model predicted to within 1 %. |
 | {func}`~piazzi.gauss_newton` with `method="gn"` | a `system(x)` (model or `(loss, g, H)`) | Gauss-Newton with Armijo backtracking, or its non-monotone GLL or Zhang-Hager average variant (`line_search="gll"` or `"zh_average"`). |
 | {func}`~piazzi.dogleg` | a `system(x)` (model or `(loss, g, H)`) | Powell's dog-leg trust region, as in Ceres Solver: one linear solve per accepted step, and a rejected trial only halves the radius (below the rejected step, if it was inside) and re-truncates the same path (its first trial adapts between a full and a value-only evaluation, `first_trial="auto"`; without a `value_fun` every trial is a full evaluation, kept if it is accepted). `dogleg_type="subspace"` minimises the model over the span of the gradient and the Gauss-Newton step. |
 | {func}`~piazzi.trf` | a `system(x)` (model or `(loss, g, H)`) | Trust Region Reflective, as in SciPy's `method="trf"`, with optional bounds `lb <= x <= ub`. The Coleman-Li scaling keeps iterates strictly inside the bounds and shapes the trust region; the best of the trust-region, reflected and Cauchy steps is taken. `tr_solver="exact"` solves the subproblem accurately (More's algorithm, an eigendecomposition per linearisation, dense `H`); `"subspace"` works in the plane of the gradient and an approximate Gauss-Newton step and handles a sparse `H`. Without bounds it is a trust-region method with no damping parameter to tune. |
@@ -75,7 +75,7 @@ cannot establish convergence by the step tolerance.
 On the first iteration without bounds, L-BFGS and BFGS start with a steepest-descent step, whichever line search follows.
 Multiplying the loss by a small constant can make this step too short to change `x`.
 If `-lr * g` predicts a decrease within the rounding noise of the loss, the solver checks
-the prediction for `-lr * g / ||g||_1`, capped by `max_step`. If that decrease exceeds
+the prediction for `-lr * g / ||g||_1`, capped by `max_step` if one is given. If that decrease exceeds
 the noise, the line search starts there. Comparing the predictions costs no objective evaluations.
 If the gradient is non-zero but its squared norm rounds to zero at the start, the run stops with
 `converged=False` and `squared gradient underflowed`. Rescale the loss or use a wider dtype.
@@ -91,7 +91,7 @@ stops the run with `converged=False` and `step length underflowed`, without eval
 - `"gll"` replaces the current loss in Armijo's acceptance bound with the largest of the last `gll_memory` accepted losses (default 10).
 - `"zh_average"` replaces it with the Zhang-Hager weighted average of accepted losses (`zh_eta=0.85` by default). It is the non-monotone search of Zhang and Hager (2004), not the `"hager_zhang"` line search above. Both non-monotone searches may accept increases up to their reference-loss bound and return the best accepted point (the latest one whose loss is within rounding noise of the lowest), with matching auxiliary output. Their callbacks expose the current iterate and `best_fun`. A stopping rule met at an iterate whose loss is higher than that point's by more than rounding noise says nothing about the point returned, so the run then reports `converged=False`, and its `message` says so. Use `gll_memory=1` or `zh_eta=0` to recover ordinary Armijo.
 
-The same two searches replace the Armijo backtracking of {func}`~piazzi.gauss_newton` with `method="gn"` (and so of `least_squares(..., method="gn")`), with the same `line_search`, `gll_memory` and `zh_eta` arguments; `trf` has no line search, and the one that Levenberg-Marquardt and `dogleg` (in its ellipsoid) run with bounds is Ceres's projected Armijo search, capped by `max_line_search_iter`: all three reject these arguments with a `ValueError`. On the Rosenbrock residuals from `(-1.2, 1)`, Gauss-Newton needs 21 system evaluations and 14 value-only ones with Armijo, 17 and 10 with GLL, and 19 and 12 with the Zhang-Hager average.
+The same two searches replace the Armijo backtracking of {func}`~piazzi.gauss_newton` with `method="gn"` (and so of `least_squares(..., method="gn")`), with the same `line_search`, `gll_memory` and `zh_eta` arguments; `trf` has no line search, and the one that Levenberg-Marquardt and `dogleg` (in its ellipsoid) run with bounds is Ceres's projected Armijo search, capped by `max_line_search_iter`: all three reject these arguments with a `ValueError`. On the Rosenbrock residuals from `(-1.2, 1)`, Gauss-Newton needs 21 system evaluations and 15 value-only ones with Armijo, 17 and 10 with GLL, and 19 and 12 with the Zhang-Hager average.
 
 On the Rosenbrock function from `(-1.2, 1)`, strong Wolfe needs fewer iterations than Armijo (36 against 42) but not fewer evaluations (45 value-and-gradient evaluations against 43 plus 7 forward passes), and it matches the counts of Ceres and of PyTorch's L-BFGS (see the {doc}`Rosenbrock notebook <../examples/rosenbrock>`). Hager-Zhang needs the fewest iterations (34) and the most evaluations (49). Try the Wolfe searches on non-convex problems where Armijo skips many pairs, and Hager-Zhang where rounding noise stops the other searches near the minimiser; keep Armijo when a rejected trial must stay cheap.
 
@@ -105,7 +105,7 @@ For **bounds**, use `least_squares(fun, x0, method="trf", bounds=(lb, ub))`, wit
 - Levenberg-Marquardt (`method="lm"`) is handled as in Ceres Solver too, whose default it is: the damped step, then the same projected Armijo search, with the damping following the gain ratio of the unprojected step, and the same pinning and step to the first bound (see {func}`~piazzi.gauss_newton`). Gauss-Newton (`method="gn"`) keeps its own halving search, along the projected path.
 - `region="box"` intersects a rectangular trust region with the remaining feasible range on each axis, as SciPy's `dogbox` does. It requires traditional dogleg and identity damping in Euclidean coordinates (`x_scale` allowed).
 
-On the ten MGH problems with Gay's bounds, from their three starts (the benchmark's settings, with `max_step=1`), both dogleg regions solve 26 of the 30 runs, with 836 evaluations in all for the ellipsoid and 699 for the box; `trf` solves 29, Gauss-Newton 25 and Levenberg-Marquardt 24 (3,033 evaluations). Brown badly scaled needs steps of about `1e6`: with `max_step=1e7`, Levenberg-Marquardt solves it too. No bounded method supports `manifold=`, other than {class}`~piazzi.Euclidean` for `lm`, `gn`, `dogleg` and L-BFGS-B (`trf` refuses any).
+On the ten MGH problems with Gay's bounds, from their three starts (the benchmark's settings, with the default `max_step`), both dogleg regions solve 26 of the 30 runs, with 836 evaluations in all for the ellipsoid and 699 for the box; `trf` solves 29, Levenberg-Marquardt 29 (1,213 evaluations) and Gauss-Newton 25. Brown badly scaled needs steps of about `1e6`, which a small `max_step` rules out. No bounded method supports `manifold=`, other than {class}`~piazzi.Euclidean` for `lm`, `gn`, `dogleg` and L-BFGS-B (`trf` refuses any).
 
 **`x_scale` with bounds.** Levenberg-Marquardt, Gauss-Newton, dogleg (both regions; `x_scale="jac"` included for these three) and L-BFGS-B take `x_scale` with `bounds`. `x` stays in its own units, where the bounds are, and the step, the gaps to the bounds and the projected gradient (for `gtol`) are in the scaled coordinates: the run takes the steps of the problem in `y = x / x_scale` with the bounds divided by `x_scale` (step for step, down to the counts, when the scale is a power of two, so that the change of variables is exact). A coordinate whose scaled step reaches a bound lands on it exactly, where `x + x_scale * step` could round to an ulp short. `trf` does not take `x_scale` at all: it scales its variables itself.
 
@@ -123,7 +123,7 @@ On the ten MGH problems with Gay's bounds, from their three starts (the benchmar
 The price is several rejected trials (value-only with a `value_fun`) in the first iteration and up to about twice the evaluations on easy problems, which is why the default stays. The path depends abruptly on `tau`, so try a few values (`1e-8`, `1e-14`, `1e-20`), and check `converged` and the final loss: a lucky first step can also land on a plateau. On that benchmark `method="trf"` is the most robust of piazzi's methods from far starts.
 :::
 
-Steps of Gauss-Newton and Levenberg-Marquardt are capped so that no coordinate moves more than `max_step` (default 1); the dog-leg trust region plays that role for `method="dogleg"`. Set it for the units of your problem: a large translation in millimetres needs a larger cap.
+`max_step` caps the change of a coordinate in one step, in the units of `x` (or of the tangent vector on a manifold). Levenberg-Marquardt, L-BFGS, BFGS and `hzcg` have no cap by default: their damping or line search shortens a step that does not reduce the loss. It does not shorten one that does, so from a nearly flat start these solvers can jump to a plateau far away with a slightly lower loss, and end there with `converged=True` on a zero gradient: check `fun`, and set a `max_step` if that happens. Gauss-Newton has no damping to keep its steps short at an ill-conditioned point, where such jumps are much more frequent, so by default it moves no coordinate by more than `max(1, abs(x).max())` from the point `x`: the cap grows with the variables, and `max_step=math.inf` removes it. With numbers in `x_scale` on plain vectors, that is the size of `x / x_scale`; with `x_scale="jac"`, or an `x_scale` on a manifold, the cap is the one without `x_scale`. The trust region plays that role for `method="dogleg"` and `"trf"`. Set `max_step` when you know how far a step can be trusted, for example a tenth of a radian for a pose close to its solution; `max_step=1.0` was the default of all these solvers up to version 0.1.0a2.
 
 ## Results and stopping
 
@@ -179,8 +179,8 @@ res = piazzi.least_squares(lambda p: p[0] * torch.exp(-p[1] * t) - y, x0, verbos
 
 ```text
  iter            fun  rel_decrease      step  n_fun_grad   n_fun  n_system
-    0   3.876612e-01     7.208e-01  accepted           0       0         2
-    1   3.996416e-03     9.897e-01  accepted           0       0         3
+    0   5.911655e-02     9.574e-01  accepted           0       0         2
+    1   3.959032e-05     9.993e-01  accepted           0       0         3
     ...
 ```
 
