@@ -6,9 +6,9 @@ with its own line search, curvature history, stopping rules, counts and message.
 one call of the user's batched function on just those rows. The gradient of a call comes from one reverse-mode pass on
 the sum of its losses, which relies on the rows being independent. A call of Armijo trials keeps its graph, and the rows
 that accept their trial get their gradients from one backward through it before the next call (deferred gradients).
-With ``vectorised``, ``lbfgs``, ``bfgs`` and ``hzcg`` with any of their line searches run instead
-in vectorised phases (:class:`piazzi._lbfgs.QuasiNewtonPhases`, :class:`piazzi._hzcg.ConjugateGradientPhases`), on the
-same driver.
+With ``vectorised``, ``lbfgs`` (with or without bounds), ``bfgs`` and ``hzcg`` with any of their line searches run
+instead in vectorised phases (:class:`piazzi._lbfgs.QuasiNewtonPhases`, :class:`piazzi._hzcg.ConjugateGradientPhases`),
+on the same driver.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from ._batched import (
     _start_batch,
     _value_losses,
 )
+from ._bounds import bound_rows
 from ._evaluation import tangent_leaf
 from ._hzcg import ConjugateGradientPhases, hzcg
 from ._lbfgs import QuasiNewtonPhases, bfgs, lbfgs
@@ -45,6 +46,10 @@ from ._results import Callback
 from ._tensors import detach_tree, split_aux, transfer
 
 __all__ = ["BATCHED_MINIMIZE_METHODS", "minimize_batched"]
+
+# The most variables per problem with which vectorised="auto" runs problems with bounds in vectorised phases: for larger
+# ones the generators are faster (see the batched-runs guide).
+PHASES_MAX_BOUNDED = 4000
 
 #: The methods of :func:`piazzi.minimize_batched`.
 BATCHED_MINIMIZE_METHODS = ("lbfgs", "bfgs", "hzcg")
@@ -214,10 +219,11 @@ def minimize_batched(
             the line-search tests, the curvature updates and the stopping tests; the rules of the Hager-Zhang and
             strong Wolfe searches run per problem on numbers), with the rules of a single run and the same
             evaluations. This removes most of the per-problem Python work, which matters when
-            the evaluations are cheap. The phases cover runs without ``bounds``, ``callback``, ``verbose``,
-            ``has_aux`` or ``value_fun``, with a shared ``manifold`` and ``x_scale`` and the state on the CPU; ``True``
-            refuses any other run, ``"auto"`` uses the phases for such a run of at least 16 problems, and ``False``
-            never does.
+            the evaluations are cheap. The phases cover runs with or without ``bounds``, without ``callback``,
+            ``verbose``, ``has_aux`` or ``value_fun``, with a shared ``manifold`` and ``x_scale`` and the state on the
+            CPU; ``True`` refuses any other run, ``"auto"`` uses the phases for such a run of at least 16 problems (with
+            ``bounds``, of at most 4,000 variables each: the phases are slower for larger ones), and ``False`` never
+            does.
             Default: ``"auto"``
         options (dict, optional): the keyword arguments of the method's solver (``max_iter``, ``line_search``,
             ``history_size``, ``gtol``, ...), applied to every problem. ``value_fun``, if given, is batched like
@@ -274,10 +280,13 @@ def minimize_batched(
     if not (isinstance(vectorised, bool) or vectorised == "auto"):  # not 1 or 0, which equal True and False
         raise ValueError(f"vectorised must be True, False or 'auto', not {vectorised!r}")
     settings = _settings(method, options)
-    reason = _not_in_phases(method, bounds, callback, progress, has_aux, value_fun, scales, state_device, settings)
+    reason = _not_in_phases(method, callback, progress, has_aux, value_fun, scales, state_device, settings)
     if vectorised is True and reason is not None:
         raise ValueError(f"vectorised=True: the vectorised phases do not cover this run ({reason})")
-    in_phases = reason is None and (vectorised is True or (vectorised == "auto" and batch >= PHASES_MIN_BATCH))
+    large = bounds is not None and shape.numel() > PHASES_MAX_BOUNDED
+    in_phases = reason is None and (
+        vectorised is True or (vectorised == "auto" and batch >= PHASES_MIN_BATCH and not large)
+    )
     answer = _ScalarAnswer(
         fun,
         value_fun,
@@ -291,7 +300,19 @@ def minimize_batched(
     log_batch_path(method, batch, in_phases, reason, run_id)
     if in_phases:
         row_scale = None if scales is None else scales.rows[0]
-        result = _in_phases(method, x0, answer, manifold, row_scale, args, max_batch, options, settings, run_id)
+        result = _in_phases(
+            method,
+            x0,
+            answer,
+            manifold,
+            row_scale,
+            None if bounds is None else problem_bounds,
+            args,
+            max_batch,
+            options,
+            settings,
+            run_id,
+        )
     else:
         result = _solve_batch(
             _SOLVERS[method],
@@ -331,7 +352,6 @@ def _settings(method: str, options: dict[str, Any]) -> dict[str, Any]:
 
 def _not_in_phases(
     method: str,
-    bounds: Any,
     callback: Callback | None,
     progress: ProgressHandler | None,
     has_aux: bool,
@@ -341,8 +361,6 @@ def _not_in_phases(
     settings: dict[str, Any],
 ) -> str | None:
     """Why the vectorised phases do not cover a batched minimisation, or None if they do."""
-    if bounds is not None:
-        return "bounds"
     if callback is not None or progress is not None:
         return "a callback or verbose"
     if has_aux:
@@ -362,6 +380,7 @@ def _in_phases(
     answer: _ScalarAnswer,
     manifold: Manifold | None,
     x_scale: Any,
+    bounds: list | None,
     args: tuple,
     max_batch: int | None,
     options: dict[str, Any],
@@ -371,7 +390,8 @@ def _in_phases(
     """Run ``method`` on every problem of ``x0`` in its vectorised phases (:data:`_PHASES`)."""
     batch, shape, device = x0.shape[0], x0.shape[1:], x0.device
     host = x0.detach().to("cpu")
-    primer = requests_of(_SOLVERS[method])(_not_called, host[0], manifold=manifold, x_scale=x_scale, **options)
+    first = {} if bounds is None else {"bounds": bounds[0]}  # only lbfgs takes them
+    primer = requests_of(_SOLVERS[method])(_not_called, host[0], manifold=manifold, x_scale=x_scale, **first, **options)
     with silence():  # a check of the options, not a run
         next(primer)  # the checks of a single run, with its messages, come before its first request
     primer.close()
@@ -379,7 +399,8 @@ def _in_phases(
     x = host.reshape(batch, -1).clone()
     if manifold is not None:  # as check_x0: onto the manifold
         x = torch.stack([manifold.project(row).reshape(-1) for row in x])
-    program = _PHASES[method](driver, x, manifold=scaled_manifold(manifold, x_scale), settings=settings)
+    limits = {} if bounds is None else {"bounds": bound_rows(bounds, x, shape)}
+    program = _PHASES[method](driver, x, manifold=scaled_manifold(manifold, x_scale), settings=settings, **limits)
     columns, handed = driver.run(program)
     assert columns is not None and not handed  # every rule is in the phases: no problem leaves them
     columns["x"] = columns["x"].reshape(batch, *shape)

@@ -102,6 +102,13 @@ class ScalarPhases:
             better.put(self.best_loss, losses[lower])
             better.put(self.best_x, points[lower])
 
+    def _trial_point(self, rows, t: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
+        """Each row's trial point at the step ``t`` along its ``d``, from its current point (in the box, if it has one).
+
+        Every trial of a line search comes from here; :meth:`_retract` is the plain step.
+        """
+        return self._retract(rows.take(self.x), t, d)
+
     def _retract(self, x: torch.Tensor, t: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
         """Each row's point ``x`` moved by ``t d`` (``t`` in float64, one per row): a single run's ``t * d``."""
         step = per_row(t, d) * d
@@ -277,14 +284,15 @@ class CurvatureSearches(ScalarPhases):
                 rows = self.driver.rows(torch.tensor([i for i, _, _ in resolved]))
                 a = torch.tensor([a for _, a, _ in resolved], dtype=torch.float64)
                 b = torch.tensor([b for _, _, b in resolved], dtype=torch.float64)
-                x, d = rows.take(self.x), rows.take(self.d)
-                same = within(self.manifold, self._retract(x, a, d), self._retract(x, b, d), self.eps, batch=True)
+                d = rows.take(self.d)
+                x_a, x_b = self._trial_point(rows, a, d), self._trial_point(rows, b, d)
+                same = within(self.manifold, x_a, x_b, self.eps, batch=True)
                 answers.update(zip(rows.tolist(), same.tolist(), strict=True))
             if trials:
                 rows = self.driver.rows(torch.tensor([i for i, _ in trials]))
                 t = torch.tensor([t for _, t in trials], dtype=torch.float64)
                 d = rows.take(self.d)
-                x_t = self._retract(rows.take(self.x), t, d)
+                x_t = self._trial_point(rows, t, d)
                 slot = self.cache.find(rows, x_t) if self.reuse else torch.full((len(rows),), -1)
                 hit = slot >= 0
                 if bool(hit.any()):  # evaluated already in this search or the one it retries: reused
